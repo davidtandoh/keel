@@ -1,0 +1,91 @@
+# Example unified pin view (schema_version: "2", Proposed under Spec 21 / ADR-0022)
+# Public-safe illustrative pins only. Each component selects `track: upstream`
+# (default) or `track: fork` (requiring `fork:` or a private `fleet.yaml` override),
+# and names the host `owner` (`release_archive` | `mise` | `agent-kit` | `wrapper`)
+# rather than embedding install scripts inside Keel.
+
+schema_version: "2"
+components:
+  keel:
+    track: upstream
+    version: "0.1.0"
+    sha256: "0000000000000000000000000000000000000000000000000000000000000001"
+    upstream: "https://example.org/releases/keel/v0.1.0"
+    binary_name: "keel"
+    optional: false
+    applies_to:
+      profiles: ["station", "linux_worker", "laptop"]
+    probe:
+      command: ["keel", "--version"]
+      timeout_s: 3
+    owners:
+      darwin: release_archive
+      linux: release_archive
+
+  omnigent:
+    track: fork
+    version: "0.26.0.dev0"
+    commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    upstream: "https://example.org/upstream/omnigent.git"
+    fork: "https://example.org/maintainer/omnigent.git"
+    binary_name: "omnigent"
+    optional: false
+    applies_to:
+      profiles: ["station", "linux_worker", "laptop"]
+      adapter: "glass=omnigent"
+    probe:
+      command: ["omnigent", "--version"]
+      http_health: "http://127.0.0.1:52131/health"
+      timeout_s: 5
+    owners:
+      laptop: mise
+      station: agent-kit
+      linux_worker: wrapper
+
+  collector:
+    track: fork
+    version: "0.1.0"
+    commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    upstream: "https://example.org/upstream/agent-kit.git"
+    fork: "https://example.org/maintainer/agent-kit.git"
+    binary_name: "agent-kit"
+    optional: true
+    applies_to:
+      profiles: ["station", "linux_worker"]
+    probe:
+      http_health: "http://127.0.0.1:5052/readyz"
+      timeout_s: 3
+    owners:
+      station: agent-kit
+      linux_worker: wrapper
+
+  herdr:
+    track: upstream
+    version: "0.1.0"
+    upstream: "https://example.org/releases/herdr/v0.1.0"
+    binary_name: "herdr"
+    optional: true
+    applies_to:
+      profiles: ["station", "linux_worker", "laptop"]
+      adapter: "session_backend=herdr"
+    probe:
+      command: ["herdr", "--version"]
+      timeout_s: 3
+    owners:
+      darwin: mise
+      linux: mise
+
+  t3code:
+    track: upstream
+    version: "0.1.0"
+    upstream: "https://example.org/releases/t3code/v0.1.0"
+    binary_name: "t3"
+    optional: true
+    applies_to:
+      profiles: ["station", "laptop"]
+      adapter: "glass=t3code"
+    probe:
+      command: ["t3", "--version"]
+      timeout_s: 3
+    owners:
+      darwin: mise

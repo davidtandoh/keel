@@ -75,6 +75,16 @@ const TOOLS: &[(&str, &str, Handler)] = &[
         Handler::Diagnostic(crate::run_housekeep),
     ),
     (
+        "keel_workers",
+        "Report active and idle coding worker counts across configured hosts without exposing paths or prompts.",
+        Handler::Diagnostic(crate::run_workers_mcp),
+    ),
+    (
+        "keel_proposals",
+        "Summarize local Spec 19 benchmark proposals and experiment counts without exposing paths or private labels.",
+        Handler::Diagnostic(crate::run_proposals_mcp),
+    ),
+    (
         "keel_sessions_list",
         "List bounded local harness sessions.",
         Handler::SessionsList,
@@ -223,6 +233,53 @@ fn diagnostic_projection(tool: &str, report: &Value) -> Value {
                 })),
                 "refusal_reasons": refusal_reasons,
                 "tier2_categories": tier2_categories,
+            })
+        }
+        "keel_workers" => json!({
+            "total_workers": report["total_workers"].as_u64(),
+            "working": report["working"].as_u64(),
+            "idle": report["idle"].as_u64(),
+            "hosts_probed": report["hosts_probed"].as_u64(),
+            "hosts_unavailable_count": report["hosts_unavailable"].as_array().map(Vec::len),
+            "workers": rows(&report["workers"], |worker| json!({
+                "harness": label(&worker["harness"], &["codex", "claude", "antigravity", "kiro", "keel-loop", "other"]),
+                "state": label(&worker["state"], &["working", "idle"]),
+                "cpu_percent": worker["cpu_percent"].as_f64(),
+                "rss_mb": worker["rss_mb"].as_u64(),
+            })),
+        }),
+        "keel_proposals" => {
+            let projected_proposals = rows(&report["proposals"], |item| {
+                json!({
+                    "origin": label(&item["origin"], &["benchmark", "housekeep", "advisor", "manual"]),
+                    "risk_tier": label(&item["risk_tier"], &["safe", "review", "tier2", "high", "medium", "low"]),
+                    "status": label(
+                        &item["status"],
+                        &["pending", "approved", "applied", "rolled_back", "rejected"],
+                    ),
+                    "max_microdollars_per_attempt": item["max_microdollars_per_attempt"].as_u64(),
+                    "decision_count": item["decision_history"].as_array().map(Vec::len),
+                })
+            });
+            let count_status = |target: &str| -> usize {
+                projected_proposals
+                    .iter()
+                    .filter(|item| item["status"].as_str() == Some(target))
+                    .count()
+            };
+            json!({
+                "has_evidence_dir": report["has_evidence_dir"].as_bool().unwrap_or(false),
+                "proposal_count": projected_proposals.len(),
+                "experiment_count": report["experiments"].as_array().map(Vec::len).unwrap_or(0),
+                "audit_events_count": report["audit_events_count"].as_u64().unwrap_or(0),
+                "by_status": {
+                    "pending": count_status("pending"),
+                    "approved": count_status("approved"),
+                    "applied": count_status("applied"),
+                    "rolled_back": count_status("rolled_back"),
+                    "rejected": count_status("rejected"),
+                },
+                "proposals": projected_proposals,
             })
         }
         "keel_status" => json!({"hosts": rows(&report["hosts"], |host| json!({
@@ -617,5 +674,76 @@ mod diagnostic_tests {
         assert_eq!(metrics["swap_attribution"]["cause"], "active_pressure");
         assert!(!status.to_string().contains("fixture-private"));
         assert!(!status.to_string().contains("77773"));
+
+        let workers = diagnostic_projection(
+            "keel_workers",
+            &json!({
+                "total_workers": 2,
+                "working": 1,
+                "idle": 1,
+                "hosts_probed": 2,
+                "hosts_unavailable": [line],
+                "workers": [{
+                    "host": line,
+                    "pid": 77773,
+                    "harness": "codex",
+                    "state": "working",
+                    "cpu_percent": 42.5,
+                    "rss_mb": 256,
+                    "worktree": line,
+                    "branch": line,
+                    "summary": line,
+                    "current_action": line,
+                    "last_tool": line,
+                }]
+            }),
+        );
+        assert_eq!(workers["total_workers"], 2);
+        assert_eq!(workers["hosts_unavailable_count"], 1);
+        assert_eq!(workers["workers"][0]["harness"], "codex");
+        assert_eq!(workers["workers"][0]["state"], "working");
+        assert!(!workers.to_string().contains("fixture-private"));
+        assert!(!workers.to_string().contains("77773"));
+
+        let proposals = diagnostic_projection(
+            "keel_proposals",
+            &json!({
+                "has_evidence_dir": true,
+                "audit_events_count": 3,
+                "experiments": [{"id": line, "title": line}],
+                "proposals": [
+                    {
+                        "id": line,
+                        "proposal_hash": line,
+                        "origin": "benchmark",
+                        "risk_tier": "review",
+                        "status": "applied",
+                        "case": line,
+                        "summary": line,
+                        "affected_items": [line],
+                        "max_microdollars_per_attempt": 500,
+                        "baseline_sha256": line,
+                        "change_sha256": line,
+                        "evidence_digest": line,
+                        "decision_history": [{"action": "apply", "owner": line, "target": line}],
+                        "cli_commands": {"apply": line}
+                    },
+                    {
+                        "id": line,
+                        "origin": "housekeep",
+                        "risk_tier": "tier2",
+                        "status": line,
+                        "decision_history": []
+                    }
+                ]
+            }),
+        );
+        assert_eq!(proposals["has_evidence_dir"], true);
+        assert_eq!(proposals["proposal_count"], 2);
+        assert_eq!(proposals["experiment_count"], 1);
+        assert_eq!(proposals["audit_events_count"], 3);
+        assert_eq!(proposals["by_status"]["applied"], 1);
+        assert!(proposals["proposals"][1]["status"].is_null());
+        assert!(!proposals.to_string().contains("fixture-private"));
     }
 }

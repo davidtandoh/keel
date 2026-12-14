@@ -201,10 +201,11 @@ fn portable(fleet: &schema::Fleet, document: &mut Value) -> Result<()> {
         }
     }
     prune_map(document, "secrets", &["provider"])?;
-    document
+    let root = document
         .as_mapping_mut()
-        .context("expected fleet mapping")?
-        .insert(Value::from("stack_version"), Value::from(1));
+        .context("expected fleet mapping")?;
+    root.remove("source_override");
+    root.insert(Value::from("stack_version"), Value::from(1));
     Ok(())
 }
 

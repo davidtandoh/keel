@@ -41,6 +41,8 @@ pub enum Status {
 #[derive(Serialize)]
 pub struct Report {
     pub adapters: [Adapter; 6],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub adapter_alignment: Vec<crate::component::AdapterAlignment>,
 }
 
 impl Report {
@@ -48,6 +50,7 @@ impl Report {
         self.adapters
             .iter()
             .any(|adapter| adapter.status == Status::PolicyViolation)
+            || self.adapter_alignment.iter().any(|row| !row.aligned)
     }
 }
 
@@ -104,6 +107,7 @@ fn describe(fleet: Option<&Fleet>, config: Option<&Path>, mode: Mode) -> Report 
             secrets(fleet.and_then(|fleet| fleet.secrets.as_ref()), mode),
             previews(fleet.and_then(|fleet| fleet.previews.as_ref()), mode),
         ],
+        adapter_alignment: Vec::new(),
     }
 }
 

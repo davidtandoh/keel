@@ -256,7 +256,8 @@ pub(crate) fn host_pressure_items(
 }
 
 pub fn collect(fleet: Option<&Fleet>) -> Report {
-    collect_with_reports(fleet, &crate::diagnostic_reports(fleet, false))
+    let include_tools = fleet.is_some_and(crate::component::has_sibling_lock);
+    collect_with_reports(fleet, &crate::diagnostic_reports(fleet, include_tools))
 }
 
 pub(crate) fn collect_with_reports(
@@ -331,6 +332,9 @@ pub(crate) fn collect_with_reports(
     items.extend(host_pressure_items(&host_metrics, config_path));
     let tracing_health = fleet.and_then(crate::tracing::probe_health);
     items.extend(tracing_health_items(tracing_health.as_ref(), config_path));
+    if let Some(fleet) = fleet {
+        items.extend(crate::component::decision_items(fleet, reports));
+    }
     if let Ok(value) = loop_engine::list_read_only()
         && let Some(milestones) = value["milestones"].as_array()
     {

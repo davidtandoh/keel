@@ -81,7 +81,11 @@ use keel::{benchmark, experiment, json, local_file, proposals, workers};
 use keel::{dispatch, input, managed_fs, pipeline, session_backend};
 
 #[derive(Parser)]
-#[command(version, about = "Fleet operations for a Personal Software Factory")]
+#[command(
+    version,
+    about = "Stop your agent fleet from overloading your machines",
+    after_help = "Start here:\n  keel init             Preview or write fleet.yaml for this machine\n  keel governor status  Check machine readiness (green / yellow / red)\n  keel ui               Open Keel Studio in your browser\n  keel workers          See live coding workers\n  keel doctor           Run prerequisites and pressure checks\n  keel cleanup          Preview bounded disk and worktree cleanup (alias: housekeep)\n  keel proposals        Review pending proposals\n  keel mcp              Start read-only MCP diagnostics server"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -90,11 +94,13 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Inspect CI allowance and recent workflow health.
+    #[command(display_order = 50)]
     Ci {
         #[command(subcommand)]
         command: ci_budget::Command,
     },
     /// Preview rendered changes to fleet tracing and host policy.
+    #[command(display_order = 50)]
     Plan {
         #[command(flatten)]
         options: ConfigOptions,
@@ -102,6 +108,7 @@ enum Command {
         state_dir: PathBuf,
     },
     /// Reconcile rendered fleet artifacts and write an apply receipt.
+    #[command(display_order = 50)]
     Apply {
         #[command(flatten)]
         options: ConfigOptions,
@@ -113,42 +120,52 @@ enum Command {
         apply: bool,
     },
     /// List, probe, or add fleet hosts.
+    #[command(display_order = 50)]
     Host {
         #[command(subcommand)]
         command: host::HostCommand,
     },
     /// Inspect tracing health or send a small OTLP canary.
+    #[command(display_order = 50)]
     Tracing {
         #[command(subcommand)]
         command: tracing::Command,
     },
     /// Explore MLflow trace stories.
+    #[command(display_order = 50)]
     Traces {
         #[command(subcommand)]
         command: traces::Command,
     },
     /// Check repository decision records without reading external indexes.
+    #[command(display_order = 50)]
     Context {
         #[command(subcommand)]
         command: projects::ContextCommand,
     },
     /// Audit repositories in the local workshop.
+    #[command(display_order = 50)]
     Projects(projects::Options),
     /// Inspect scoped project factories.
+    #[command(display_order = 50)]
     Factory {
         #[command(subcommand)]
         command: factory::Command,
     },
     /// Read or change emergency stop flags.
+    #[command(display_order = 50)]
     Stop(control::Options),
     /// Inspect delivery and safety error budgets.
+    #[command(display_order = 50)]
     Slo {
         #[command(subcommand)]
         command: slo_status::Command,
     },
     /// Inspect fleet agent profiles and sign-in health.
+    #[command(display_order = 50)]
     Accounts(Options),
     /// Show live coding workers on this host or across the configured fleet.
+    #[command(display_order = 4)]
     Workers {
         #[command(flatten)]
         options: Options,
@@ -159,58 +176,76 @@ enum Command {
         command: Option<WorkersCommand>,
     },
     /// Preview or reconcile declared fleet drift.
+    #[command(display_order = 50)]
     Fleet {
         #[command(subcommand)]
         command: fleet_sync::Command,
     },
     /// Inspect the configured relay and aggregate outbox.
+    #[command(display_order = 50, visible_alias = "inbox")]
     FrontDoor {
         #[command(subcommand)]
         command: front_door::Command,
     },
     /// Inspect coordinator and mate hygiene.
+    #[command(display_order = 50)]
     Coordinators(Options),
     /// Show all open operator decisions.
+    #[command(display_order = 7)]
     Decisions(DecisionOptions),
     /// Reconcile a durable milestone loop.
+    #[command(display_order = 50)]
     Loop {
         #[command(subcommand)]
         command: loop_engine::LoopCommand,
     },
     /// Show hardware and tools on this host and configured SSH hosts.
+    #[command(display_order = 50)]
     Status(Options),
     /// Read saved network connectivity samples on declared hosts.
+    #[command(display_order = 50)]
     Network(Options),
     /// Check local prerequisites, resource pressure and config validity.
+    #[command(display_order = 5)]
     Doctor(DoctorOptions),
     /// Audit local and configured SSH hosts for hygiene findings.
+    #[command(display_order = 50)]
     Inspect(InspectOptions),
     /// Inspect or safely reclaim bounded host housekeeping candidates.
+    #[command(display_order = 6, visible_alias = "cleanup")]
     Housekeep(housekeep::Options),
     /// List, render or calculate the next local execution of fleet schedules.
+    #[command(display_order = 50)]
     Schedule(schedule::Options),
     /// Summarize recorded delivery, hygiene and maintenance outcomes.
+    #[command(display_order = 50)]
     Report(report::Options),
     /// Export a public stack recipe.
+    #[command(display_order = 50)]
     Export(export::Options),
     /// Unregister Keel-managed timers and hooks.
+    #[command(display_order = 50)]
     Eject(eject::Options),
     /// Preflight an ordered fleet upgrade. Apply only with --apply.
+    #[command(display_order = 50)]
     Upgrade(upgrade::Options),
     /// Evaluate load and worker admission.
+    #[command(display_order = 2)]
     Governor {
         #[command(subcommand)]
         command: GovernorCommand,
     },
     /// Search, propose, approve, and curate repository knowledge.
+    #[command(display_order = 50)]
     Kb {
         #[command(subcommand)]
         command: kb::Command,
     },
     /// Analyze offline receipts for skill decay and knowledge candidates.
+    #[command(display_order = 50, visible_alias = "skill-review")]
     Backpass(backpass::Options),
     /// Inspect or sync local harness instructions.
-    #[command(args_conflicts_with_subcommands = true)]
+    #[command(display_order = 50, args_conflicts_with_subcommands = true)]
     Method {
         #[command(flatten)]
         options: Options,
@@ -218,72 +253,91 @@ enum Command {
         command: Option<MethodCommand>,
     },
     /// Assemble read-only fleet and method evidence for advisor review.
+    #[command(display_order = 50)]
     Advise(advise::AdviseOptions),
     /// Evaluate a harness hook event from stdin.
+    #[command(display_order = 50)]
     Hook(hook::Options),
     /// Compare a policy against recorded events.
+    #[command(display_order = 50)]
     Replay {
         #[command(subcommand)]
         command: replay::Replay,
     },
     /// Preview or write a fleet manifest calibrated to this host.
+    #[command(display_order = 1)]
     Init(init::Options),
     /// Preview or apply a local Day-0 setup.
+    #[command(display_order = 50)]
     Onboard(onboard::Options),
     /// Plan a model comparison or score supplied attempts offline.
+    #[command(display_order = 50)]
     Benchmark {
         #[command(subcommand)]
         command: benchmark::Command,
     },
     /// Review cost-bounded benchmark changes for an isolated local config.
+    #[command(display_order = 8)]
     Proposals {
         #[command(subcommand)]
         command: proposals::Command,
     },
     /// Preview or apply the verified inverse of an offline proposal.
+    #[command(display_order = 50)]
     Rollback(proposals::Transition),
     /// Preview paired experiments offline.
+    #[command(display_order = 50)]
     Experiment {
         #[command(subcommand)]
         command: experiment::Command,
     },
     /// Preview or audit repository catalog descriptors.
+    #[command(display_order = 50)]
     Catalog {
         #[command(subcommand)]
         command: catalog::Command,
     },
     /// Print shell completions.
+    #[command(display_order = 50)]
     Completions {
         shell: worktree::completions::ShellKind,
     },
     /// Manage isolated Git worktree leases.
+    #[command(display_order = 50)]
     Worktree {
         #[command(subcommand)]
         command: worktree::Command,
     },
     /// Serve read-only diagnostics over MCP on stdin and stdout.
+    #[command(display_order = 9)]
     Mcp(mcp::Options),
     /// Search local harness session transcripts.
+    #[command(display_order = 50)]
     Sessions {
         #[command(subcommand)]
         command: sessions::Command,
     },
-    /// Serve a read-only local Ops Console.
+    /// Serve Keel Studio locally (read-only by default).
     #[cfg(feature = "ui")]
+    #[command(display_order = 3)]
     Ui(ui::Options),
     /// List, inspect, or cancel durable detached jobs.
+    #[command(display_order = 50)]
     Jobs {
         #[command(subcommand)]
         command: jobs::JobCommand,
     },
     /// Verify a task envelope and preview or record its admission.
+    #[command(display_order = 50)]
     Dispatch(EnvelopeOptions),
     /// Inspect declarative orchestration pipelines.
+    #[command(display_order = 50)]
     Pipeline {
         #[command(subcommand)]
         command: PipelineCommand,
     },
     /// Select an eligible host and signed-in account.
+    #[command(display_order = 50)]
     Route(router::Options),
     /// Internal detached job runner.
     #[command(name = "_run-job", hide = true)]
@@ -295,22 +349,28 @@ enum Command {
         scope: bool,
     },
     /// List or verify pinned binaries, or plan fleet tool synchronization.
+    #[command(display_order = 50)]
     Component {
         #[command(subcommand)]
         command: component::Command,
     },
     /// Preview or record a local SQLite and knowledge-base backup.
+    #[command(display_order = 50)]
     Backup(backup::Options),
     /// Publish load governor and OS pressure state.
+    #[command(display_order = 50)]
     Watch(watch::Options),
     /// Preview or scaffold an isolated worker demo.
+    #[command(display_order = 10)]
     Demo(demo::Options),
     /// Inspect pluggable ecosystem adapters and render their descriptors.
+    #[command(display_order = 50)]
     Adapter {
         #[command(subcommand)]
         command: AdapterCommand,
     },
     /// Emit the fleet-v2 JSON Schema.
+    #[command(display_order = 50)]
     Schema {
         #[arg(long)]
         output: Option<PathBuf>,
@@ -335,7 +395,13 @@ enum AdapterCommand {
     /// List all adapter selections and their safety invariants.
     List(AdapterOptions),
     /// Check local adapter readiness and fleet policy.
-    Check(AdapterOptions),
+    Check {
+        #[command(flatten)]
+        options: AdapterOptions,
+        /// Cross-check active adapters against a component lockfile.
+        #[arg(long)]
+        lock: Option<PathBuf>,
+    },
     /// Render adapter descriptors and any configured Obsidian index.
     Render(AdapterOptions),
     /// Print a tailnet-only preview command for a local branch port.
@@ -353,7 +419,7 @@ impl AdapterCommand {
     fn options(&self) -> &AdapterOptions {
         match self {
             Self::List(options)
-            | Self::Check(options)
+            | Self::Check { options, .. }
             | Self::Render(options)
             | Self::PreviewRoute { options, .. } => options,
         }
@@ -710,6 +776,23 @@ fn status_reports(fleet: Option<&Fleet>) -> Vec<HostReport<probe::System>> {
             host.target,
             host.model
                 .and_then(|model| model.firstmate_checkout.as_deref()),
+        )
+    })
+}
+
+fn status_reports_for_tools(
+    fleet: Option<&Fleet>,
+    extra_tools: &[&str],
+) -> Vec<HostReport<probe::System>> {
+    if extra_tools.is_empty() {
+        return status_reports(fleet);
+    }
+    host_reports(fleet, |host| {
+        probe::status_with_extra_tools(
+            host.target,
+            host.model
+                .and_then(|model| model.firstmate_checkout.as_deref()),
+            extra_tools,
         )
     })
 }
@@ -1186,6 +1269,19 @@ pub(crate) fn run_housekeep(options: Options, out: &mut impl Write) -> Result<Ex
     housekeep::run(opts, out)
 }
 
+pub(crate) fn run_workers_mcp(options: Options, out: &mut impl Write) -> Result<ExitCode> {
+    let fleet = load(&options)?;
+    let roster = worker_roster(fleet.as_ref(), None)?;
+    json(out, &roster)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn run_proposals_mcp(_options: Options, out: &mut impl Write) -> Result<ExitCode> {
+    let evidence = ui::load_method_evidence_default();
+    json(out, &evidence)?;
+    Ok(ExitCode::SUCCESS)
+}
+
 fn governor_report<'a>(
     system: &'a Result<probe::System>,
     fallback: &'a probe::Metrics,
@@ -1202,10 +1298,10 @@ fn governor_report<'a>(
 fn run_adapter(command: AdapterCommand, out: &mut impl Write) -> Result<ExitCode> {
     let options = command.options();
     let fleet = schema::load(&options.config)?;
-    let mode = match &command {
-        AdapterCommand::List(_) => adapters::Mode::List,
-        AdapterCommand::Check(_) => adapters::Mode::Check,
-        AdapterCommand::Render(_) => adapters::Mode::Render,
+    let (mode, lock) = match &command {
+        AdapterCommand::List(_) => (adapters::Mode::List, None),
+        AdapterCommand::Check { lock, .. } => (adapters::Mode::Check, lock.as_deref()),
+        AdapterCommand::Render(_) => (adapters::Mode::Render, None),
         AdapterCommand::PreviewRoute { branch, port, .. } => {
             let route = adapters::preview_route(&fleet, branch, *port)?;
             if options.json {
@@ -1216,7 +1312,12 @@ fn run_adapter(command: AdapterCommand, out: &mut impl Write) -> Result<ExitCode
             return Ok(ExitCode::SUCCESS);
         }
     };
-    let report = adapters::report(&fleet, &options.config, mode);
+    let mut report = adapters::report(&fleet, &options.config, mode);
+    if mode == adapters::Mode::Check
+        && let Some(lock_path) = lock
+    {
+        report.adapter_alignment = component::check_adapter_alignment(&fleet, &report, lock_path)?;
+    }
     if options.json {
         json(out, &report)?;
     } else {
@@ -1237,6 +1338,13 @@ fn run_adapter(command: AdapterCommand, out: &mut impl Write) -> Result<ExitCode
                     terminal(&serde_json::to_string(&adapter.descriptor)?)
                 )?;
             }
+        }
+        for alignment in &report.adapter_alignment {
+            writeln!(
+                out,
+                "pin_alignment {} ({}) [{}] — {}",
+                alignment.slot, alignment.choice, alignment.status, alignment.detail,
+            )?;
         }
     }
     Ok(exit(

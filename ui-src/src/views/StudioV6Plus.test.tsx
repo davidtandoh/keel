@@ -117,7 +117,7 @@ it.each([
     expect(summary.getByText("Fleet Health")).toBeTruthy();
     expect(summary.getByText(health)).toBeTruthy();
     const admission = within(
-      summary.getByRole("button", { name: /Graduated Admission/ }),
+      summary.getByRole("button", { name: /Machine Readiness/ }),
     );
     for (const [index, color] of ["Green", "Yellow", "Red"].entries()) {
       expect(admission.getByText(`${color} ${counts[index]}`)).toBeTruthy();

@@ -94,6 +94,10 @@ pub struct Tool {
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_parity: Option<bool>,
 }
 
 pub fn probe_local(with_tools: bool) -> Result<System> {
@@ -242,6 +246,32 @@ pub fn status(target: Target<'_>, firstmate_checkout: Option<&str>) -> Result<Sy
     status_with_budget(target, firstmate_checkout, 35, false)
 }
 
+pub fn status_with_extra_tools(
+    target: Target<'_>,
+    firstmate_checkout: Option<&str>,
+    extra_tools: &[&str],
+) -> Result<System> {
+    let mut args = vec!["--status"];
+    if let Some(checkout) = firstmate_checkout {
+        args.extend(["--firstmate-checkout", checkout]);
+    }
+    args.extend_from_slice(TOOLS);
+    args.push("rex");
+    for &tool in extra_tools {
+        if !TOOLS.contains(&tool)
+            && tool != "rex"
+            && !tool.is_empty()
+            && !tool.starts_with('-')
+            && !tool.contains(['/', '\\'])
+            && !tool.chars().any(char::is_control)
+            && !args.contains(&tool)
+        {
+            args.push(tool);
+        }
+    }
+    read_diagnostic_with_extra(target, &args, 35, true, false, extra_tools)
+}
+
 pub fn status_with_budget(
     target: Target<'_>,
     firstmate_checkout: Option<&str>,
@@ -274,6 +304,17 @@ fn read_diagnostic(
     tools: bool,
     detailed: bool,
 ) -> Result<System> {
+    read_diagnostic_with_extra(target, args, seconds, tools, detailed, &[])
+}
+
+fn read_diagnostic_with_extra(
+    target: Target<'_>,
+    args: &[&str],
+    seconds: u64,
+    tools: bool,
+    detailed: bool,
+    extra_tools: &[&str],
+) -> Result<System> {
     let limit = Instant::now() + Duration::from_secs(seconds);
     let deadline = target
         .deadline()
@@ -281,23 +322,34 @@ fn read_diagnostic(
     let bytes = target.shell(SYSTEM_PROBE, args, seconds)?;
     let output = std::str::from_utf8(&bytes).context("probe output is not UTF-8")?;
     if detailed && target.is_local() && output.lines().any(|line| line == "sample_proc\t1") {
-        return parse_system_with_sample(
+        return parse_system_with_sample_and_extra(
             output,
             tools,
             Some(sample_swap(Path::new("/proc"), deadline)),
+            extra_tools,
         );
     }
-    parse_system(output, tools)
+    parse_system_with_sample_and_extra(output, tools, None, extra_tools)
 }
 
 fn parse_system(output: &str, with_tools: bool) -> Result<System> {
-    parse_system_with_sample(output, with_tools, None)
+    parse_system_with_sample_and_extra(output, with_tools, None, &[])
 }
 
+#[cfg(test)]
 fn parse_system_with_sample(
     output: &str,
     with_tools: bool,
     sample: Option<SwapSample>,
+) -> Result<System> {
+    parse_system_with_sample_and_extra(output, with_tools, sample, &[])
+}
+
+fn parse_system_with_sample_and_extra(
+    output: &str,
+    with_tools: bool,
+    sample: Option<SwapSample>,
+    extra_tools: &[&str],
 ) -> Result<System> {
     let fields: BTreeMap<_, _> = output
         .lines()
@@ -311,10 +363,24 @@ fn parse_system_with_sample(
     let metric = |key| fields.get(key).and_then(|value| value.parse::<u64>().ok());
     let tool = |name: &str| {
         let value = fields.get(name).copied().unwrap_or_default();
+        let (present, version) = match value {
+            "" => (false, None),
+            "present" => (true, None),
+            version => (true, Some(version.to_owned())),
+        };
+        let (mut commit, origin, manifest_parity) = tool_metadata(name, &fields);
+        if name == "firstmate" && commit.is_none() {
+            commit = version
+                .as_deref()
+                .filter(|value| crate::upgrade::valid_sha(value))
+                .map(str::to_owned);
+        }
         Tool {
-            present: !value.is_empty(),
-            version: (!value.is_empty() && value != "present").then(|| value.to_owned()),
-            commit: None,
+            present,
+            version,
+            commit,
+            origin,
+            manifest_parity,
         }
     };
     let total = metric("ram_total_bytes").filter(|total| *total > 0);
@@ -354,31 +420,17 @@ fn parse_system_with_sample(
     let tools = with_tools.then(|| {
         TOOLS
             .iter()
-            .map(|&name| {
-                let value = fields.get(name).copied().unwrap_or_default();
-                let (present, version) = match value {
-                    "" => (false, None),
-                    "present" => (true, None),
-                    version => (true, Some(version.to_owned())),
-                };
-                let commit = match name {
-                    "omnigent" => omnigent_commit(&fields),
-                    "firstmate" => version
-                        .as_deref()
-                        .filter(|value| crate::upgrade::valid_sha(value))
-                        .map(str::to_owned),
-                    _ => None,
-                };
-                (
-                    name.to_owned(),
-                    Tool {
-                        present,
-                        version,
-                        commit,
-                    },
-                )
-            })
+            .map(|&name| (name.to_owned(), tool(name)))
             .collect()
+    });
+    let extra_tools_map = with_tools.then(|| {
+        let mut map = BTreeMap::from([("rex".to_owned(), tool("rex"))]);
+        for &name in extra_tools {
+            if !TOOLS.contains(&name) && name != "rex" {
+                map.insert(name.to_owned(), tool(name));
+            }
+        }
+        map
     });
     Ok(System {
         hostname: required("hostname")?,
@@ -403,7 +455,7 @@ fn parse_system_with_sample(
             process_sample_status,
         },
         tools,
-        extra_tools: with_tools.then(|| BTreeMap::from([("rex".to_owned(), tool("rex"))])),
+        extra_tools: extra_tools_map,
         tailscale: fields
             .get("tailscale_status")
             .map(|value| (*value).to_owned()),
@@ -738,19 +790,75 @@ fn classify_swap_attribution(telemetry: SwapTelemetry) -> Option<SwapAttribution
     })
 }
 
-fn omnigent_commit(fields: &BTreeMap<&str, &str>) -> Option<String> {
-    let value = *fields.get("omnigent_commit")?;
-    if crate::upgrade::valid_sha(value) {
-        return Some(value.to_owned());
+fn tool_metadata(
+    name: &str,
+    fields: &BTreeMap<&str, &str>,
+) -> (Option<String>, Option<String>, Option<bool>) {
+    let mut commit = None;
+    let mut origin = None;
+    let mut manifest_parity = None;
+
+    let commit_key = format!("{name}_commit");
+    if let Some(&value) = fields.get(commit_key.as_str()) {
+        if crate::upgrade::valid_sha(value) {
+            commit = Some(value.to_owned());
+        } else if let Ok(receipt) = serde_json::from_str::<serde_json::Value>(value) {
+            let current = receipt["status"] == "current";
+            if current {
+                commit = receipt["first"]["commit"]
+                    .as_str()
+                    .or_else(|| receipt["commit"].as_str())
+                    .filter(|sha| crate::upgrade::valid_sha(sha))
+                    .map(str::to_owned);
+            }
+            origin = receipt["first"]["source_url"]
+                .as_str()
+                .or_else(|| receipt["first"]["origin"].as_str())
+                .or_else(|| receipt["source_url"].as_str())
+                .or_else(|| receipt["origin"].as_str())
+                .filter(|val| !val.trim().is_empty())
+                .map(str::to_owned);
+            manifest_parity = receipt["manifest_parity"]
+                .as_bool()
+                .or_else(|| receipt["first"]["manifest_parity"].as_bool())
+                .or_else(|| receipt["hotfix"].as_bool().map(|hotfix| !hotfix))
+                .or_else(|| {
+                    receipt["status"]
+                        .as_str()
+                        .filter(|status| *status == "unmanaged_hotfix" || *status == "hotfix")
+                        .map(|_| false)
+                });
+        }
     }
-    let receipt: serde_json::Value = serde_json::from_str(value).ok()?;
-    if receipt["status"] != "current" {
-        return None;
+
+    let origin_key = format!("{name}_origin");
+    let source_key = format!("{name}_source");
+    if let Some(&value) = fields
+        .get(origin_key.as_str())
+        .or_else(|| fields.get(source_key.as_str()))
+        && !value.trim().is_empty()
+    {
+        origin = Some(value.trim().to_owned());
     }
-    receipt["first"]["commit"]
-        .as_str()
-        .filter(|sha| crate::upgrade::valid_sha(sha))
-        .map(str::to_owned)
+
+    let parity_key = format!("{name}_manifest_parity");
+    if let Some(&value) = fields.get(parity_key.as_str()) {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "ok" => manifest_parity = Some(true),
+            "false" | "0" | "mismatch" | "fail" => manifest_parity = Some(false),
+            _ => {}
+        }
+    }
+    let hotfix_key = format!("{name}_hotfix");
+    if let Some(&value) = fields.get(hotfix_key.as_str()) {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => manifest_parity = Some(false),
+            "false" | "0" | "no" => manifest_parity = Some(true),
+            _ => {}
+        }
+    }
+
+    (commit, origin, manifest_parity)
 }
 
 // Use the same OS probes on both sides of SSH. Strip locale-dependent number
@@ -974,20 +1082,28 @@ tool_reading() {
     *) version=$(version_probe "$tool_bin" --version | awk 'NF && !seen++ {print substr($0, 1, 240)}') ;;
   esac
   printf '%s\t%s\n' "$tool" "${version:-present}"
-  if [ "$tool" = omnigent ] && [ -n "$status_probe" ]; then
-    case "$os" in
-      Darwin)
-        if command -v agent-kit >/dev/null 2>&1 && [ -n "${HOME:-}" ]; then
-          receipt=$(agent-kit observe --state-dir "$HOME/.agents/state/observation" serve cli-link --check --json 2>/dev/null | head -c 65536 | tr -d '\r\n')
-          printf 'omnigent_commit\t%s\n' "$receipt"
-        fi
-        ;;
-      Linux)
-        if [ -f /opt/omnigent/current/commit ]; then
-          printf 'omnigent_commit\t%s\n' "$(head -c 41 /opt/omnigent/current/commit)"
-        fi
-        ;;
-    esac
+  if [ -n "$status_probe" ]; then
+    if [ -d "/opt/$tool/current" ]; then
+      if [ -f "/opt/$tool/current/commit" ]; then
+        printf '%s_commit\t%s\n' "$tool" "$(head -c 41 "/opt/$tool/current/commit")"
+      fi
+      if [ -f "/opt/$tool/current/origin" ]; then
+        printf '%s_origin\t%s\n' "$tool" "$(head -c 512 "/opt/$tool/current/origin" | tr -d '\r\n')"
+      fi
+      if [ -f "/opt/$tool/current/hotfix" ]; then
+        printf '%s_hotfix\t%s\n' "$tool" "$(head -c 16 "/opt/$tool/current/hotfix" | tr -d '\r\n')"
+      fi
+      if [ -f "/opt/$tool/current/manifest_parity" ]; then
+        printf '%s_manifest_parity\t%s\n' "$tool" "$(head -c 16 "/opt/$tool/current/manifest_parity" | tr -d '\r\n')"
+      fi
+    fi
+    if [ -n "${HOME:-}" ] && [ -f "$HOME/.local/state/keel/origins/$tool" ] && [ ! -L "$HOME/.local/state/keel/origins/$tool" ]; then
+      printf '%s_origin\t%s\n' "$tool" "$(head -c 512 "$HOME/.local/state/keel/origins/$tool" | tr -d '\r\n')"
+    fi
+    if [ "$tool" = omnigent ] && [ "$os" = Darwin ] && command -v agent-kit >/dev/null 2>&1 && [ -n "${HOME:-}" ] && [ -d "$HOME/.agents/state/observation" ]; then
+      receipt=$(agent-kit observe --state-dir "$HOME/.agents/state/observation" serve cli-link --check --json 2>/dev/null | head -c 65536 | tr -d '\r\n')
+      [ -z "$receipt" ] || printf 'omnigent_commit\t%s\n' "$receipt"
+    fi
   fi
 }
 # Bound simultaneous version commands per host. Emit rows in input order

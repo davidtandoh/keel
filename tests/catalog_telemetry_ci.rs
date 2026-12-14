@@ -522,6 +522,8 @@ esac
         .args(["--exact", "ci_collection_child_probe", "--nocapture"])
         .env("PATH", format!("{}:/usr/bin:/bin", fixture.0.display()))
         .env("KEEL_CI_FIXTURE", &fixture.0)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()?;
     assert!(
         output.status.success(),

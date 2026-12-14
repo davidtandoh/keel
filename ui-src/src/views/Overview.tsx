@@ -373,7 +373,7 @@ function ControlSummary({
         onClick={() => openGovernor(c)}
         disabled={!e.governor}
       >
-        <span className="ov-control-label">Graduated Admission</span>
+        <span className="ov-control-label">Machine Readiness</span>
         <span className="ov-admission-counts">
           <Pill tone={admission.green > 0 ? "good" : ""}>
             Green {admission.green}
@@ -385,8 +385,8 @@ function ControlSummary({
         </span>
         <span className="hint">
           {e.governor?.state
-            ? `Local policy: ${e.governor.state}`
-            : "Awaiting admission telemetry"}
+            ? `Ready · Limit · Hold (${e.governor.state})`
+            : "Ready · Limit · Hold (probing)"}
         </span>
       </button>
 

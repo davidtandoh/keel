@@ -13,16 +13,17 @@ export const layerNames: Words = {
   guardrails: "Guardrails",
   runtime: "Runtime",
 };
-// The "glass" slot is the session backend; its internal name never reaches a label.
+// The "glass" slot is the worker UI adapter; session_backend manages panes.
 export const componentNames: Words = {
-  glass: "Session Backend",
+  glass: "Worker UI",
+  session_backend: "Session Manager",
   knowledge: "Knowledge",
   tracing: "Tracing",
   schedules: "Schedules",
   fleet: "Fleet",
   governor: "Governor",
   secrets: "Secrets",
-  front_door: "Front Door",
+  front_door: "Inbox Relay",
   voice: "Voice",
   previews: "Previews",
 };

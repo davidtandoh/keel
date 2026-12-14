@@ -1,8 +1,8 @@
 # Keel
 
-> **Run AI coding agents on your own machines.** Keel shows what each worker is doing, checks whether a host can take on more work, and lets you take over a session from Studio.
+> **Stop your agent fleet from overloading your machines.** Keel checks whether a host has headroom before new AI coding agents start, shows live workers, and lets you take over a session from Studio.
 
-`v0.1.0` · `MIT License` · `macOS & Linux (arm64 / x86_64)` · `Zero Node runtime`
+`v0.1.1` · `MIT License` · `macOS & Linux (arm64 / x86_64)` · `Zero Node runtime`
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/overview-dark.png">
@@ -22,7 +22,7 @@
 
 ## Quick Start
 
-Install the `v0.1.0` binary via Homebrew or the standalone installer (or [build Keel from source](#build-and-run)):
+Install the `v0.1.1` release (or [build from source](#build-and-run)):
 
 ```sh
 # Homebrew (macOS and Linux)
@@ -31,16 +31,18 @@ brew install "$formula" && brew test "$formula"
 ```
 
 ```sh
-# Alternatively, install to ~/.local/bin after the v0.1.0 archives are published.
+# Alternatively, install to ~/.local/bin
 repo=davidtandoh/keel
-curl -fsSL "https://raw.githubusercontent.com/$repo/v0.1.0/packaging/install.sh" | sh -s -- --repo "$repo" --version v0.1.0
+curl -fsSL "https://raw.githubusercontent.com/$repo/v0.1.1/packaging/install.sh" | sh -s -- --repo "$repo" --version v0.1.1
 ```
 
-Create a single-host manifest and open Studio at `http://127.0.0.1:7420`.
+Create a single-host manifest, check machine readiness, and open Studio at `http://127.0.0.1:7420`:
 
 ```sh
 mkdir -p ~/.config/keel
-keel init --profile laptop --output ~/.config/keel/fleet.yaml --apply && keel ui --config ~/.config/keel/fleet.yaml
+keel init --profile laptop --output ~/.config/keel/fleet.yaml --apply
+keel governor status --json
+keel ui --config ~/.config/keel/fleet.yaml
 ```
 
 No manifest yet? Run `keel ui` standalone for local diagnostics, or `keel demo --dir ./keel-demo --apply` for an isolated sandbox repository.
@@ -49,62 +51,57 @@ No manifest yet? Run `keel ui` standalone for local diagnostics, or `keel demo -
 
 ## How it works
 
-1. **Watch.** Keel checks local and SSH machine health. Studio shows live workers, memory pressure, and free disk space.
-2. **Admit work.** Before starting background work, Keel rates each machine Green (ready), Yellow (limit parallel launches), or Red (hold safely), alongside model quotas and stop flags.
-3. **Compare results.** Use `keel experiment plan` to lock a fair test from the same commit, then run `keel benchmark score` to compare outcomes, speed, and token usage.
-4. **Review changes.** Inspect suggested config or prompt edits with `keel proposals` (every applied edit keeps a clean undo snapshot). Preview disk cleanup separately with `keel housekeep --dry-run`.
+1. **Watch.** Keel reads local and remote host metrics. Studio shows workers, memory pressure and free disk space.
+2. **Admit work.** Before a launch, the governor checks host limits. Green allows work, yellow limits it and red holds it. Routing also checks provider quotas and stop flags.
+3. **Compare results.** Use `keel experiment plan` to plan paired runs. Use `keel benchmark score` to compare recorded outcomes, time and resource use.
+4. **Review changes.** Inspect suggested changes with `keel proposals`. Preview host cleanup separately with `keel housekeep --dry-run`.
 
 ---
 
-## A real side-by-side test (Pilot v0.1)
+## Workflow Pack Pilot v0.1 (keel-pack + Codex, N=1)
 
-We tested Keel on a real bug in its own cleanup command: when `keel housekeep` hit a huge `~/.npm/_npx` cache folder, it spent its entire scan budget there and never checked stale worktrees or trace databases. We gave that exact bug to Codex twice from the same Git commit — once plain, and once with Keel's debugging and delivery workflow — then had Claude grade both fixes blind.
+**Pilot v0.1 (N=1; evaluates `keel-pack` + Codex, not Keel's admission governor; replication required: N>=5 across >=2 task families)**
 
-| Metric | Plain Codex | Codex + workflow | Difference |
+One pair of Codex runs tackled the same task in isolated worktrees at the same commit. The task was to keep a large cache from exhausting the housekeeping scan budget before other categories could be checked. The baseline ran first. Both patches passed the acceptance checks.
+
+| Metric | Arm A — Baseline | Arm B — Method-Guided | B vs A |
 | --- | ---: | ---: | ---: |
-| Tests passed | Passed | Passed | Both fixed the bug |
-| Time to fix | 10m 26s | 7m 16s | 30% faster |
-| Shell commands run | 107 | 70 | 35% fewer |
-| Input tokens (incl. cached) | 6.84M | 3.48M | 49% fewer |
-| Output tokens | 17.0k | 13.4k | 21% fewer |
-| Blind Claude code review | 15 / 20 | 18 / 20 | +3 points |
+| Outcome | accepted | accepted | 0 regressions |
+| Wall time | 625.8s | 435.8s | -30.4% |
+| Shell commands | 107 | 70 | -34.6% |
+| Input tokens (including cached) | 6.84M | 3.48M | -49.1% |
+| Output tokens | 17.0k | 13.4k | -21.4% |
+| Blind review | 15/20 | 18/20 | +3 points |
 
-One bug fix isn't statistical proof — run 5 or more tasks on your own repo before changing defaults (two other planned tasks had no recorded runs, and dollar costs weren't tracked under subscription pricing).
+The scorecard found no predeclared regression in this pair. Two other planned pairs had no results. Subscription pricing left dollar costs unknown. This single task cannot establish a general advantage.
 
-Run your own comparison in two commands:
+![Keel Studio Method view with experiment results and change proposals](docs/assets/method-light.png)
 
-```sh
-keel experiment plan --case docs/experiment-case.json --json
-keel benchmark score --suite examples/benchmarks/suite.json --results examples/benchmarks/results.json
-```
-
-![Keel Studio Method view with side-by-side results and undoable change proposals](docs/assets/method-light.png)
-
-See the [benchmark scoring example](docs/model-benchmark-example.md) and [method impact guide](docs/method-impact.md) for the full input schema.
+See the [benchmark scoring example](docs/model-benchmark-example.md) and [method impact guide](docs/method-impact.md) to plan your own comparison.
 
 ---
 
-## Modular Opt-In Rungs
+## Start Small, Add Optional Layers
 
-- **Rung 1 — One laptop.** Run Studio and inspect local workers with one binary. No remote host, database or daemon is required.
-- **Rung 2 — One station and an optional laptop.** Connect a station over SSH, choose a worker interface and optionally collect traces.
-- **Rung 3 — Larger fleets.** Add Linux workers or more stations. Use the same adapter settings to choose how to view and control workers.
+- **Level 1 — One laptop.** Run Studio and inspect local workers with one binary. No remote host, database or daemon is required.
+- **Level 2 — One workstation and an optional laptop.** Connect a workstation over SSH, choose a worker UI adapter and optionally collect traces.
+- **Level 3 — Larger fleets.** Add Linux workers or more workstations. Use the same adapter settings to choose how to view and control workers.
 
 ---
 
 ## Pluggable Adapter Slots
 
-The worker interface (`glass`) starts at `terminal` and `session_backend` starts at `auto`. You can swap in **[Omnigent](https://github.com/davidtandoh/keel-adapters/blob/main/glass/omnigent.md)** (a multi-agent web workspace wired to Keel's fleet governor and read-only MCP), **[T3 Code](https://github.com/davidtandoh/keel-adapters/blob/main/glass/t3code.md)** (`t3`), or **[Herdr](https://github.com/davidtandoh/keel-adapters/blob/main/glass/herdr.md)** (`herdr`) for UI and/or panes — changing any slot leaves fleet state, governor budgets, and tool permissions intact.
+The worker interface (`glass`) starts at `terminal`. The pane manager (`session_backend`) starts at `auto`. You can choose `herdr` for either or both. For example, Herdr can provide the interface while `tmux` manages panes. Changing one slot leaves the other unchanged.
 
-| Slot | Supported Choices | What stays protected |
+| Slot | Supported Choices | Safety Invariant |
 | --- | --- | --- |
-| `glass` | `terminal` (default), `t3code`, `herdr`, `omnigent` | Swapping your UI keeps machine limits, worktrees, and permissions intact |
-| `session_backend` | `auto` (default), `herdr`, `tmux`, `rex`, `none` | Sessions open view-only; you have to take over before typing |
-| `knowledge` | `git-markdown-fts` (default), `obsidian-vault`, `hybrid-vector`, `external-mcp` | Read-only search by default; edits require a reviewed proposal |
-| `front_door` | `grok-bot` (opt-in, `enabled: false` default) | Read-only status checks and inbox access; shell and privileged actions stay blocked |
-| `tracing` | `mlflow` (default), `otlp` (`loopback` or `tailnet-only`) | Optional, with caps on local disk usage and retention |
+| `glass` | `terminal` (default), `t3code`, `herdr`, `omnigent` | Preserves fleet state, governor budgets, and tool permissions |
+| `session_backend` | `auto` (default), `herdr`, `tmux`, `rex`, `none` | Watch starts read-only. Input requires a lease. |
+| `knowledge` | `git-markdown-fts` (default), `obsidian-vault`, `hybrid-vector`, `external-mcp` | Read-only index access with `proposal-first` writes by default |
+| `front_door` | `grok-bot` (opt-in, `enabled: false` default) | Read-only diagnostics and inbox access, with no shell or privileged actions |
+| `tracing` | `mlflow` (default), `otlp` (`loopback` or `tailnet-only`) | Optional, with limits on local storage and export time |
 
-To switch from `terminal` to **Omnigent**, **T3 Code**, or **Herdr**, use Rung 2 (`station`) or Rung 3 and copy a ready recipe from [`keel-adapters`](https://github.com/davidtandoh/keel-adapters). Save this complete example as a separate `fleet.yaml` alongside your Quick Start config:
+To switch from `terminal` to T3 Code, configure a workstation (`Level 2` or `Level 3`, `rung: 2` in `fleet.yaml`). The same applies to Herdr and Omnigent as worker UIs. Save this complete example as a separate `fleet.yaml` to test it alongside the Quick Start laptop configuration.
 
 ```yaml
 schema_version: "2"
@@ -113,18 +110,18 @@ hosts:
   local:
     profile: station
     connection: {kind: local}
-    capabilities: [core, omnigent]
+    capabilities: [core]
 glass:
-  adapter: omnigent # or: t3code | herdr | terminal
+  adapter: t3code
 session_backend:
-  default: auto     # or: tmux | herdr | rex | none
+  default: auto
 ```
 
-Run `keel adapter check --config fleet.yaml --json` and look for `ready` under `glass`. See the [adapter guide](ADOPTION.md) and [`keel-adapters`](https://github.com/davidtandoh/keel-adapters) for Omnigent, T3 Code, Herdr, knowledge, and OTLP filter recipes.
+Run `keel adapter check --config fleet.yaml --json`. Look for `ready` in the `glass` entry. If it reports `unavailable`, check that `t3 --version` works. See the [adapter guide](ADOPTION.md) for the other choices.
 
 ---
 
-## Verified Harnesses
+## Verified Coding Agents
 
 [Register read-only Model Context Protocol (MCP) tools for your harness](ADOPTION.md#register-read-only-keel-mcp). You can also define custom harnesses under `harnesses:` in `fleet.yaml`.
 
@@ -151,8 +148,7 @@ cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo
 
 ## Docs & OSS Packaging
 
-- **Adoption & Adapter Swap Guide:** [ADOPTION.md](ADOPTION.md) — Rung 1/2/3 setup, `glass` / `session_backend` swaps, troubleshooting.
+- **Adoption & Adapter Swap Guide:** [ADOPTION.md](ADOPTION.md) — Level 1/2/3 setup, `glass` / `session_backend` swaps, troubleshooting.
 - **Full CLI, Config & HTTP API Reference:** [docs/cli-reference.md](docs/cli-reference.md).
 - **Architecture & Security:** [docs/context.md](docs/context.md) · [docs/design.md](docs/design.md) · [docs/security-model.md](docs/security-model.md) · [docs/specs/README.md](docs/specs/README.md).
 - **Standalone Export:** [docs/standalone-export.md](docs/standalone-export.md).
-- **Ecosystem:** [`keel-pack`](https://github.com/davidtandoh/keel-pack) (18 starter skills, rules, and safety hooks) · [`keel-adapters`](https://github.com/davidtandoh/keel-adapters) (Omnigent, T3 Code, Herdr, tmux/Rex, knowledge, harnesses, and OTLP filter recipes) · [`homebrew-tap`](https://github.com/davidtandoh/homebrew-tap) (macOS & Linux Homebrew formula).

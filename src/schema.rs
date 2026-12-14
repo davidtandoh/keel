@@ -18,6 +18,17 @@ const MAX_HOSTS: usize = 128;
 pub const GIB: u64 = 1024 * 1024 * 1024;
 pub const MIB: u64 = 1024 * 1024;
 
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SourceOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 4, max = 8))]
+    pub track: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 2048))]
+    pub fork: Option<String>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Fleet {
@@ -51,6 +62,9 @@ pub struct Fleet {
     pub voice: Option<Voice>,
     pub secrets: Option<Secrets>,
     pub previews: Option<Previews>,
+    #[serde(default)]
+    #[schemars(extend("maxProperties" = 64))]
+    pub source_override: BTreeMap<String, SourceOverride>,
     #[serde(skip)]
     #[schemars(skip)]
     pub config_digest: String,
@@ -994,11 +1008,11 @@ fn yaml_diagnostic(reason: &str, error: &serde_yaml_ng::Error) -> anyhow::Error 
     }
 }
 
-pub(crate) fn check_yaml(body: &str) -> Result<()> {
+pub fn check_yaml(body: &str) -> Result<()> {
     check_yaml_structure(body, true)
 }
 
-pub(crate) fn check_yaml_structure(body: &str, strict_scalars: bool) -> Result<()> {
+pub fn check_yaml_structure(body: &str, strict_scalars: bool) -> Result<()> {
     let mut parser = Parser::new_from_str(body);
     let mut depth = 0;
     let mut documents = 0;
@@ -1180,6 +1194,30 @@ fn valid_deploy_url(url: &str) -> bool {
         && valid_tracing_endpoint(authority)
 }
 
+pub fn valid_source_url(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > 2048
+        || value.contains(['@', '\\'])
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+        || value.split(['/', '\\']).any(|part| part == "..")
+    {
+        return false;
+    }
+    if let Some((scheme, rest)) = value.split_once("://") {
+        let valid_scheme = !scheme.is_empty()
+            && scheme
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_lowercase)
+            && scheme.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'.' | b'-')
+            });
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return valid_scheme && !authority.is_empty();
+    }
+    true
+}
+
 pub fn valid_agent_profile_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id.bytes().all(|byte| {
@@ -1342,6 +1380,30 @@ impl Fleet {
         }
         if let Some(config) = &self.session_backend {
             config.validate()?;
+        }
+        ensure!(
+            self.source_override.len() <= 64,
+            "source_override must contain at most 64 entries"
+        );
+        for (component, entry) in &self.source_override {
+            ensure!(
+                valid_agent_profile_id(component)
+                    && !component.starts_with('.')
+                    && !component.starts_with('-'),
+                "invalid source_override component name"
+            );
+            if let Some(track) = &entry.track {
+                ensure!(
+                    matches!(track.as_str(), "upstream" | "fork"),
+                    "source_override track must be \"upstream\" or \"fork\""
+                );
+            }
+            if let Some(fork) = &entry.fork {
+                ensure!(
+                    valid_source_url(fork),
+                    "source_override fork must be a valid URL/ref without whitespace, control characters, or embedded credentials"
+                );
+            }
         }
         ensure!(
             self.agent_profiles.len() <= 16,

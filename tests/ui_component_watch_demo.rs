@@ -244,7 +244,7 @@ fn ui_serves_live_read_only_routes_and_stops_on_eof() {
         assert!(headers.contains("X-Content-Type-Options: nosniff"));
         match path {
             "/" => {
-                assert!(body.contains("Keel Ops Console · Studio"));
+                assert!(body.contains("Keel Studio"));
                 assert!(!body.contains(" style="));
                 assert!(!body.contains("<style"));
                 assert!(!body.contains("<script>"));

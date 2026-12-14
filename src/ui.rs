@@ -648,11 +648,7 @@ impl Snapshots {
 
     fn method_evidence(&self, manifest: &Manifest, refresh: bool) -> Result<Value> {
         progressive(&self.method_evidence, manifest, refresh, |_| {
-            let dir = std::env::var_os("KEEL_EVIDENCE_DIR")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| jobs::state_dir().ok());
-            load_method_evidence(dir.as_deref())
+            load_method_evidence_default()
         })
     }
 
@@ -1047,6 +1043,14 @@ fn normalize_proposal_record(value: &Value, file_name: &str, events: &[Value]) -
         }));
     }
     None
+}
+
+pub(crate) fn load_method_evidence_default() -> Value {
+    let dir = std::env::var_os("KEEL_EVIDENCE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| jobs::state_dir().ok());
+    load_method_evidence(dir.as_deref())
 }
 
 fn load_method_evidence(evidence_dir: Option<&Path>) -> Value {

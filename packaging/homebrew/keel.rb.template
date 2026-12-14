@@ -1,5 +1,5 @@
 class Keel < Formula
-  desc "Read-only diagnostics for a Personal Software Factory"
+  desc "Stop your agent fleet from overloading your machines"
   homepage "https://github.com/__REPO__"
   version "__VERSION__"
   license "MIT"

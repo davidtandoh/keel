@@ -316,6 +316,8 @@ esac
             "keel_advise",
             "keel_decisions",
             "keel_housekeep",
+            "keel_workers",
+            "keel_proposals",
             "keel_sessions_list",
             "keel_sessions_search",
             "keel_sessions_read"
@@ -351,6 +353,10 @@ esac
         (14, "keel_doctor", json!({})),
         (15, "keel_inspect", json!({})),
         (16, "keel_housekeep", json!({})),
+        (17, "keel_workers", json!({})),
+        (18, "keel_workers", json!({"host": "x"})),
+        (19, "keel_proposals", json!({})),
+        (20, "keel_proposals", json!({"apply": true})),
     ] {
         writeln!(input, "{}", json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}})).unwrap();
     }
@@ -358,8 +364,8 @@ esac
     let responses: Vec<Value> = output_lines
         .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
         .collect();
-    assert_eq!(responses.len(), 14);
-    for index in [0, 3, 6, 8, 10, 11, 12, 13] {
+    assert_eq!(responses.len(), 18);
+    for index in [0, 3, 6, 8, 10, 11, 12, 13, 14, 16] {
         let result = &responses[index]["result"];
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(!text.contains("fixture-private-"));
@@ -418,6 +424,25 @@ esac
         "id": "tailscale", "outcome": "fail"
     })));
     assert_eq!(responses[9]["error"]["code"], -32602);
+    let workers: Value = serde_json::from_str(
+        responses[14]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(workers["total_workers"].is_number());
+    assert!(workers["workers"].is_array());
+    assert_eq!(responses[15]["error"]["code"], -32602);
+    let proposals: Value = serde_json::from_str(
+        responses[16]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(responses[16]["result"]["isError"], false);
+    assert!(proposals["proposal_count"].is_number());
+    assert!(proposals["by_status"].is_object());
+    assert_eq!(responses[17]["error"]["code"], -32602);
     assert!(child.wait().unwrap().success());
     assert_eq!(fs::read_to_string(config_path).unwrap(), config);
 

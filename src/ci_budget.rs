@@ -784,6 +784,7 @@ mod tests {
             "https://github.com/org/../repo",
             "git@github.com:org/repo?x",
             "https://token@github.com/org/repo",
+            "https://x-access-token:fixture@github.com/org/repo.git",
         ] {
             assert!(github_repo(remote).is_none());
         }

@@ -610,8 +610,7 @@ fn onboarding_projects_tools_profile_and_export_enrolment() {
     );
     assert!(plan["tools"].get("uv").is_some());
     if plan["tools"]["uv"]["present"] == false {
-        let step0 = plan["steps"][0].to_string();
-        assert!(step0.contains("install uv") || step0.contains("install --user uv"));
+        assert!(plan["steps"][0].to_string().contains("install uv"));
     }
     assert!(
         plan["steps"][4]

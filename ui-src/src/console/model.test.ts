@@ -120,8 +120,9 @@ describe("tracing valve", () => {
 });
 
 describe("vocabulary", () => {
-  it("names the session backend and the shared Gemini projection", () => {
-    expect(componentNames.glass).toBe("Session Backend");
+  it("names the worker UI adapter and the shared Gemini projection", () => {
+    expect(componentNames.glass).toBe("Worker UI");
+    expect(componentNames.session_backend).toBe("Session Manager");
     expect(harnessName("gemini")).toBe("Gemini / Antigravity");
     expect(harnessName("unknown-harness")).toBe("unknown-harness");
   });
@@ -146,12 +147,12 @@ describe("stage mechanisms", () => {
     dial.set(0, "pending", null);
     dial.destroy();
   });
-  it("labels the session backend tile in the exploded stack", () => {
+  it("labels the worker UI tile in the exploded stack", () => {
     const stack = stackDiagram(() => {});
     stack.update([
       { slot: "glass", layer: "visibility", name: "omni", health: "healthy" },
     ] as never);
-    expect(stack.root.textContent).toContain("Session Backend");
+    expect(stack.root.textContent).toContain("Worker UI");
   });
   it("draws one wheel per pipeline stage and reports a pick", () => {
     const picked: string[] = [];
