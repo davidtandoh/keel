@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Keel Ops Console</title>
+  <link rel="manifest" href="/app.webmanifest">
+  <link rel="icon" href="/icon-192.png">
+  <link rel="apple-touch-icon" href="/icon-192.png">
+  <link rel="preload" href="/api/shell" as="fetch" crossorigin="anonymous">
+  <link rel="stylesheet" href="/ui.css">
+  <script src="/stage.js" defer></script>
+  <script src="/ui.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to workspace</a>
+  <div class="console">
+    <header id="glance" class="strip" role="group" aria-label="Live instruments">
+      <div id="stop-alert" class="stop-alert" role="alert" hidden></div>
+      <div class="brand">
+        <a class="wordmark" href="/">Keel</a>
+        <span class="eyebrow">Ops Console <span id="version"></span></span>
+        <span id="rung" class="pill" hidden></span>
+      </div>
+      <button id="inst-governor" class="inst inst-governor" type="button" aria-describedby="state-note">
+        <span id="governor-dial" class="inst-glyph" aria-hidden="true"></span>
+        <span class="inst-read">
+          <span class="eyebrow">Governor</span>
+          <span id="state" class="figure pending" role="status">Checking…</span>
+          <span id="state-note" class="hint">Local host</span>
+        </span>
+      </button>
+      <section class="inst inst-quota" aria-labelledby="quota-title">
+        <h2 id="quota-title" class="eyebrow">Provider quota</h2>
+        <div id="quota-strip" class="fuel" role="status"><span class="hint">Checking providers…</span></div>
+      </section>
+      <button id="inst-tracing" class="inst inst-tracing" type="button">
+        <svg class="dia valve-glyph" viewBox="0 0 64 44" aria-hidden="true">
+          <path class="ink" d="M2 22H16M48 22H62"/>
+          <path class="slab" d="M16 8L32 22L16 36ZM48 8L32 22L48 36Z"/>
+          <path class="ink" d="M32 22V9"/>
+          <circle id="tracing-lamp" class="lamp" cx="32" cy="7" r="5.5"/>
+        </svg>
+        <span class="inst-read">
+          <span class="eyebrow">Tracing</span>
+          <span id="tracing-state" class="figure pending" role="status">Checking…</span>
+          <span id="tracing-note" class="hint">Trace pipeline</span>
+        </span>
+      </button>
+      <section class="inst inst-triage" aria-labelledby="triage-title">
+        <h2 id="triage-title" class="eyebrow">Advisor</h2>
+        <div id="triage" class="triage" role="group" aria-label="Advisor findings by severity">
+          <button type="button" class="alert-pill bad" data-priority="high" disabled><span>High</span><b>–</b></button>
+          <button type="button" class="alert-pill warn" data-priority="medium" disabled><span>Med</span><b>–</b></button>
+          <button type="button" class="alert-pill" data-priority="low" disabled><span>Low</span><b>–</b></button>
+        </div>
+        <p id="triage-note" class="hint" role="status">Collecting evidence…</p>
+      </section>
+    </header>
+    <nav class="tabbar" aria-label="Workspaces">
+      <div id="views" class="tabs">
+        <button type="button" data-view="floor" aria-pressed="true"><kbd>1</kbd> Floor</button>
+        <button type="button" data-view="flows" aria-pressed="false"><kbd>2</kbd> Flows</button>
+        <button type="button" data-view="matrix" aria-pressed="false"><kbd>3</kbd> Matrix</button>
+        <button type="button" data-view="method" aria-pressed="false"><kbd>4</kbd> Method</button>
+        <button type="button" data-view="projects" aria-pressed="false"><kbd>5</kbd> Projects</button>
+        <button type="button" data-view="workers" aria-pressed="false"><kbd>6</kbd> Workers</button>
+      </div>
+      <div class="utility">
+        <label class="sr-only" for="factory-filter">Project factory</label>
+        <select id="factory-filter" aria-label="Project factory" hidden><option value="">All Factories</option></select>
+        <span id="connection" class="hint mono" role="status">Loading overview</span>
+        <button id="waiting" type="button" title="Open the decision queue">Waiting on you <b id="waiting-count" class="count">–</b></button>
+        <button id="jobs" type="button" title="Open jobs and receipts">Jobs <b id="jobs-count" class="count">–</b></button>
+        <button id="ci-pill" type="button" title="CI allowance and preemption">CI <b id="ci-state" class="count">–</b></button>
+        <button id="search" type="button" title="Search sessions, projects and decisions (/)"><kbd>⌘K</kbd> Search</button>
+        <button id="mode" class="mode" type="button" title="Console mode">Checking…</button>
+        <button id="refresh" type="button" title="Refresh (R)">Refresh</button>
+        <button id="theme" type="button" aria-pressed="false">Dark</button>
+      </div>
+    </nav>
+    <div id="live-summary" class="live-summary" role="status" hidden></div>
+    <main id="main" class="workspace">
+      <noscript>Enable JavaScript to load the live console.</noscript>
+      <section id="floor" class="view view-floor" aria-label="Floor">
+        <div id="topology-map" class="stage">
+          <canvas id="floor-gl" class="stage-canvas" aria-hidden="true"></canvas>
+          <canvas id="floor-ink" class="stage-canvas ink-layer" tabindex="0" role="application"
+            aria-label="Interactive 3D fleet floor" aria-describedby="floor-help"></canvas>
+        </div>
+        <div class="hud hud-top">
+          <div class="hud-left">
+            <nav id="crumbs" class="crumbs" aria-label="Zoom level">
+              <button id="crumb-fleet" type="button">Fleet</button>
+              <span id="crumb-sep" aria-hidden="true" hidden>›</span>
+              <span id="crumb-host" class="crumb-host" aria-current="true" hidden></span>
+            </nav>
+            <button id="view-mode" type="button" aria-pressed="false" title="Toggle projection (Space)">Iso ↔ 3D</button>
+            <button id="fit" type="button">Fit view</button>
+            <button id="day0" class="day0" type="button" hidden>Day 0 · one host · Add Host / fleet.yaml</button>
+          </div>
+          <div id="layer-chips" class="chips" role="group" aria-label="Stage layers">
+            <button type="button" data-layer="boundaries" aria-pressed="true">Boundaries</button>
+            <button type="button" data-layer="ssh" aria-pressed="true">SSH Control</button>
+            <button type="button" data-layer="trace" aria-pressed="true">Trace Streams</button>
+            <button type="button" data-layer="quota" aria-pressed="true">Quota &amp; Load</button>
+            <button type="button" data-layer="alerts" aria-pressed="true">Advisor Alerts</button>
+          </div>
+        </div>
+        <div class="hud hud-bottom">
+          <div class="titleblock">
+            <span class="eyebrow">Fleet floor · sheet 1</span>
+            <span id="host-count" class="mono"></span>
+            <span id="stage-mode" class="mono">3D perspective</span>
+          </div>
+          <div id="host-rail" class="chips rail" role="group" aria-label="Fly to host"></div>
+          <div id="map-key" class="legend">
+            <span><i class="key key-control"></i>Control plane</span>
+            <span><i class="key key-ssh"></i>SSH exec, one way</span>
+            <span><i class="key key-raw"></i>Raw trace</span>
+            <span><i class="key key-trace"></i>Redacted trace</span>
+            <span><i class="key key-egress"></i>Provider egress</span>
+          </div>
+        </div>
+        <p id="floor-help" class="sr-only">Drag to orbit, scroll to zoom, and double-click a host to fly into its engine bay. Arrow keys orbit and plus or minus zoom. The host buttons below the stage reach every host from the keyboard.</p>
+        <details class="reading">
+          <summary>Text view</summary>
+          <div id="reading-path"></div>
+        </details>
+      </section>
+      <section id="flows" class="view view-flows" aria-label="Flows" hidden>
+        <article class="sheet conduit-sheet" aria-labelledby="conduit-title">
+          <header class="sheet-head">
+            <h2 id="conduit-title">Trace conduit</h2>
+            <p id="trace-status" class="hint mono" role="status">Checking tracing…</p>
+          </header>
+          <div id="trace-conduit" class="dia-frame"></div>
+        </article>
+        <article class="sheet story-sheet" aria-labelledby="story-title">
+          <header class="sheet-head">
+            <h2 id="story-title">Trace story</h2>
+            <p id="story-status" class="hint mono" role="status">Checking traces…</p>
+            <a id="mlflow-link" class="ext" target="_blank" rel="noopener noreferrer" hidden>Open in MLflow UI ↗</a>
+          </header>
+          <div class="story">
+            <div id="trace-list" class="trace-list scroll"></div>
+            <div id="trace-story" class="trace-story scroll"></div>
+          </div>
+        </article>
+        <article class="sheet sess-sheet" aria-labelledby="sess-title">
+          <header class="sheet-head">
+            <h2 id="sess-title">Recent and bloated L2 sessions</h2>
+            <button id="sess-search" type="button">Search all sessions (⌘K)</button>
+          </header>
+          <div id="sess-list" class="sess scroll"></div>
+        </article>
+        <article class="sheet memory-sheet" aria-labelledby="memory-title">
+          <header class="sheet-head">
+            <h2 id="memory-title">Memory and backpass funnel</h2>
+            <p id="memory-status" class="hint mono" role="status">Collecting evidence…</p>
+          </header>
+          <div class="memory">
+            <div id="memory-pyramid" class="dia-frame"></div>
+            <section class="tier-col" aria-labelledby="l0-title">
+              <h3 id="l0-title"><span class="tier-tag">L0</span> Hot instructions</h3>
+              <div id="memory-l0" class="tier-body"></div>
+            </section>
+            <section class="tier-col" aria-labelledby="l1-title">
+              <h3 id="l1-title"><span class="tier-tag">L1</span> Skills and backpass</h3>
+              <div id="memory-l1" class="tier-body"></div>
+            </section>
+            <section class="tier-col" aria-labelledby="l2-title">
+              <h3 id="l2-title"><span class="tier-tag">L2</span> Verbatim session vault</h3>
+              <div id="memory-l2" class="tier-body"></div>
+            </section>
+          </div>
+        </article>
+      </section>
+      <section id="workers" class="view view-workers" aria-label="Workers" hidden>
+        <div class="sheet">
+          <header class="sheet-head">
+            <h2>Live workers</h2>
+            <span id="workers-summary" class="hint mono" role="status">Scanning hosts…</span>
+            <div id="workers-hosts" class="chips" role="group" aria-label="Filter workers by host"></div>
+            <button id="workers-active-only" type="button" aria-pressed="false">Working only</button>
+          </header>
+          <div class="scroll">
+            <table class="acct worker-table">
+              <thead><tr><th>State</th><th>Worker</th><th>Activity</th><th>Harness</th><th>Host</th><th>Branch / Worktree</th><th>CPU / RAM</th><th>Age</th></tr></thead>
+              <tbody id="workers-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+      <section id="matrix" class="view view-matrix" aria-label="Matrix" hidden>
+        <article class="sheet acct-sheet" aria-labelledby="acct-title">
+          <header class="sheet-head">
+            <h2 id="acct-title">Fleet accounts and sign-in health</h2>
+            <p id="acct-status" class="hint mono" role="status">Probing profiles…</p>
+          </header>
+          <div class="scroll">
+            <table id="acct-table" class="acct" aria-label="Sign-in health by host and profile"></table>
+          </div>
+        </article>
+        <article class="sheet" aria-labelledby="drift-title">
+          <header class="sheet-head">
+            <h2 id="drift-title">Drift matrix</h2>
+            <button id="fleet-sync" type="button">Sync Fleet (Plan → Confirm)</button>
+            <p id="tool-count" class="hint mono" role="status">Waiting for tool versions…</p>
+          </header>
+          <div class="scroll">
+            <table id="tool-table" class="dots" aria-label="Tool versions by host"></table>
+          </div>
+          <p class="legend-row sheet-foot">
+            <span><i class="mark is-present"></i>Aligned</span>
+            <span><i class="mark is-drift"></i>Version drift</span>
+            <span><i class="mark is-missing"></i>Missing</span>
+            <span><i class="mark is-offline"></i>Host offline</span>
+          </p>
+        </article>
+        <article class="sheet stack-sheet" aria-labelledby="stack-title">
+          <header class="sheet-head">
+            <h2 id="stack-title">Factory stack</h2>
+            <button id="stack-toggle" type="button" aria-expanded="false" aria-controls="stack">Explode stack</button>
+          </header>
+          <div id="stack" class="dia-frame stack"></div>
+        </article>
+        <article class="sheet" aria-labelledby="hygiene-title">
+          <header class="sheet-head">
+            <h2 id="hygiene-title">Worktree and storage hygiene</h2>
+            <p id="hygiene-status" class="hint mono" role="status"></p>
+          </header>
+          <div id="hygiene" class="hygiene"></div>
+        </article>
+        <article class="sheet sheet-wide" aria-labelledby="schedule-title">
+          <header class="sheet-head">
+            <h2 id="schedule-title">Schedule escapement</h2>
+            <div id="schedule-span" class="chips" role="group" aria-label="Timeline span">
+              <button type="button" data-span="24" aria-pressed="true">24 h</button>
+              <button type="button" data-span="168" aria-pressed="false">Week</button>
+            </div>
+          </header>
+          <div id="schedules" class="dia-frame"></div>
+        </article>
+      </section>
+      <section id="method" class="view view-method" aria-label="Method" hidden>
+        <div class="subbar">
+          <div id="method-tabs" class="chips" role="group" aria-label="Method views">
+            <button type="button" data-pane="skills" aria-pressed="true">Method &amp; Skills</button>
+            <button type="button" data-pane="mates" aria-pressed="false">Coordinator &amp; Mate Hygiene</button>
+          </div>
+          <p id="mates-status" class="hint mono" role="status">Probing coordinators…</p>
+          <div id="slo-summary" class="tags" role="status"></div>
+          <div class="chips" role="group" aria-label="Guarded actions">
+            <button type="button" data-action="tracing.canary">Send OTLP Canary</button>
+            <button type="button" data-action="component.check_pins">Verify Component Pins</button>
+            <button type="button" data-action="backpass.dataset">Plan Dataset Export</button>
+          </div>
+        </div>
+        <div id="pane-skills" class="method-grid">
+        <article class="sheet" aria-labelledby="fan-title">
+          <header class="sheet-head">
+            <h2 id="fan-title">Rule projection fan</h2>
+            <p id="method-status" class="hint mono" role="status">Waiting to load method metadata…</p>
+          </header>
+          <div id="method-fan" class="dia-frame"></div>
+          <div id="method-rules" class="chips sheet-foot"></div>
+        </article>
+        <article class="sheet" aria-labelledby="conveyor-title">
+          <header class="sheet-head">
+            <h2 id="conveyor-title">Hook gate conveyor</h2>
+            <div id="method-hook-filters" class="chips" role="group" aria-label="Filter hooks"></div>
+          </header>
+          <div id="method-conveyor" class="dia-frame"></div>
+        </article>
+        <article class="sheet sheet-wide" aria-labelledby="skills-title">
+          <header class="sheet-head">
+            <h2 id="skills-title">Skill heatmap</h2>
+            <label class="sr-only" for="method-search">Search skills</label>
+            <input id="method-search" type="search" placeholder="Search skills or triggers">
+            <p id="method-skill-count" class="hint mono" role="status"></p>
+            <div id="method-catalog" class="chips"></div>
+          </header>
+          <div id="method-shelves" class="shelves scroll"></div>
+        </article>
+        </div>
+        <div id="pane-mates" class="mates" hidden></div>
+      </section>
+      <section id="projects" class="view view-projects" aria-label="Projects" hidden>
+        <article class="sheet" aria-labelledby="bench-title">
+          <header class="sheet-head">
+            <h2 id="bench-title">Workshop bench</h2>
+            <div id="bench-filters" class="chips" role="group" aria-label="Filter projects">
+              <button type="button" data-kind="all" aria-pressed="true">All</button>
+              <button type="button" data-kind="context_hub" aria-pressed="false">Context Hubs</button>
+              <button type="button" data-kind="member_repo" aria-pressed="false">Member Repos</button>
+              <button type="button" data-kind="unlinked" aria-pressed="false">Unlinked</button>
+              <button type="button" data-kind="attention" aria-pressed="false">Needs Attention</button>
+            </div>
+            <label class="sr-only" for="bench-search">Filter projects</label>
+            <input id="bench-search" type="search" placeholder="Filter projects">
+            <p id="bench-status" class="hint mono" role="status">Auditing workspace…</p>
+          </header>
+          <div id="bench" class="bench scroll"></div>
+        </article>
+      </section>
+      <aside id="drawer" class="drawer" aria-labelledby="drawer-title" inert>
+        <header class="drawer-head">
+          <div>
+            <p id="drawer-eyebrow" class="eyebrow">Inspector</p>
+            <h2 id="drawer-title">Nothing selected</h2>
+          </div>
+          <button id="drawer-close" type="button" title="Close (Esc)">Close</button>
+        </header>
+        <div id="drawer-body" class="drawer-body"></div>
+      </aside>
+    </main>
+  </div>
+  <dialog id="palette" class="palette" aria-label="Search sessions, projects and decisions">
+    <div class="palette-head">
+      <label class="sr-only" for="palette-input">Search</label>
+      <input id="palette-input" type="search" maxlength="120" autocomplete="off" placeholder="Search sessions, projects and decisions">
+      <div id="palette-harness" class="chips" role="group" aria-label="Session harness">
+        <button type="button" data-harness="" aria-pressed="true">All</button>
+        <button type="button" data-harness="claude" aria-pressed="false">Claude</button>
+        <button type="button" data-harness="codex" aria-pressed="false">Codex</button>
+        <button type="button" data-harness="antigravity" aria-pressed="false">Antigravity</button>
+      </div>
+      <button id="palette-close" type="button" title="Close (Esc)">Esc</button>
+    </div>
+    <div id="palette-body" class="palette-body">
+      <div id="palette-results" class="palette-results scroll"></div>
+      <div id="palette-view" class="palette-view scroll" hidden></div>
+    </div>
+    <p id="palette-note" class="hint mono palette-foot" role="status"></p>
+  </dialog>
+  <p id="copy-status" class="sr-only" role="status"></p>
+</body>
+</html>

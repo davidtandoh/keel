@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 960 694" width="960" height="694" role="img" aria-labelledby="title desc">
+  <title id="title">Keel model benchmarks, synthetic example</title>
+  <desc id="desc">The challenger passes nine of twelve attempts against eight for the baseline. It passes one of three reviews against three for the baseline. Compare by task before switching.</desc>
+  <defs>
+    <style>
+      text { font-family:"Helvetica Neue",Arial,sans-serif; fill:#1b2a44; font-size:19px }
+      .mono,.label,.num { font-family:Menlo,Consolas,monospace }
+      .label { font-size:14px; font-weight:bold; letter-spacing:1px; fill:#56617a }
+      .num { font-size:17px; font-weight:bold }
+      .strong { font-weight:bold }
+      .muted { font-size:16px; fill:#56617a }
+      .good { fill:#1c6a4e }
+      .bad { fill:#a8243a }
+      .blue { fill:#1f4e9c }
+    </style>
+    <pattern id="grid" width="22" height="22" patternUnits="userSpaceOnUse">
+      <path d="M0 22V0H22" stroke="#1b2a44" opacity=".07" fill="none"/>
+    </pattern>
+    <linearGradient id="sheet" x2="0.2" y2="1">
+      <stop stop-color="#fffdf8"/><stop offset="1" stop-color="#fbf8ef"/>
+    </linearGradient>
+    <g id="cell"><rect width="24" height="14" y="-13" rx="3"/></g>
+    <g id="slots" fill="#e2dac6"><use xlink:href="#cell"/><use xlink:href="#cell" x="29"/><use xlink:href="#cell" x="58"/></g>
+    <g id="aaa"><use xlink:href="#cell"/><use xlink:href="#cell" x="29"/><use xlink:href="#cell" x="58"/></g>
+    <g id="ara"><use xlink:href="#slots"/><use xlink:href="#cell"/><use xlink:href="#cell" x="58"/></g>
+    <g id="rar"><use xlink:href="#slots"/><use xlink:href="#cell" x="29"/></g>
+  </defs>
+  <rect width="960" height="694" fill="#f5f1e6"/>
+  <rect width="960" height="694" fill="url(#grid)"/>
+  <text x="40" y="43" class="label blue">KEEL  /  METHOD  /  BENCHMARKS</text>
+  <rect x="734" y="20" width="186" height="32" rx="5" fill="#ece6d6" stroke="#c9bea4"/>
+  <text x="827" y="41" text-anchor="middle" class="label">SYNTHETIC EXAMPLE</text>
+  <text x="38" y="94" class="strong" style="font-size:35px;letter-spacing:-.8px">One more pass overall, two fewer in review</text>
+  <text x="40" y="127" class="muted">4 tasks   ·   3 paired trials per task   ·   Same harness, tools and effort policy</text>
+  <rect x="39" y="157" width="882" height="330" rx="10" fill="#1b2a44" opacity=".065"/>
+  <rect x="39" y="153" width="882" height="330" rx="10" fill="url(#sheet)" stroke="#c9bea4"/>
+  <g class="muted">
+    <text x="64" y="190" class="label">TASK</text>
+    <text x="348" y="190" class="label">BASELINE</text>
+    <text x="553" y="190" class="label">CHALLENGER</text>
+    <text x="894" y="190" class="label" text-anchor="end">CHANGE</text>
+  </g>
+  <path d="M40 206H920 M64 261H896 M64 425H896" stroke="#c9bea4" stroke-opacity=".7"/>
+  <rect x="51" y="316" width="858" height="54" rx="6" fill="#f7dcdf" opacity=".65"/>
+  <g transform="translate(0 241)">
+    <text x="64">Repair a queued message</text>
+    <use xlink:href="#ara" x="348" fill="#56617a"/><text x="448" class="num">2/3</text>
+    <use xlink:href="#aaa" x="553" fill="#1f4e9c"/><text x="653" class="num">3/3</text>
+    <text x="894" text-anchor="end" class="num good">+1</text>
+  </g>
+  <g transform="translate(0 296)">
+    <text x="64">Recover a decision</text>
+    <use xlink:href="#rar" x="348" fill="#56617a"/><text x="448" class="num">1/3</text>
+    <use xlink:href="#aaa" x="553" fill="#1f4e9c"/><text x="653" class="num">3/3</text>
+    <text x="894" text-anchor="end" class="num good">+2</text>
+  </g>
+  <g transform="translate(0 350)">
+    <text x="64" class="strong">Review a change</text>
+    <use xlink:href="#aaa" x="348" fill="#56617a"/><text x="448" class="num">3/3</text>
+    <use xlink:href="#rar" x="553" fill="#1f4e9c"/><text x="653" class="num">1/3</text>
+    <text x="894" text-anchor="end" class="num bad">−2</text>
+  </g>
+  <g transform="translate(0 404)">
+    <text x="64">Adapt a screen for mobile</text>
+    <use xlink:href="#ara" x="348" fill="#56617a"/><text x="448" class="num">2/3</text>
+    <use xlink:href="#ara" x="553" fill="#1f4e9c"/><text x="653" class="num">2/3</text>
+    <text x="894" text-anchor="end" class="num" style="fill:#56617a">0</text>
+  </g>
+  <g transform="translate(0 461)">
+    <text x="64" class="strong">Accepted attempts</text>
+    <text x="348" class="num">8 / 12</text>
+    <text x="553" class="num">9 / 12</text>
+    <text x="894" text-anchor="end" class="num good">+1</text>
+  </g>
+  <text x="64" y="523" class="muted">Cost per accepted result</text>
+  <text x="348" y="523" class="num">$0.20</text>
+  <text x="553" y="523" class="num">$0.15</text>
+  <text x="894" y="523" class="num good" text-anchor="end">−$0.05</text>
+  <text x="64" y="565" class="muted">First useful reply · median</text>
+  <text x="348" y="565" class="num">3.1 s</text>
+  <text x="553" y="565" class="num">2.2 s</text>
+  <text x="894" y="565" class="num good" text-anchor="end">−0.9 s</text>
+  <text x="64" y="587" class="muted" style="font-size:14px">Timed across 6 pairs where both passed.</text>
+  <path d="M40 602H920" stroke="#c9bea4"/>
+  <text x="40" y="637" class="strong">Inspect the two missed reviews before switching models.</text>
+  <text x="40" y="666" class="muted">Each block is one attempt. Dark blocks passed. Costs include failed attempts.</text>
+</svg>

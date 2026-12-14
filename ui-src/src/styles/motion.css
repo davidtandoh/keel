@@ -1,0 +1,110 @@
+button {
+  transition:
+    transform var(--press) var(--ease-out),
+    background-color var(--press) var(--ease-out),
+    border-color var(--press) var(--ease-out);
+}
+button:active:not(:disabled) {
+  transform: scale(0.97);
+}
+.bar-fill {
+  transition:
+    transform var(--move) var(--ease-out),
+    fill var(--move) var(--ease-out);
+}
+.plate {
+  transition: transform 180ms var(--ease-out) calc(var(--i) * 30ms);
+}
+.plate-detail,
+.tile {
+  transition: opacity var(--press) var(--ease-out);
+}
+.tabs button,
+.chips button,
+.row,
+.proj,
+.gauge-row,
+.inst,
+.alert-pill {
+  transition-property:
+    color, background-color, border-color, opacity, box-shadow;
+  transition-duration: var(--duration-hover);
+  transition-timing-function: var(--ease-hover);
+}
+.tabs button:active,
+.chips button:active,
+.alert-pill:active {
+  transform: none !important;
+}
+
+/* The browser keeps the dialog and its scrim in the top layer during exit.
+   The inspector uses the same transition inside its workspace column. */
+.drawer,
+.palette,
+.palette::backdrop {
+  opacity: 0;
+  transition-property: opacity, transform, display;
+  transition-duration: var(--duration-smooth);
+  transition-timing-function: var(--ease-smooth);
+  transition-behavior: allow-discrete;
+}
+.palette,
+.palette::backdrop {
+  transition-property: opacity, transform, display, overlay;
+}
+.drawer.is-open,
+.palette[open],
+.palette[open]::backdrop {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .drawer {
+    transform: translateX(1rem);
+  }
+  .palette {
+    transform: translateY(1rem);
+  }
+  .drawer.is-open,
+  .palette[open] {
+    transform: none;
+  }
+  @starting-style {
+    .drawer.is-open {
+      transform: translateX(1rem);
+    }
+    .palette[open] {
+      transform: translateY(1rem);
+    }
+  }
+}
+
+@starting-style {
+  .drawer.is-open,
+  .palette[open],
+  .palette[open]::backdrop {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button {
+    transform: none !important;
+    transition-property: color, background-color, border-color, opacity;
+    transition-duration: var(--duration-hover);
+    transition-delay: 0s;
+  }
+  .drawer,
+  .palette,
+  .palette::backdrop {
+    transition-duration: var(--duration-hover);
+  }
+  .plate,
+  .bar-fill,
+  .ctrl-bar,
+  .ctrl-bar.is-settling {
+    transition-duration: 0s;
+    transition-delay: 0s;
+    animation: none;
+  }
+}

@@ -1,0 +1,1795 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+use std::net::Ipv6Addr;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema, schema_for};
+use serde::{Deserialize, Serialize};
+use yaml_rust2::parser::{Event, Parser};
+
+use crate::input::{open_regular, read_bounded};
+
+pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+pub const MAX_FACTORY_MANIFEST_BYTES: usize = 64 * 1024;
+// Bound the number of nodes before allocating a YAML value tree.
+const MAX_YAML_EVENTS: usize = 32 * 1024;
+const MAX_HOSTS: usize = 128;
+pub const GIB: u64 = 1024 * 1024 * 1024;
+pub const MIB: u64 = 1024 * 1024;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Fleet {
+    #[schemars(extend("maxProperties" = 64))]
+    pub harnesses: Option<BTreeMap<String, HarnessDefinition>>,
+    pub pipeline: Option<keel::pipeline::StagePipeline>,
+    pub session_backend: Option<SessionBackendConfig>,
+    #[serde(default)]
+    pub ci_budget: Option<CiBudget>,
+    pub quota: Option<Quota>,
+    pub host_tools: Option<Vec<String>>,
+    pub schema_version: Version,
+    pub rung: Rung,
+    #[schemars(length(min = 1, max = 128))]
+    pub hosts: BTreeMap<String, Host>,
+    #[serde(default)]
+    pub topology: Topology,
+    #[serde(default)]
+    #[schemars(length(max = 128))]
+    pub schedules: Vec<Schedule>,
+    #[serde(default)]
+    #[schemars(length(max = 16))]
+    pub agent_profiles: Vec<AgentProfile>,
+    #[serde(default)]
+    pub factories: Vec<ProjectFactory>,
+    #[serde(default)]
+    pub knowledge: Knowledge,
+    pub method: Option<Method>,
+    pub glass: Option<Glass>,
+    pub front_door: Option<FrontDoor>,
+    pub voice: Option<Voice>,
+    pub secrets: Option<Secrets>,
+    pub previews: Option<Previews>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub config_digest: String,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub config_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Quota {
+    #[serde(default)]
+    pub probe_mode: QuotaProbeMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaProbeMode {
+    #[default]
+    Native,
+    FallbackCli,
+    CliOnly,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessDefinition {
+    #[schemars(length(min = 1, max = 32))]
+    #[schemars(inner(length(max = 4096)))]
+    pub command: Vec<String>,
+    pub provider: Option<String>,
+    pub prompt_flag: Option<String>,
+    pub resume_flag: Option<String>,
+    pub transcript_glob: Option<String>,
+}
+
+impl HarnessDefinition {
+    fn validate(&self) -> Result<()> {
+        ensure!(valid_argv(&self.command), "invalid harness command");
+        for flag in [&self.prompt_flag, &self.resume_flag].into_iter().flatten() {
+            ensure!(
+                flag.starts_with('-')
+                    && flag.len() >= 2
+                    && flag.len() <= 128
+                    && !flag.chars().any(|c| c.is_control() || c.is_whitespace()),
+                "invalid harness flag"
+            );
+        }
+        ensure!(
+            self.transcript_glob
+                .as_deref()
+                .is_none_or(valid_factory_path),
+            "invalid harness transcript glob"
+        );
+        Ok(())
+    }
+}
+
+pub fn quota_provider_id(value: &str) -> Option<&'static str> {
+    // Accepted IDs are quota-axi's identifiers. Never expose an account
+    // label, arbitrary vendor error, remedy command, or unknown string.
+    [
+        "claude",
+        "codex",
+        "cursor",
+        "copilot",
+        "grok",
+        "kimi",
+        "zai",
+        "agy",
+        "alibaba",
+        "opencode-go",
+        "commandcode",
+        "minimax",
+        "mimo",
+        "deepseek",
+        "openrouter",
+        "elevenlabs",
+        "devin",
+        "muse",
+        "kiro",
+    ]
+    .into_iter()
+    .find(|id| *id == value)
+}
+
+pub(crate) fn valid_argv(argv: &[String]) -> bool {
+    (1..=32).contains(&argv.len())
+        && argv
+            .first()
+            .is_some_and(|bin| !bin.trim().is_empty() && !bin.starts_with('-'))
+        && argv
+            .iter()
+            .all(|arg| arg.len() <= 4096 && !arg.contains('\0'))
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionBackendKind {
+    #[default]
+    Auto,
+    Herdr,
+    Rex,
+    Tmux,
+    None,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionBackendConfig {
+    #[serde(default)]
+    pub default: SessionBackendKind,
+    #[serde(default = "default_herdr_bin")]
+    #[schemars(length(min = 1, max = 4096))]
+    pub herdr_bin: Option<String>,
+    #[schemars(length(max = 512))]
+    #[schemars(regex(
+        pattern = r"^(https?|wss?)://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?/?$"
+    ))]
+    pub rex_url: Option<String>,
+    #[serde(default = "default_idle_detach_secs")]
+    #[schemars(range(min = 60, max = 86400))]
+    pub idle_detach_secs: u64,
+}
+
+fn default_herdr_bin() -> Option<String> {
+    Some("herdr".into())
+}
+
+const fn default_idle_detach_secs() -> u64 {
+    900
+}
+
+impl Default for SessionBackendConfig {
+    fn default() -> Self {
+        Self {
+            default: SessionBackendKind::Auto,
+            herdr_bin: default_herdr_bin(),
+            rex_url: None,
+            idle_detach_secs: default_idle_detach_secs(),
+        }
+    }
+}
+
+impl SessionBackendConfig {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            (60..=86400).contains(&self.idle_detach_secs),
+            "session backend idle_detach_secs must be 60 to 86400"
+        );
+        ensure!(
+            self.herdr_bin
+                .as_deref()
+                .is_none_or(|bin| valid_factory_path(bin)
+                    && !bin.starts_with('-')
+                    && !bin.trim().is_empty()),
+            "invalid session backend herdr_bin"
+        );
+        ensure!(
+            self.rex_url.as_deref().is_none_or(valid_rex_url),
+            "session backend rex_url must be a loopback origin"
+        );
+        Ok(())
+    }
+}
+
+fn valid_rex_url(url: &str) -> bool {
+    let Some((scheme, authority)) = url.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "http" | "https" | "ws" | "wss") {
+        return false;
+    }
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    ["localhost", "127.0.0.1", "[::1]"].into_iter().any(|host| {
+        authority.strip_prefix(host).is_some_and(|suffix| {
+            suffix.is_empty()
+                || suffix.strip_prefix(':').is_some_and(|port| {
+                    port.len() <= 5
+                        && port.bytes().all(|b| b.is_ascii_digit())
+                        && port.parse::<u16>().is_ok_and(|port| port != 0)
+                })
+        })
+    })
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CiBudget {
+    pub github_owner: Option<String>,
+    #[serde(default = "default_ci_monthly_limit")]
+    pub monthly_limit_minutes: u64,
+    #[serde(default = "default_ci_warn_percent")]
+    pub warn_percent: u8,
+    #[serde(default = "default_ci_preempt_percent")]
+    pub preempt_percent: u8,
+    pub local_verify_host: Option<String>,
+    #[serde(default)]
+    pub skip_ci_active: bool,
+}
+
+fn default_ci_monthly_limit() -> u64 {
+    2000
+}
+fn default_ci_warn_percent() -> u8 {
+    70
+}
+fn default_ci_preempt_percent() -> u8 {
+    85
+}
+
+impl Default for CiBudget {
+    fn default() -> Self {
+        Self {
+            github_owner: None,
+            monthly_limit_minutes: default_ci_monthly_limit(),
+            warn_percent: default_ci_warn_percent(),
+            preempt_percent: default_ci_preempt_percent(),
+            local_verify_host: None,
+            skip_ci_active: false,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub enum Version {
+    #[serde(rename = "2")]
+    Two,
+}
+
+impl JsonSchema for Version {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Version".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"type": "string", "const": "2"})
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, PartialOrd)]
+#[serde(try_from = "u8")]
+pub enum Rung {
+    One,
+    Two,
+    Three,
+}
+
+impl TryFrom<u8> for Rung {
+    type Error = &'static str;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::One),
+            2 => Ok(Self::Two),
+            3 => Ok(Self::Three),
+            _ => Err("rung must be 1, 2, or 3"),
+        }
+    }
+}
+
+impl JsonSchema for Rung {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Rung".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"type": "integer", "enum": [1, 2, 3]})
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Host {
+    pub session_backend: Option<SessionBackendConfig>,
+    pub profile: Profile,
+    pub connection: Connection,
+    /// HTTP OTLP base URL for this host when it is the trace store.
+    #[schemars(length(max = 512))]
+    pub tracing_endpoint: Option<String>,
+    #[serde(default)]
+    pub capabilities: BTreeSet<Capability>,
+    #[serde(default)]
+    pub resources: Resources,
+    /// Absolute or home-relative Firstmate worktree on this host.
+    #[schemars(length(min = 2, max = 4096))]
+    pub firstmate_checkout: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentProfile {
+    #[schemars(length(min = 1, max = 64))]
+    #[schemars(regex(pattern = "^[a-z0-9._-]{1,64}$"))]
+    pub id: String,
+    pub harness: AgentHarness,
+    #[schemars(length(min = 1, max = 64))]
+    pub label: String,
+    #[schemars(length(min = 3, max = 128))]
+    #[schemars(regex(pattern = r"^~/(?!.*\.\.)[A-Za-z0-9._/-]{1,126}$"))]
+    pub config_dir: Option<String>,
+    #[serde(default = "enabled")]
+    pub sync_pak: bool,
+    #[serde(default = "enabled")]
+    pub trace_export: bool,
+    #[serde(default = "enabled")]
+    pub dataset_export: bool,
+}
+
+const fn enabled() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentHarness {
+    Claude,
+    Codex,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AiDlcMechanism {
+    #[default]
+    KeelNative,
+    KunchenAxi,
+    AwsAidlc,
+    AnthropicHarness,
+    GoogleSpec,
+    Poteto,
+    Custom,
+}
+
+const AI_DLC_COMMAND_PATTERN: &str = r"^[^\u0000-\u001F\u007F-\u009F]+$";
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend(
+    "if" = {"properties": {"mechanism": {"const": "custom"}}},
+    "then" = {"anyOf": [
+        {"required": ["verify_cmd"], "properties": {"verify_cmd": {"type": "string"}}},
+        {"required": ["plan_cmd"], "properties": {"plan_cmd": {"type": "string"}}}
+    ]}
+))]
+pub struct AiDlcConfig {
+    pub mechanism: AiDlcMechanism,
+    #[schemars(length(min = 1, max = 512), regex(pattern = AI_DLC_COMMAND_PATTERN))]
+    pub verify_cmd: Option<String>,
+    #[schemars(length(min = 1, max = 512), regex(pattern = AI_DLC_COMMAND_PATTERN))]
+    pub ship_cmd: Option<String>,
+    #[schemars(length(min = 1, max = 512), regex(pattern = AI_DLC_COMMAND_PATTERN))]
+    pub plan_cmd: Option<String>,
+    #[serde(default)]
+    #[schemars(length(max = 16))]
+    #[schemars(inner(
+        length(min = 1, max = 4096),
+        regex(
+            pattern = r"^(?!/|~/|[A-Za-z]:|(?:\./)*\.?$)(?!(?:[^/]*/)*\.\.(?:/|$))[^\u0000-\u001F\u007F-\u009F\\]+$"
+        )
+    ))]
+    pub required_artifacts: Vec<String>,
+    #[serde(default)]
+    pub require_human_phase_gates: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectFactory {
+    #[schemars(regex(pattern = "^[a-z0-9_-]{1,64}$"))]
+    pub id: String,
+    #[schemars(regex(pattern = "^[a-z0-9_-]{1,64}$"))]
+    pub label: String,
+    #[schemars(length(min = 1, max = 4096))]
+    pub context_hub: Option<String>,
+    #[schemars(length(min = 1, max = 32))]
+    #[schemars(inner(length(min = 1, max = 4096)))]
+    pub repos: Vec<String>,
+    pub coder_profile: Option<String>,
+    pub reviewer_profile: Option<String>,
+    pub host_affinity: Option<String>,
+    #[serde(default)]
+    pub workload: Workload,
+    #[schemars(length(min = 1, max = 4096))]
+    pub gate_command: Option<String>,
+    #[serde(default)]
+    pub ai_dlc: Option<AiDlcConfig>,
+    #[schemars(length(max = 2048))]
+    pub deploy_url: Option<String>,
+    #[serde(default = "one_loop")]
+    pub max_concurrent_loops: u8,
+    #[serde(default = "default_attention_budget")]
+    pub attention_budget_per_day: u8,
+    pub trace_experiment_id: Option<String>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    source_dir: Option<PathBuf>,
+}
+
+const fn one_loop() -> u8 {
+    1
+}
+
+const fn default_attention_budget() -> u8 {
+    3
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Workload {
+    Light,
+    #[default]
+    Standard,
+    Heavy,
+}
+
+impl Workload {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Standard => "standard",
+            Self::Heavy => "heavy",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Profile {
+    Laptop,
+    Station,
+    LinuxWorker,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Connection {
+    Local {},
+    Ssh {
+        #[schemars(regex(
+            pattern = "^([A-Za-z0-9_][A-Za-z0-9_.-]*|[A-Za-z0-9_][A-Za-z0-9_-]*@[A-Za-z0-9][A-Za-z0-9.-]*)$"
+        ))]
+        #[schemars(length(max = 253))]
+        identity: String,
+    },
+}
+
+#[derive(
+    Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum Capability {
+    Core,
+    Hygiene,
+    Firstmate,
+    Omnigent,
+    TailnetServe,
+    SecondMate,
+    Collector,
+    TraceStore,
+    PrBoard,
+    Automations,
+    Relay,
+    UpgradeSweep,
+    HostHealth,
+    CliUpdate,
+    ToolUpdate,
+    ForkSync,
+    TraceCopy,
+    MlflowGateway,
+}
+
+impl Capability {
+    fn minimum_rung(self) -> Rung {
+        match self {
+            Self::Core | Self::Hygiene => Rung::One,
+            Self::Firstmate
+            | Self::Omnigent
+            | Self::TailnetServe
+            | Self::TraceStore
+            | Self::MlflowGateway => Rung::Two,
+            _ => Rung::Three,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Resources {
+    #[schemars(range(min = 1))]
+    pub max_concurrent_workers: u16,
+    #[schemars(range(min = 1))]
+    pub worker_idle_timeout_s: u32,
+    pub supervisor_idle_timeout_s: u32,
+    #[schemars(range(min = 1))]
+    pub min_free_disk_gb: u32,
+    #[schemars(range(min = 1))]
+    pub max_swap_mb: u32,
+    #[schemars(range(min = 1, max = 99))]
+    pub max_ram_used_percent: u8,
+    #[schemars(range(min = 2, max = 100))]
+    pub red_ram_used_percent: u8,
+    #[schemars(range(min = 2))]
+    pub red_swap_mb: Option<u32>,
+    #[schemars(range(min = 1))]
+    pub red_free_disk_gb: Option<u32>,
+    pub yellow_max_background_workers: u16,
+    #[schemars(range(min = 2))]
+    pub cold_swap_ceiling_mb: Option<u32>,
+    pub spotlight_exclude_managed_dirs: bool,
+}
+
+impl Default for Resources {
+    fn default() -> Self {
+        Self {
+            max_concurrent_workers: 2,
+            worker_idle_timeout_s: 1800,
+            supervisor_idle_timeout_s: 0,
+            min_free_disk_gb: 20,
+            max_swap_mb: 1024,
+            max_ram_used_percent: 85,
+            red_ram_used_percent: 95,
+            red_swap_mb: None,
+            red_free_disk_gb: None,
+            yellow_max_background_workers: 0,
+            cold_swap_ceiling_mb: None,
+            spotlight_exclude_managed_dirs: true,
+        }
+    }
+}
+
+impl Resources {
+    pub fn critical_swap_bytes(&self) -> u64 {
+        self.red_swap_mb
+            .map_or(u64::from(self.max_swap_mb) * 3, u64::from)
+            * MIB
+    }
+
+    pub fn cold_swap_ceiling_bytes(&self) -> u64 {
+        self.cold_swap_ceiling_mb
+            .map_or_else(|| self.critical_swap_bytes(), |mb| u64::from(mb) * MIB)
+    }
+
+    pub fn critical_disk_bytes(&self) -> u64 {
+        self.red_free_disk_gb
+            .map_or(u64::from(self.min_free_disk_gb) * GIB / 2, |gb| {
+                u64::from(gb) * GIB
+            })
+    }
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Topology {
+    pub control_plane: Option<ControlPlane>,
+    pub tracing: Option<Tracing>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlPlane {
+    pub omnigent_host: String,
+    /// Optional private HTTPS origin for the Studio operator link.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omnigent_url: Option<String>,
+    pub exposure: Exposure,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Exposure {
+    Localhost,
+    TailscaleServe,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tracing {
+    #[serde(default)]
+    pub engine: TracingEngine,
+    #[serde(default = "default_tracing_port")]
+    #[schemars(range(min = 1024, max = 65535))]
+    pub port: u16,
+    #[serde(default)]
+    pub bind_mode: TracingBindMode,
+    #[serde(default = "default_export_timeout")]
+    #[schemars(range(min = 200, max = 30000))]
+    pub export_timeout_ms: u32,
+    #[serde(default = "default_spool_max_mb")]
+    #[schemars(range(min = 1, max = 1024))]
+    pub spool_max_mb: u32,
+    pub primary_host: String,
+    #[schemars(range(min = 1))]
+    pub retention_max_gb: Option<u32>,
+    #[serde(default)]
+    pub export_from: BTreeSet<String>,
+    pub experiment_id: Option<String>,
+    pub ingest_url: Option<String>,
+    pub ui_url: Option<String>,
+    pub redactor_port: Option<u16>,
+    pub remote_state_dir: Option<String>,
+}
+
+pub const fn default_tracing_port() -> u16 {
+    5000
+}
+
+pub const fn default_export_timeout() -> u32 {
+    2000
+}
+
+pub const fn default_spool_max_mb() -> u32 {
+    50
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TracingEngine {
+    #[default]
+    Mlflow,
+    Otlp,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum TracingBindMode {
+    #[default]
+    TailnetOnly,
+    Loopback,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Schedule {
+    pub id: String,
+    pub host: String,
+    pub kind: ScheduleKind,
+    pub cron: String,
+    pub thresholds: Option<ScheduleThresholds>,
+    pub on_breach: Option<OnBreach>,
+    pub dry_run: Option<bool>,
+    pub backup_dest: Option<String>,
+    pub mlflow_db: Option<String>,
+    #[serde(default)]
+    pub target_repos: Vec<String>,
+    pub emit_skill_proposals: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScheduleKind {
+    WatchResources,
+    InspectClean,
+    TraceRetention,
+    Backpass,
+    ForkSync,
+    CiHealth,
+    ToolUpdate,
+    StateBackup,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleThresholds {
+    pub max_swap_mb: Option<u32>,
+    pub min_free_disk_gb: Option<u32>,
+    pub max_orphan_proc_age_min: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OnBreach {
+    #[serde(default)]
+    pub safe_cleanup: bool,
+    pub notify_target: Option<CoordinatorBridge>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Knowledge {
+    pub adapter: KnowledgeAdapter,
+    pub source_path: Option<String>,
+    pub insertion_policy: InsertionPolicy,
+    pub retrieval_policy: RetrievalPolicy,
+    #[schemars(range(min = 1))]
+    pub max_preload_tokens: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum KnowledgeAdapter {
+    #[default]
+    GitMarkdownFts,
+    ObsidianVault,
+    HybridVector,
+    ExternalMcp,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum InsertionPolicy {
+    #[default]
+    ProposalFirst,
+    AutoStaged,
+    ReadOnly,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RetrievalPolicy {
+    #[default]
+    ExplicitTool,
+    TaskScopedPreload,
+    Hybrid,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Method {
+    /// Local method checkout, relative to this manifest, absolute, or home-relative.
+    pub path: Option<String>,
+    /// Directory of local backpass receipts, or a single JSONL file.
+    pub traces_path: Option<String>,
+    /// Playbooks directory, relative to this manifest, absolute, or home-relative.
+    pub playbooks_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Glass {
+    pub adapter: GlassAdapter,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum GlassAdapter {
+    Omnigent,
+    T3code,
+    Herdr,
+    Terminal,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FrontDoor {
+    pub adapter: FrontDoorAdapter,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum FrontDoorAdapter {
+    GrokBot,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Voice {
+    #[serde(default)]
+    pub enabled: bool,
+    pub provider: VoiceProvider,
+    pub transport: VoiceTransport,
+    pub coordinator_bridge: CoordinatorBridge,
+    pub tier2_policy: Tier2Policy,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VoiceProvider {
+    OpenaiRealtime,
+    GeminiLive,
+    GrokVoice,
+    Local,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum VoiceTransport {
+    KeelUiWebrtc,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum CoordinatorBridge {
+    FirstmateInbox,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Tier2Policy {
+    VisualConfirm,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Secrets {
+    #[serde(default)]
+    pub provider: SecretsProvider,
+    /// HTTPS origin of a self-hosted Infisical instance on a Tailscale address.
+    pub endpoint: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecretsProvider {
+    #[default]
+    Keychain,
+    Infisical,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Previews {
+    pub adapter: PreviewAdapter,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub exposure: PreviewExposure,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum PreviewAdapter {
+    TailscaleServe,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PreviewExposure {
+    #[default]
+    TailnetOnly,
+}
+
+pub fn load(path: &Path) -> Result<Fleet> {
+    Ok(load_document(path)?.0)
+}
+
+pub fn load_document(path: &Path) -> Result<(Fleet, serde_yaml_ng::Value)> {
+    let (mut fleet, document) = parse_document(&read_source(path)?)?;
+    fleet.set_config_path(path)?;
+    Ok((fleet, document))
+}
+
+pub fn load_with_source(path: &Path) -> Result<(Fleet, String)> {
+    let body = read_source(path)?;
+    let mut fleet = parse(&body)?;
+    fleet.set_config_path(path)?;
+    Ok((fleet, body))
+}
+
+fn read_source(path: &Path) -> Result<String> {
+    let file = open_regular(path, OpenOptions::new().read(true), false)
+        .context("open fleet config (requires a regular, non-symlink file)")?;
+    ensure!(
+        file.metadata()?.len() <= MAX_CONFIG_BYTES as u64,
+        "fleet config exceeds 1 MiB"
+    );
+    let body = read_bounded(file, MAX_CONFIG_BYTES).context("read fleet config")?;
+    ensure!(body.len() <= MAX_CONFIG_BYTES, "fleet config exceeds 1 MiB");
+    String::from_utf8(body).context("fleet config must be UTF-8")
+}
+
+pub fn parse(body: &str) -> Result<Fleet> {
+    Ok(parse_document(body)?.0)
+}
+
+pub fn parse_factory(body: &str, fleet: &Fleet) -> Result<ProjectFactory> {
+    ensure!(
+        body.len() <= MAX_FACTORY_MANIFEST_BYTES,
+        "hub factory manifest exceeds 64 KiB"
+    );
+    check_yaml(body)?;
+    let factory: ProjectFactory = serde_yaml_ng::from_str(body)
+        .map_err(|error| yaml_diagnostic("invalid factory field or duplicate key", &error))?;
+    factory.validate(fleet)?;
+    Ok(factory)
+}
+
+fn parse_document(body: &str) -> Result<(Fleet, serde_yaml_ng::Value)> {
+    ensure!(body.len() <= MAX_CONFIG_BYTES, "fleet config exceeds 1 MiB");
+    check_yaml(body)?;
+    // A YAML mapping rejects duplicate keys before deserialization into a Rust map.
+    let document: serde_yaml_ng::Value = serde_yaml_ng::from_str(body)
+        .map_err(|error| yaml_diagnostic("invalid YAML or duplicate mapping key", &error))?;
+    ensure!(
+        document
+            .get("schema_version")
+            .and_then(serde_yaml_ng::Value::as_str)
+            == Some("2"),
+        "schema_version must be the string \"2\""
+    );
+    let mut fleet: Fleet = serde_yaml_ng::from_str(body).map_err(|error| {
+        yaml_diagnostic(
+            "unknown field, missing field, or invalid field value",
+            &error,
+        )
+    })?;
+    // Keep the source document intact for config edits. Its key presence
+    // distinguishes an omitted override from an explicit null.
+    if let Some(defaults) = &fleet.session_backend {
+        for (id, host) in &mut fleet.hosts {
+            if let Some(config) = &mut host.session_backend {
+                let fields = &document["hosts"][id.as_str()]["session_backend"];
+                if fields.get("default").is_none() {
+                    config.default = defaults.default;
+                }
+                if fields.get("herdr_bin").is_none() {
+                    config.herdr_bin.clone_from(&defaults.herdr_bin);
+                }
+                if fields.get("rex_url").is_none() {
+                    config.rex_url.clone_from(&defaults.rex_url);
+                }
+                if fields.get("idle_detach_secs").is_none() {
+                    config.idle_detach_secs = defaults.idle_detach_secs;
+                }
+            }
+        }
+    }
+    fleet.validate()?;
+    // FNV-1a identifies the exact source revision for receipts.
+    let digest = body.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    fleet.config_digest = format!("fnv1a64:{digest:016x}");
+    Ok((fleet, document))
+}
+
+fn yaml_diagnostic(reason: &str, error: &serde_yaml_ng::Error) -> anyhow::Error {
+    // Parser messages can contain keys or values supplied by the manifest.
+    match error.location() {
+        Some(location) => anyhow::anyhow!(
+            "{reason} at line {}, column {}",
+            location.line(),
+            location.column()
+        ),
+        None => anyhow::anyhow!("{reason}"),
+    }
+}
+
+pub(crate) fn check_yaml(body: &str) -> Result<()> {
+    check_yaml_structure(body, true)
+}
+
+pub(crate) fn check_yaml_structure(body: &str, strict_scalars: bool) -> Result<()> {
+    let mut parser = Parser::new_from_str(body);
+    let mut depth = 0;
+    let mut documents = 0;
+    for _ in 0..MAX_YAML_EVENTS {
+        let (event, mark) = parser.next_token().map_err(|error| {
+            anyhow::anyhow!(
+                "invalid fleet YAML syntax at line {}",
+                error.marker().line()
+            )
+        })?;
+        match event {
+            Event::StreamEnd => return Ok(()),
+            Event::DocumentStart => {
+                documents += 1;
+                ensure!(
+                    documents == 1,
+                    "fleet config must contain one YAML document"
+                );
+            }
+            Event::Scalar(text, _, 0, None) if strict_scalars => {
+                ensure!(
+                    text != "<<" && !["$(", "${", "`"].iter().any(|token| text.contains(token)),
+                    "merge keys and shell interpolation are forbidden at line {}",
+                    mark.line()
+                );
+                ensure!(
+                    !text.split(['/', '\\']).any(|component| component == "..")
+                        && !text.chars().any(char::is_control),
+                    "path traversal and control characters are forbidden at line {}",
+                    mark.line()
+                );
+            }
+            Event::Scalar(_, _, 0, None) => (),
+            Event::MappingStart(0, None) | Event::SequenceStart(0, None) => {
+                depth += 1;
+                ensure!(depth <= 32, "fleet config nesting exceeds 32 levels");
+            }
+            Event::MappingEnd | Event::SequenceEnd => depth -= 1,
+            Event::Scalar(..)
+            | Event::Alias(..)
+            | Event::MappingStart(..)
+            | Event::SequenceStart(..) => {
+                bail!(
+                    "YAML anchors, aliases and tags are forbidden at line {}",
+                    mark.line()
+                );
+            }
+            _ => (),
+        }
+    }
+    bail!("fleet config contains too many YAML events (limit: {MAX_YAML_EVENTS})")
+}
+
+pub fn valid_id(id: &str) -> bool {
+    id.len() <= 63
+        && id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+pub fn valid_ssh(identity: &str) -> bool {
+    let (user, host) = identity.split_once('@').unzip();
+    let host = host.unwrap_or(identity);
+    identity.len() <= 253
+        && user.is_none_or(|user| {
+            user.as_bytes()
+                .first()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                && user
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        })
+        && host
+            .as_bytes()
+            .first()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || (user.is_none() && *c == b'_'))
+        && host.bytes().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.') || (c == b'_' && user.is_none())
+        })
+}
+
+fn valid_tracing_endpoint(endpoint: &str) -> bool {
+    if endpoint.len() > 512 {
+        return false;
+    }
+    let Some(authority) = endpoint
+        .strip_prefix("http://")
+        .or_else(|| endpoint.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let valid_port = |port: &str| {
+        port.bytes().all(|c| c.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p != 0)
+    };
+    if let Some(address) = authority.strip_prefix('[') {
+        return address.split_once(']').is_some_and(|(address, suffix)| {
+            address.parse::<Ipv6Addr>().is_ok()
+                && (suffix.is_empty() || suffix.strip_prefix(':').is_some_and(valid_port))
+        });
+    }
+    let (host, port) = authority.split_once(':').unzip();
+    let host = host.unwrap_or(authority);
+    port.is_none_or(valid_port)
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && label.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && label.ends_with(|c: char| c.is_ascii_alphanumeric())
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+}
+
+pub fn valid_factory_path(path: &str) -> bool {
+    (1..=4096).contains(&path.len())
+        && !path.split(['/', '\\']).any(|part| part == "..")
+        && !path.chars().any(char::is_control)
+}
+
+impl AiDlcConfig {
+    fn validate(&self) -> Result<()> {
+        for (field, command) in [
+            ("verify_cmd", &self.verify_cmd),
+            ("ship_cmd", &self.ship_cmd),
+            ("plan_cmd", &self.plan_cmd),
+        ] {
+            ensure!(
+                command.as_deref().is_none_or(|command| {
+                    !command.trim().is_empty()
+                        && command.chars().count() <= 512
+                        && !command.chars().any(char::is_control)
+                }),
+                "invalid factory ai_dlc {field}"
+            );
+        }
+        ensure!(
+            self.mechanism != AiDlcMechanism::Custom
+                || self.verify_cmd.is_some()
+                || self.plan_cmd.is_some(),
+            "custom factory ai_dlc requires verify_cmd or plan_cmd"
+        );
+        ensure!(
+            self.required_artifacts.len() <= 16,
+            "factory ai_dlc allows at most 16 required_artifacts"
+        );
+        ensure!(
+            self.required_artifacts.iter().all(|path| {
+                valid_factory_path(path)
+                    && !path.starts_with('/')
+                    && !path.starts_with("~/")
+                    && !path.contains('\\')
+                    && !matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+                    && Path::new(path)
+                        .components()
+                        .any(|part| matches!(part, std::path::Component::Normal(_)))
+            }),
+            "factory ai_dlc required_artifacts must use repository-relative paths"
+        );
+        Ok(())
+    }
+}
+
+fn valid_deploy_url(url: &str) -> bool {
+    if url.len() > 2048
+        || url.contains(['@', '\\', '?', '#'])
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = &url[..scheme.len() + 3 + rest.find('/').unwrap_or(rest.len())];
+    (authority.starts_with("https://")
+        || authority.starts_with("http://127.0.0.1:")
+        || authority.starts_with("http://localhost:"))
+        && valid_tracing_endpoint(authority)
+}
+
+pub fn valid_agent_profile_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+        })
+}
+
+fn valid_experiment_id(id: &str) -> bool {
+    (1..=32).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+impl ProjectFactory {
+    pub fn ai_dlc_mechanism(&self) -> AiDlcMechanism {
+        self.ai_dlc
+            .as_ref()
+            .map_or(AiDlcMechanism::KeelNative, |config| config.mechanism)
+    }
+
+    pub fn effective_verify_cmd(&self) -> Option<&str> {
+        self.ai_dlc
+            .as_ref()
+            .and_then(|config| config.verify_cmd.as_deref())
+            .or(self.gate_command.as_deref())
+    }
+
+    pub fn declared_path(&self, path: &str) -> PathBuf {
+        match &self.source_dir {
+            Some(dir) if !path.starts_with("~/") => dir.join(path),
+            _ => PathBuf::from(path),
+        }
+    }
+
+    fn validate(&self, fleet: &Fleet) -> Result<()> {
+        let slug = |value: &str| {
+            (1..=64).contains(&value.len())
+                && value.bytes().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_')
+                })
+        };
+        ensure!(slug(&self.id), "invalid factory ID");
+        ensure!(slug(&self.label), "invalid factory label");
+        ensure!(
+            (1..=32).contains(&self.repos.len()),
+            "factory repos must contain 1 to 32 entries"
+        );
+        ensure!(
+            self.repos.iter().all(|path| valid_factory_path(path)),
+            "factory repos must use paths without parent traversal or control characters"
+        );
+        ensure!(
+            self.context_hub.as_deref().is_none_or(valid_factory_path),
+            "invalid factory context_hub path"
+        );
+        ensure!(
+            self.host_affinity
+                .as_ref()
+                .is_none_or(|id| fleet.hosts.contains_key(id)),
+            "factory host_affinity references an unknown host"
+        );
+        for (name, profile) in [
+            ("coder_profile", &self.coder_profile),
+            ("reviewer_profile", &self.reviewer_profile),
+        ] {
+            if let Some(id) = profile {
+                ensure!(valid_agent_profile_id(id), "invalid factory {name} ID");
+                ensure!(
+                    fleet.agent_profiles.is_empty()
+                        || fleet.agent_profiles.iter().any(|profile| profile.id == *id),
+                    "factory {name} references an unknown agent profile"
+                );
+            }
+        }
+        ensure!(
+            self.gate_command
+                .as_ref()
+                .is_none_or(|command| (1..=4096).contains(&command.len())),
+            "invalid factory gate_command"
+        );
+        if let Some(config) = &self.ai_dlc {
+            config.validate()?;
+        }
+        ensure!(
+            self.deploy_url.as_deref().is_none_or(valid_deploy_url),
+            "factory deploy_url must be a safe HTTPS or loopback HTTP URL"
+        );
+        ensure!(
+            self.trace_experiment_id
+                .as_deref()
+                .is_none_or(valid_experiment_id),
+            "invalid factory trace_experiment_id"
+        );
+        Ok(())
+    }
+}
+
+impl Fleet {
+    pub fn resolve_harness(&self, name: &str) -> Option<HarnessDefinition> {
+        if let Some(entry) = self
+            .harnesses
+            .as_ref()
+            .and_then(|registry| registry.get(name))
+        {
+            return Some(entry.clone());
+        }
+        let (args, prompt, resume) = match name {
+            "claude" => (&["-p"][..], None, Some("--resume")),
+            "codex" => (&["exec"][..], None, None),
+            "agy" => (&[][..], Some("--prompt"), Some("--resume")),
+            "opencode" => (&["run"][..], None, Some("--continue")),
+            "kiro" => (&["chat", "--no-interactive"][..], None, None),
+            "grok" => (&[][..], Some("--prompt"), None),
+            _ => return None,
+        };
+        Some(HarnessDefinition {
+            command: std::iter::once(name)
+                .chain(args.iter().copied())
+                .map(str::to_owned)
+                .collect(),
+            provider: None,
+            prompt_flag: prompt.map(str::to_owned),
+            resume_flag: resume.map(str::to_owned),
+            transcript_glob: (name == "agy")
+                .then(|| "~/.gemini/antigravity-cli/brain/*/transcript.jsonl".into()),
+        })
+    }
+
+    fn set_config_path(&mut self, path: &Path) -> Result<()> {
+        if !self.factories.is_empty() {
+            let parent = path
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let source_dir = parent
+                .canonicalize()
+                .context("resolve the fleet config directory")?;
+            for factory in &mut self.factories {
+                factory.source_dir = Some(source_dir.to_owned());
+            }
+        }
+        self.config_path = Some(path.to_owned());
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let Some(registry) = &self.harnesses {
+            ensure!(
+                registry.len() <= 64,
+                "harnesses must contain at most 64 entries"
+            );
+            for (name, entry) in registry {
+                ensure!(valid_agent_profile_id(name), "invalid harness name");
+                entry.validate()?;
+            }
+        }
+        if let Some(pipeline) = &self.pipeline {
+            pipeline.validate()?;
+        }
+        if let Some(config) = &self.session_backend {
+            config.validate()?;
+        }
+        ensure!(
+            self.agent_profiles.len() <= 16,
+            "agent_profiles must contain at most 16 entries"
+        );
+        let mut profile_ids = BTreeSet::new();
+        for profile in &self.agent_profiles {
+            ensure!(
+                valid_agent_profile_id(&profile.id) && profile_ids.insert(&profile.id),
+                "invalid or duplicate agent profile ID"
+            );
+            ensure!(
+                (1..=64).contains(&profile.label.chars().count()),
+                "agent profile label must be 1 to 64 characters"
+            );
+            if let Some(path) = &profile.config_dir {
+                ensure!(
+                    (3..=128).contains(&path.len())
+                        && path.starts_with("~/")
+                        && !path.contains("..")
+                        && path[2..].bytes().all(|byte| byte.is_ascii_alphanumeric()
+                            || matches!(byte, b'.' | b'_' | b'/' | b'-')),
+                    "agent profile config_dir must be a safe ~/ path"
+                );
+            }
+        }
+        let mut factory_ids = BTreeSet::new();
+        for (index, factory) in self.factories.iter().enumerate() {
+            factory
+                .validate(self)
+                .with_context(|| format!("factory entry {}", index + 1))?;
+            ensure!(factory_ids.insert(&factory.id), "duplicate factory ID");
+        }
+        ensure!(
+            (1..=MAX_HOSTS).contains(&self.hosts.len()),
+            "hosts must contain 1 to 128 entries"
+        );
+        let mut locals = 0;
+        for (index, (id, host)) in self.hosts.iter().enumerate() {
+            let number = index + 1;
+            if let Some(config) = &host.session_backend {
+                config
+                    .validate()
+                    .with_context(|| format!("host entry {number}"))?;
+            }
+            ensure!(
+                valid_id(id) && id != "all",
+                "invalid host ID in host entry {number}"
+            );
+            match &host.connection {
+                Connection::Local {} => locals += 1,
+                Connection::Ssh { identity } => ensure!(
+                    self.rung >= Rung::Two && valid_ssh(identity),
+                    "host entry {number}: SSH needs Rung 2 or 3 and a valid SSH alias or user@host"
+                ),
+            }
+            ensure!(
+                host.profile != Profile::LinuxWorker || self.rung == Rung::Three,
+                "host entry {number}: linux-worker requires Rung 3"
+            );
+            ensure!(
+                host.tracing_endpoint
+                    .as_deref()
+                    .is_none_or(valid_tracing_endpoint),
+                "host {id}: tracing_endpoint must be an HTTP(S) URL with a host and optional port"
+            );
+            for capability in &host.capabilities {
+                ensure!(
+                    capability.minimum_rung() <= self.rung,
+                    "host entry {number}: capability {capability:?} requires a higher rung"
+                );
+            }
+            if let Some(path) = &host.firstmate_checkout {
+                ensure!(
+                    path.len() <= 4096
+                        && path
+                            .strip_prefix("~/")
+                            .or_else(|| path.strip_prefix('/'))
+                            .is_some_and(|relative| {
+                                !relative.is_empty()
+                                    && !relative.split('/').any(|part| part == "..")
+                            })
+                        && !path.chars().any(char::is_control),
+                    "host {id}: firstmate_checkout must be an absolute or ~/ path without parent traversal or control characters"
+                );
+            }
+            host.resources
+                .validate()
+                .with_context(|| format!("host entry {number}: invalid resources"))?;
+        }
+        ensure!(locals <= 1, "at most one host may have a local connection");
+        if self.rung == Rung::One {
+            ensure!(
+                self.hosts.len() == 1 && locals == 1,
+                "Rung 1 requires one local host"
+            );
+            ensure!(
+                self.topology.control_plane.is_none()
+                    && self.topology.tracing.as_ref().is_none_or(|tracing| {
+                        tracing.bind_mode == TracingBindMode::Loopback
+                            && tracing.export_from.is_empty()
+                    })
+                    && self.schedules.is_empty()
+                    && self
+                        .glass
+                        .as_ref()
+                        .is_none_or(|glass| glass.adapter == GlassAdapter::Terminal)
+                    && !self.front_door.as_ref().is_some_and(|item| item.enabled)
+                    && !self.voice.as_ref().is_some_and(|item| item.enabled)
+                    && !self.previews.as_ref().is_some_and(|item| item.enabled),
+                "Rung 1 permits only local loopback tracing and does not enable fleet schedules or adapters"
+            );
+        }
+        if self.rung == Rung::Two {
+            ensure!(
+                self.hosts.len() <= 2
+                    && self
+                        .hosts
+                        .values()
+                        .filter(|host| host.profile == Profile::Station)
+                        .count()
+                        == 1,
+                "Rung 2 supports one station and an optional laptop"
+            );
+        }
+        self.validate_references()
+    }
+
+    fn validate_references(&self) -> Result<()> {
+        let require_host = |host: &str, field: &str| {
+            ensure!(
+                self.hosts.contains_key(host),
+                "{field} references an unknown host"
+            );
+            Ok(())
+        };
+        if let Some(control) = &self.topology.control_plane {
+            require_host(
+                &control.omnigent_host,
+                "topology.control_plane.omnigent_host",
+            )?;
+            if let Some(url) = &control.omnigent_url {
+                ensure!(
+                    url.starts_with("https://") && valid_tracing_endpoint(url),
+                    "control_plane.omnigent_url must be an HTTPS origin without credentials or path"
+                );
+            }
+        }
+        if let Some(tracing) = &self.topology.tracing {
+            require_host(&tracing.primary_host, "topology.tracing.primary_host")?;
+            if let Some(id) = &tracing.experiment_id {
+                ensure!(
+                    valid_experiment_id(id),
+                    "tracing.experiment_id must be 1-32 ASCII letters, digits, hyphens or underscores"
+                );
+            }
+            for (label, url) in [
+                ("ingest_url", &tracing.ingest_url),
+                ("ui_url", &tracing.ui_url),
+            ] {
+                if let Some(url) = url {
+                    ensure!(
+                        valid_tracing_endpoint(url) && url.starts_with("https://"),
+                        "tracing.{label} must be an HTTPS origin without credentials or path"
+                    );
+                }
+            }
+            if let Some(port) = tracing.redactor_port {
+                ensure!(
+                    port != 0 && port != tracing.port,
+                    "tracing.redactor_port must be nonzero and differ from tracing.port"
+                );
+            }
+            if let Some(dir) = &tracing.remote_state_dir {
+                ensure!(
+                    dir.starts_with('/')
+                        && dir != "/"
+                        && !dir.ends_with('\\')
+                        && !dir.chars().any(char::is_whitespace)
+                        && !dir.chars().any(char::is_control)
+                        && !dir.split('/').any(|part| part == ".." || part == "."),
+                    "tracing.remote_state_dir must be an absolute POSIX path without dot segments or whitespace"
+                );
+            }
+            ensure!(
+                tracing.retention_max_gb != Some(0),
+                "trace retention must be positive"
+            );
+            ensure!(tracing.port >= 1024, "tracing.port must be at least 1024");
+            ensure!(
+                (200..=30_000).contains(&tracing.export_timeout_ms),
+                "tracing.export_timeout_ms must be between 200 and 30000"
+            );
+            ensure!(
+                (1..=1024).contains(&tracing.spool_max_mb),
+                "tracing.spool_max_mb must be between 1 and 1024"
+            );
+            ensure!(
+                tracing.bind_mode != TracingBindMode::Loopback || tracing.export_from.is_empty(),
+                "loopback tracing cannot serve remote exporters"
+            );
+            for host in &tracing.export_from {
+                require_host(host, "topology.tracing.export_from")?;
+                ensure!(
+                    *host != tracing.primary_host,
+                    "trace export source cannot be its primary host"
+                );
+            }
+        }
+        ensure!(
+            self.schedules.len() <= 128,
+            "schedules must contain at most 128 entries"
+        );
+        let mut ids = BTreeSet::new();
+        for (index, schedule) in self.schedules.iter().enumerate() {
+            let number = index + 1;
+            ensure!(
+                valid_id(&schedule.id) && ids.insert(&schedule.id),
+                "invalid or duplicate schedule ID in schedule entry {number}"
+            );
+            if schedule.host != "all" {
+                require_host(&schedule.host, "schedules.host")?;
+            }
+            schedule
+                .validate()
+                .with_context(|| format!("schedule entry {number}"))?;
+        }
+        ensure!(
+            self.knowledge.max_preload_tokens != Some(0),
+            "knowledge.max_preload_tokens must be positive"
+        );
+        for (field, path) in [
+            (
+                "knowledge.source_path",
+                self.knowledge.source_path.as_deref(),
+            ),
+            (
+                "method.path",
+                self.method
+                    .as_ref()
+                    .and_then(|method| method.path.as_deref()),
+            ),
+            (
+                "method.traces_path",
+                self.method
+                    .as_ref()
+                    .and_then(|method| method.traces_path.as_deref()),
+            ),
+        ] {
+            if let Some(path) = path {
+                ensure!(
+                    !path.trim().is_empty() && path.len() <= 4096,
+                    "{field} must be 1 to 4096 bytes"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Resources {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.max_concurrent_workers > 0 && self.worker_idle_timeout_s > 0,
+            "max_concurrent_workers and worker_idle_timeout_s must be positive"
+        );
+        ensure!(
+            self.min_free_disk_gb > 0
+                && self.red_free_disk_gb != Some(0)
+                && self.critical_disk_bytes() < u64::from(self.min_free_disk_gb) * GIB,
+            "red_free_disk_gb must be positive and below min_free_disk_gb"
+        );
+        ensure!(
+            self.max_swap_mb > 0 && self.critical_swap_bytes() > u64::from(self.max_swap_mb) * MIB,
+            "red_swap_mb must exceed positive max_swap_mb"
+        );
+        ensure!(
+            self.max_ram_used_percent > 0
+                && self.max_ram_used_percent < self.red_ram_used_percent
+                && self.red_ram_used_percent <= 100,
+            "RAM thresholds must increase within 1 to 100 percent"
+        );
+        ensure!(
+            self.yellow_max_background_workers <= self.max_concurrent_workers,
+            "yellow_max_background_workers must not exceed max_concurrent_workers"
+        );
+        if let Some(ceiling) = self.cold_swap_ceiling_mb {
+            ensure!(
+                ceiling > self.max_swap_mb,
+                "cold_swap_ceiling_mb must exceed max_swap_mb"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Schedule {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.cron.len() <= 128
+                && self.cron.split_ascii_whitespace().count() == 5
+                && self
+                    .cron
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"*/ ,?-".contains(&c)),
+            "cron requires five fields"
+        );
+        ensure!(
+            self.kind == ScheduleKind::WatchResources
+                || (self.thresholds.is_none() && self.on_breach.is_none()),
+            "thresholds and on_breach apply to watch-resources"
+        );
+        ensure!(
+            self.kind == ScheduleKind::Backpass
+                || (self.target_repos.is_empty() && self.emit_skill_proposals.is_none()),
+            "target_repos and emit_skill_proposals apply to backpass"
+        );
+        ensure!(
+            self.kind == ScheduleKind::StateBackup
+                || (self.backup_dest.is_none() && self.mlflow_db.is_none()),
+            "backup_dest and mlflow_db apply to state-backup"
+        );
+        for path in [&self.backup_dest, &self.mlflow_db].into_iter().flatten() {
+            let relative = path.trim_start_matches("~/");
+            ensure!(
+                !relative.trim().is_empty()
+                    && path.len() <= 4096
+                    && relative
+                        .bytes()
+                        .all(|byte| { byte.is_ascii_alphanumeric() || b"/._- ".contains(&byte) }),
+                "backup paths contain unsupported scheduler characters"
+            );
+        }
+        if let Some(thresholds) = &self.thresholds {
+            ensure!(
+                thresholds.min_free_disk_gb != Some(0)
+                    && thresholds.max_orphan_proc_age_min != Some(0),
+                "disk and process-age thresholds must be positive"
+            );
+        }
+        Ok(())
+    }
+}
+
+pub fn canonical_schema() -> Result<String> {
+    let mut schema = serde_json::to_value(schema_for!(Fleet))?;
+    schema["$id"] = "urn:keel:fleet:v2".into();
+    schema["properties"]["hosts"]["propertyNames"] =
+        serde_json::json!({"pattern": "^[a-z][a-z0-9-]{0,62}$", "not": {"const": "all"}});
+    Ok(format!("{}\n", serde_json::to_string_pretty(&schema)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINIMAL: &str = "schema_version: '2'\nrung: 1\nhosts:\n  laptop:\n    profile: laptop\n    connection: {kind: local}\n    capabilities: [core]\n";
+
+    #[test]
+    fn example_and_minimal_manifest_validate() {
+        assert_eq!(parse(MINIMAL).unwrap().rung, Rung::One);
+        assert_eq!(
+            parse(include_str!("../examples/fleet-v2.example.yaml"))
+                .unwrap()
+                .rung,
+            Rung::Three
+        );
+    }
+
+    #[test]
+    fn rejects_open_or_ambiguous_yaml() {
+        for invalid in [
+            MINIMAL.replace("'2'", "2"),
+            MINIMAL.replace("rung: 1", "rung: 4"),
+            MINIMAL.replace("kind: local", "kind: local, identity: test"),
+            MINIMAL.replace("kind: local", "kind: local, owner: test"),
+            MINIMAL.replace("profile: laptop", "profile: laptop\n    extra: true"),
+            MINIMAL.replace("profile: laptop", "profile: &p laptop"),
+            MINIMAL.replace("profile: laptop", "profile: !!str laptop"),
+            MINIMAL.replace("profile: laptop", "profile: laptop\n    profile: laptop"),
+            format!("{MINIMAL}  laptop: {{profile: laptop, connection: {{kind: local}}}}\n"),
+            format!("{MINIMAL}knowledge: {{'<<': {{}}}}\n"),
+            format!("{MINIMAL}knowledge: {{source_path: '~/../outside'}}\n"),
+            format!("{MINIMAL}knowledge: {{source_path: '~/$(whoami)'}}\n"),
+            format!("{MINIMAL}knowledge: {{source_path: '~/${{HOME}}'}}\n"),
+            format!("{MINIMAL}knowledge: {{source_path: '~/`whoami`'}}\n"),
+            format!("{MINIMAL}knowledge: {{source_path: \"~/\\x24(whoami)\"}}\n"),
+            format!("{MINIMAL}---\n{MINIMAL}"),
+            "x".repeat(MAX_CONFIG_BYTES + 1),
+        ] {
+            assert!(parse(&invalid).is_err(), "admitted: {invalid}");
+        }
+    }
+
+    #[test]
+    fn checks_rungs_host_references_and_budget_order() {
+        let example = include_str!("../examples/fleet-v2.example.yaml");
+        for invalid in [
+            MINIMAL.replace("[core]", "[core, firstmate]"),
+            MINIMAL.replace("[core]", "[core, collector]"),
+            MINIMAL.replace("kind: local", "kind: ssh, identity: worker"),
+            MINIMAL.replace("profile: laptop", "profile: linux-worker"),
+            example.replace("primary_host: station", "primary_host: absent"),
+            example.replace("export_from: [laptop, worker]", "export_from: [station]"),
+            example.replace("host: station", "host: absent"),
+            example.replace("identity: worker.example", "identity: '-oProxyCommand=bad'"),
+            example.replace("min_free_disk_gb: 20", "min_free_disk_gb: 0"),
+        ] {
+            assert!(parse(&invalid).is_err(), "admitted: {invalid}");
+        }
+    }
+
+    #[test]
+    fn tracing_endpoint_requires_an_http_origin() {
+        let with_endpoint = |endpoint: &str| {
+            MINIMAL.replace(
+                "capabilities: [core]",
+                &format!("capabilities: [core]\n    tracing_endpoint: '{endpoint}'"),
+            )
+        };
+        for endpoint in [
+            "https://collector.example",
+            "http://[fd00::1]:4318",
+            "http://127.0.0.1:4318",
+        ] {
+            assert!(parse(&with_endpoint(endpoint)).is_ok(), "{endpoint}");
+        }
+        for endpoint in [
+            "file://collector.example",
+            "http://",
+            "https://-collector.example",
+            "http://collector.example:",
+            "https://collector.example:65536",
+            "http://user@collector.example",
+            "https://collector.example?x=y",
+            "http://collector.example ABC",
+            "http://[not-an-ip]:4318",
+        ] {
+            assert!(parse(&with_endpoint(endpoint)).is_err(), "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn checked_in_schema_matches_generator() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("schema/fleet-v2.json");
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            canonical_schema().unwrap()
+        );
+    }
+}

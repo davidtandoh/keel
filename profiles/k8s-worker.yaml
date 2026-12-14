@@ -1,0 +1,39 @@
+# Run Keel on the macOS station. Replace the SSH placeholder in your copy.
+schema_version: "2"
+rung: 3
+hosts:
+  station:
+    profile: station
+    connection: {kind: local}
+    capabilities: [core, hygiene, firstmate, omnigent, tailnet-serve, trace-store, mlflow-gateway]
+    resources:
+      max_concurrent_workers: 2
+      worker_idle_timeout_s: 1800
+      min_free_disk_gb: 30
+      spotlight_exclude_managed_dirs: true
+  worker:
+    profile: linux-worker
+    connection: {kind: ssh, identity: worker.example}
+    capabilities: [core, hygiene, firstmate, omnigent, second-mate]
+    resources:
+      max_concurrent_workers: 2
+      worker_idle_timeout_s: 1200
+      min_free_disk_gb: 20
+      max_swap_mb: 512
+      spotlight_exclude_managed_dirs: false
+topology:
+  control_plane: {omnigent_host: station, exposure: tailscale-serve}
+  tracing:
+    primary_host: station
+    retention_max_gb: 15
+    export_from: [worker]
+schedules:
+  - id: inspect-weekly
+    host: all
+    kind: inspect-clean
+    cron: "0 4 * * 0"
+    dry_run: true
+  - id: retain-traces
+    host: station
+    kind: trace-retention
+    cron: "30 3 * * *"

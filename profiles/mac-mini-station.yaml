@@ -1,0 +1,36 @@
+# Starting budgets for a 16 GiB Mac mini.
+schema_version: "2"
+rung: 2
+hosts:
+  station:
+    profile: station
+    connection: {kind: local}
+    capabilities: [core, hygiene, firstmate, omnigent, tailnet-serve, trace-store, mlflow-gateway]
+    resources:
+      max_concurrent_workers: 2
+      worker_idle_timeout_s: 1800
+      supervisor_idle_timeout_s: 0
+      min_free_disk_gb: 30
+      red_free_disk_gb: 15
+      max_swap_mb: 1024
+      red_swap_mb: 3072
+      spotlight_exclude_managed_dirs: true
+topology:
+  control_plane: {omnigent_host: station, exposure: tailscale-serve}
+  tracing: {primary_host: station, retention_max_gb: 10}
+schedules:
+  - id: watch-pressure
+    host: station
+    kind: watch-resources
+    cron: "*/10 * * * *"
+    thresholds: {max_swap_mb: 1024, min_free_disk_gb: 30}
+    on_breach: {safe_cleanup: false, notify_target: firstmate-inbox}
+  - id: inspect-weekly
+    host: station
+    kind: inspect-clean
+    cron: "0 4 * * 0"
+    dry_run: true
+  - id: retain-traces
+    host: station
+    kind: trace-retention
+    cron: "30 3 * * *"

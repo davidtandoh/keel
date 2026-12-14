@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "plan_sha256": "3f531e9cc21f55ddcf9fc0724f8264fb00ea09263511a9ee371044a0ded47592",
+  "attempts": [
+    {
+      "case": "retired-selector",
+      "pair": 1,
+      "side": "baseline",
+      "observed_case_sha256": "a306f2ccbc610c37620245148529be07a26a14aa1d247278f9530661cd9db818",
+      "observed_config_sha256": "e781d37f86a55667376a35291d438c21a7f0ca34f6f60493368fe4bb41e5c9aa",
+      "outcome": "accepted",
+      "elapsed_ms": 8000,
+      "first_useful_ms": 2000,
+      "cost_microdollars": 120000
+    },
+    {
+      "case": "retired-selector",
+      "pair": 1,
+      "side": "challenger",
+      "observed_case_sha256": "a306f2ccbc610c37620245148529be07a26a14aa1d247278f9530661cd9db818",
+      "observed_config_sha256": "c5a742aa07025d9b5b3964ef9bf9ba6d9d3d51c32822731d6bf6f0b9e13dc844",
+      "outcome": "accepted",
+      "elapsed_ms": 7000,
+      "first_useful_ms": 1500,
+      "cost_microdollars": 90000
+    },
+    {
+      "case": "retired-selector",
+      "pair": 2,
+      "side": "challenger",
+      "observed_case_sha256": "a306f2ccbc610c37620245148529be07a26a14aa1d247278f9530661cd9db818",
+      "observed_config_sha256": "c5a742aa07025d9b5b3964ef9bf9ba6d9d3d51c32822731d6bf6f0b9e13dc844",
+      "outcome": "accepted",
+      "elapsed_ms": 5000,
+      "first_useful_ms": 1000,
+      "cost_microdollars": 80000
+    },
+    {
+      "case": "retired-selector",
+      "pair": 2,
+      "side": "baseline",
+      "observed_case_sha256": "a306f2ccbc610c37620245148529be07a26a14aa1d247278f9530661cd9db818",
+      "observed_config_sha256": "e781d37f86a55667376a35291d438c21a7f0ca34f6f60493368fe4bb41e5c9aa",
+      "outcome": "rejected",
+      "elapsed_ms": 6000,
+      "cost_microdollars": 70000
+    },
+    {
+      "case": "retired-selector",
+      "pair": 3,
+      "side": "baseline",
+      "observed_case_sha256": "a306f2ccbc610c37620245148529be07a26a14aa1d247278f9530661cd9db818",
+      "observed_config_sha256": "e781d37f86a55667376a35291d438c21a7f0ca34f6f60493368fe4bb41e5c9aa",
+      "outcome": "accepted",
+      "elapsed_ms": 9000,
+      "first_useful_ms": 3000,
+      "cost_microdollars": 110000
+    }
+  ]
+}

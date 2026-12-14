@@ -1,0 +1,125 @@
+import { Command, Pill, Values } from "../components/kit";
+
+type Entry = {
+  id: string;
+  decision: "pending" | "approved" | "invalid" | "absent";
+  sync: "local" | "matched" | "unshared" | "incoming" | "conflict" | "error";
+};
+type Observation = {
+  state: "missing" | "invalid" | "current" | "stale";
+  snapshot?: {
+    checked_at: number;
+    mode: "local" | "shared" | "unavailable";
+    partial: boolean;
+    items: Entry[];
+  };
+};
+const states = {
+  local: "Local only",
+  matched: "In sync",
+  unshared: "Not shared",
+  incoming: "Ready to receive",
+  conflict: "Conflicting copies",
+  error: "Verification failed",
+};
+const decision = {
+  pending: "Pending review",
+  approved: "Approved here",
+  invalid: "Invalid record",
+  absent: "No local copy",
+};
+
+function needsAttention(item: Entry) {
+  return item.sync !== "local" && item.sync !== "matched";
+}
+export function queueLabel(report?: Observation) {
+  const data = report?.snapshot;
+  if (!data) return report?.state === "invalid" ? "invalid" : "no snapshot";
+  if (data.mode === "unavailable") return "unavailable";
+  if (report.state === "stale") return "stale";
+  if (data.partial) return "partial";
+  const issues = data.items.filter(needsAttention).length;
+  if (issues) return issues + " to check";
+  return data.items.filter((i) => i.decision === "pending").length + " pending";
+}
+
+export function Proposals({ report }: { report?: Observation }) {
+  const data = report?.snapshot;
+  const incomplete =
+    report?.state === "stale" || data?.partial || data?.mode === "unavailable";
+  const rows = [...(data?.items ?? [])].sort(
+    (a, b) => Number(needsAttention(b)) - Number(needsAttention(a)),
+  );
+  return (
+    <>
+      <p className="hint">
+        PAK checks the local inbox. Approval here applies only to this knowledge
+        base.
+      </p>
+      {data ? (
+        <>
+          {incomplete && (
+            <p role="status" aria-label="Proposal verification">
+              {data.mode === "unavailable" &&
+                "Verification unavailable. Check the inbox and exchange paths. "}
+              {report.state === "stale" &&
+                "Snapshot is over a day old. Refresh before acting. "}
+              {data.partial && "Partial scan. "}
+              {rows.length
+                ? "Counts cover only the records shown."
+                : "Totals unknown."}
+            </p>
+          )}
+          <Values
+            rows={[
+              ["Last checked", new Date(data.checked_at * 1000).toISOString()],
+              [
+                "Exchange",
+                data.mode === "shared"
+                  ? "Configured"
+                  : data.mode === "local"
+                    ? "Local only"
+                    : "Unavailable",
+              ],
+              [
+                incomplete ? "Observed pending" : "Pending review",
+                incomplete && !rows.length
+                  ? "Unknown"
+                  : rows.filter((item) => item.decision === "pending").length,
+              ],
+              [
+                incomplete ? "Observed approvals" : "Approved here",
+                incomplete && !rows.length
+                  ? "Unknown"
+                  : rows.filter((item) => item.decision === "approved").length,
+              ],
+            ]}
+          />
+          {!rows.length && !incomplete && (
+            <p>No proposals at the last check.</p>
+          )}
+        </>
+      ) : (
+        <p role="status">
+          {report?.state === "invalid"
+            ? "The proposal snapshot failed validation."
+            : "No proposal snapshot yet."}
+        </p>
+      )}
+      <h3>Refresh from the capture skill</h3>
+      <Command text="python3 ~/.agents/skills/kb-capture/scripts/kb_queue.py status --write" />
+      <p className="hint">
+        Then refresh Studio. Review proposals in the capture skill.
+      </p>
+      {rows.map((item) => (
+        <section key={item.id}>
+          <h3>{item.id}</h3>
+          <Pill>{decision[item.decision]}</Pill>{" "}
+          <Pill tone={needsAttention(item) ? "warn" : ""}>
+            {states[item.sync]}
+          </Pill>
+        </section>
+      ))}
+    </>
+  );
+}

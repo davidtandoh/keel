@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "synthetic": true,
+  "seed": 42,
+  "pairs": 3,
+  "max_microdollars_per_attempt": 250000,
+  "baseline": {
+    "provider": "example",
+    "model_revision": "baseline-001",
+    "harness_build": "local-1.0.0",
+    "effort_policy_sha256": "2afe509f6b5274aacc95239b548e55913238b79efd4d79db067b7b0b0e39bbbd"
+  },
+  "challenger": {
+    "provider": "example",
+    "model_revision": "challenger-002",
+    "harness_build": "local-1.0.0",
+    "effort_policy_sha256": "2afe509f6b5274aacc95239b548e55913238b79efd4d79db067b7b0b0e39bbbd"
+  },
+  "cases": [
+    {
+      "id": "retired-selector",
+      "sha256": "a306f2ccbc610c37620245148529be07a26a14aa1d247278f9530661cd9db818"
+    }
+  ]
+}

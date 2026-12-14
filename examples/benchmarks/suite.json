@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "synthetic": true,
+  "seed": 42,
+  "pairs": 3,
+  "max_microdollars_per_attempt": 250000,
+  "baseline": {
+    "provider": "example",
+    "model_revision": "baseline-001",
+    "harness_build": "local-1.0.0",
+    "effort_policy_sha256": "2afe509f6b5274aacc95239b548e55913238b79efd4d79db067b7b0b0e39bbbd"
+  },
+  "challenger": {
+    "provider": "example",
+    "model_revision": "challenger-002",
+    "harness_build": "local-1.0.0",
+    "effort_policy_sha256": "2afe509f6b5274aacc95239b548e55913238b79efd4d79db067b7b0b0e39bbbd"
+  },
+  "cases": [
+    {
+      "id": "queue",
+      "sha256": "880853800d915a6b4cbfccfb782775a06168ce7a3f41fa4ca9fbfbcb1a601f3b"
+    },
+    {
+      "id": "decision",
+      "sha256": "11156f983d2eae5e12fc868ae9c7319240e72ef109edc7e0fa5c440dda834b8d"
+    },
+    {
+      "id": "review",
+      "sha256": "4745f18314170048462c015b4417bb99cf89682dbab3429bb3bb15aa535da4b2"
+    },
+    {
+      "id": "phone",
+      "sha256": "e2918ffb8b81a1033db8fbe6f532915a5c00010993f8212c283e0ffc53e33ebd"
+    }
+  ]
+}

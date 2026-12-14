@@ -1,0 +1,270 @@
+{
+  "version": 1,
+  "plan_sha256": "f9e46bfdef2d22a5d416d2d31113549bb4a238ba2e68055fac765fd8cc8c56d3",
+  "attempts": [
+    {
+      "case": "queue",
+      "pair": 1,
+      "side": "baseline",
+      "observed_case_sha256": "880853800d915a6b4cbfccfb782775a06168ce7a3f41fa4ca9fbfbcb1a601f3b",
+      "observed_config_sha256": "e781d37f86a55667376a35291d438c21a7f0ca34f6f60493368fe4bb41e5c9aa",
+      "outcome": "accepted",
+      "elapsed_ms": 11800,
+      "first_useful_ms": 1800,
+      "cost_microdollars": 135000
+    },
+    {
+      "case": "queue",
+      "pair": 1,
+      "side": "challenger",
+      "observed_case_sha256": "880853800d915a6b4cbfccfb782775a06168ce7a3f41fa4ca9fbfbcb1a601f3b",
+      "observed_config_sha256": "c5a742aa07025d9b5b3964ef9bf9ba6d9d3d51c32822731d6bf6f0b9e13dc844",
+      "outcome": "accepted",
+      "elapsed_ms": 11500,
+      "first_useful_ms": 1500,
+      "cost_microdollars": 112500
+    },
+    {
+      "case": "queue",
+      "pair": 2,
+      "side": "challenger",
+      "observed_case_sha256": "880853800d915a6b4cbfccfb782775a06168ce7a3f41fa4ca9fbfbcb1a601f3b",
+      "observed_config_sha256": "c5a742aa07025d9b5b3964ef9bf9ba6d9d3d51c32822731d6bf6f0b9e13dc844",
+      "outcome": "accepted",
+      "elapsed_ms": 12500,
+      "first_useful_ms": null,
+      "cost_microdollars": 112500
+    },
+    {
+      "case": "queue",
+      "pair": 2,
+      "side": "baseline",
+      "observed_case_sha256": "880853800d915a6b4cbfccfb782775a06168ce7a3f41fa4ca9fbfbcb1a601f3b",
+      "observed_config_sha256": "e781d37f86a55667376a35291d438c21a7f0ca34f6f60493368fe4bb41e5c9aa",
+      "outcome": "rejected",
+      "elapsed_ms": 12500,
+      "first_useful_ms": null,
+      "cost_microdollars": 132500
+    },
+    {
+      "case": "queue",
+      "pair": 3,
+      "side": "baseline",
+      "observed_case_sha256": "880853800d915a6b4cbfccfb782775a06168ce7a3f41fa4ca9fbfbcb1a601f3b",
+      "observed_config_sha256": "e781d37f86a55667376a35291d438c21a7f0ca34f6f60493368fe4bb41e5c9aa",
+      "outcome": "accepted",
+      "elapsed_ms": 12200,
+      "first_useful_ms": 2200,
+      "cost_microdollars": 132500
+    },
+    {
+      "case": "queue",
+      "pair": 3,
+      "side": "challenger",
+      "observed_case_sha256": "880853800d915a6b4cbfccfb782775a06168ce7a3f41fa4ca9fbfbcb1a601f3b",
+      "observed_config_sha256": "c5a742aa07025d9b5b3964ef9bf9ba6d9d3d51c32822731d6bf6f0b9e13dc844",
+      "outcome": "accepted",
+      "elapsed_ms": 11800,
+      "first_useful_ms": 1800,
+      "cost_microdollars": 112500
+    },
+    {
+      "case": "decision",
+      "pair": 1,
+      "side": "baseline",
+      "observed_case_sha256": "11156f983d2eae5e12fc868ae9c7319240e72ef109edc7e0fa5c440dda834b8d",
+      "observed_config_sha256": "e781d37f86a55667376a35291d438c21a7f0ca34f6f60493368fe4bb41e5c9aa",
+      "outcome": "rejected",
+      "elapsed_ms": 12500,
+      "first_useful_ms": null,
+      "cost_microdollars": 135000
+    },
+    {
+      "case": "decision",
+      "pair": 1,
+      "side": "challenger",
+      "observed_case_sha256": "11156f983d2eae5e12fc868ae9c7319240e72ef109edc7e0fa5c440dda834b8d",
+      "observed_config_sha256": "c5a742aa07025d9b5b3964ef9bf9ba6d9d3d51c32822731d6bf6f0b9e13dc844",
+      "outcome": "accepted",
+      "elapsed_ms": 12500,
+      "first_useful_ms": null,
+      "cost_microdollars": 112500
+    },
+    {
+      "case": "decision",
+      "pair": 2,
+      "side": "challenger",
+      "observed_case_sha256": "11156f983d2eae5e12fc868ae9c7319240e72ef109edc7e0fa5c440dda834b8d",
+      "observed_config_sha256": "c5a742aa07025d9b5b3964ef9bf9ba6d9d3d51c32822731d6bf6f0b9e13dc844",
+      "outcome": "accepted",
+      "elapsed_ms": 12100,
+      "first_useful_ms": 2100,
+      "cost_microdollars": 112500
+    },
+    {
+      "case": "decision",
+      "pair": 2,
+      "side": "baseline",
+      "observed_case_sha256": "11156f983d2eae5e12fc868ae9c7319240e72ef109edc7e0fa5c440dda834b8d",
+      "observed_config_sha256": "e781d37f86a55667376a35291d438c21a7f0ca34f6f60493368fe4bb41e5c9aa",
+      "outcome": "accepted",
+      "elapsed_ms": 13000,
+      "first_useful_ms": 3000,
+      "cost_microdollars": 132500
+    },
+    {
+      "case": "decision",
+      "pair": 3,
+      "side": "challenger",
+      "observed_case_sha256": "11156f983d2eae5e12fc868ae9c7319240e72ef109edc7e0fa5c440dda834b8d",
+      "observed_config_sha256": "c5a742aa07025d9b5b3964ef9bf9ba6d9d3d51c32822731d6bf6f0b9e13dc844",
+      "outcome": "accepted",
+      "elapsed_ms": 12500,
+      "first_useful_ms": null,
+      "cost_microdollars": 112500
+    },
+    {
+      "case": "decision",
+      "pair": 3,
+      "side": "baseline",
+      "observed_case_sha256": "11156f983d2eae5e12fc868ae9c7319240e72ef109edc7e0fa5c440dda834b8d",
+      "observed_config_sha256": "e781d37f86a55667376a35291d438c21a7f0ca34f6f60493368fe4bb41e5c9aa",
+      "outcome": "rejected",
+      "elapsed_ms": 12500,
+      "first_useful_ms": null,
+      "cost_microdollars": 132500
+    },
+    {
+      "case": "review",
+      "pair": 1,
+      "side": "baseline",
+      "observed_case_sha256": "4745f18314170048462c015b4417bb99cf89682dbab3429bb3bb15aa535da4b2",
+      "observed_config_sha256": "e781d37f86a55667376a35291d438c21a7f0ca34f6f60493368fe4bb41e5c9aa",
+      "outcome": "accepted",
+      "elapsed_ms": 12500,
+      "first_useful_ms": null,
+      "cost_microdollars": 135000
+    },
+    {
+      "case": "review",
+      "pair": 1,
+      "side": "challenger",
+      "observed_case_sha256": "4745f18314170048462c015b4417bb99cf89682dbab3429bb3bb15aa535da4b2",
+      "observed_config_sha256": "c5a742aa07025d9b5b3964ef9bf9ba6d9d3d51c32822731d6bf6f0b9e13dc844",
+      "outcome": "rejected",
+      "elapsed_ms": 12500,
+      "first_useful_ms": null,
+      "cost_microdollars": 112500
+    },
+    {
+      "case": "review",
+      "pair": 2,
+      "side": "challenger",
+      "observed_case_sha256": "4745f18314170048462c015b4417bb99cf89682dbab3429bb3bb15aa535da4b2",
+      "observed_config_sha256": "c5a742aa07025d9b5b3964ef9bf9ba6d9d3d51c32822731d6bf6f0b9e13dc844",
+      "outcome": "accepted",
+      "elapsed_ms": 12300,
+      "first_useful_ms": 2300,
+      "cost_microdollars": 112500
+    },
+    {
+      "case": "review",
+      "pair": 2,
+      "side": "baseline",
+      "observed_case_sha256": "4745f18314170048462c015b4417bb99cf89682dbab3429bb3bb15aa535da4b2",
+      "observed_config_sha256": "e781d37f86a55667376a35291d438c21a7f0ca34f6f60493368fe4bb41e5c9aa",
+      "outcome": "accepted",
+      "elapsed_ms": 13200,
+      "first_useful_ms": 3200,
+      "cost_microdollars": 132500
+    },
+    {
+      "case": "review",
+      "pair": 3,
+      "side": "baseline",
+      "observed_case_sha256": "4745f18314170048462c015b4417bb99cf89682dbab3429bb3bb15aa535da4b2",
+      "observed_config_sha256": "e781d37f86a55667376a35291d438c21a7f0ca34f6f60493368fe4bb41e5c9aa",
+      "outcome": "accepted",
+      "elapsed_ms": 12500,
+      "first_useful_ms": null,
+      "cost_microdollars": 132500
+    },
+    {
+      "case": "review",
+      "pair": 3,
+      "side": "challenger",
+      "observed_case_sha256": "4745f18314170048462c015b4417bb99cf89682dbab3429bb3bb15aa535da4b2",
+      "observed_config_sha256": "c5a742aa07025d9b5b3964ef9bf9ba6d9d3d51c32822731d6bf6f0b9e13dc844",
+      "outcome": "rejected",
+      "elapsed_ms": 12500,
+      "first_useful_ms": null,
+      "cost_microdollars": 112500
+    },
+    {
+      "case": "phone",
+      "pair": 1,
+      "side": "challenger",
+      "observed_case_sha256": "e2918ffb8b81a1033db8fbe6f532915a5c00010993f8212c283e0ffc53e33ebd",
+      "observed_config_sha256": "c5a742aa07025d9b5b3964ef9bf9ba6d9d3d51c32822731d6bf6f0b9e13dc844",
+      "outcome": "accepted",
+      "elapsed_ms": 12500,
+      "first_useful_ms": 2500,
+      "cost_microdollars": 112500
+    },
+    {
+      "case": "phone",
+      "pair": 1,
+      "side": "baseline",
+      "observed_case_sha256": "e2918ffb8b81a1033db8fbe6f532915a5c00010993f8212c283e0ffc53e33ebd",
+      "observed_config_sha256": "e781d37f86a55667376a35291d438c21a7f0ca34f6f60493368fe4bb41e5c9aa",
+      "outcome": "accepted",
+      "elapsed_ms": 14000,
+      "first_useful_ms": 4000,
+      "cost_microdollars": 135000
+    },
+    {
+      "case": "phone",
+      "pair": 2,
+      "side": "baseline",
+      "observed_case_sha256": "e2918ffb8b81a1033db8fbe6f532915a5c00010993f8212c283e0ffc53e33ebd",
+      "observed_config_sha256": "e781d37f86a55667376a35291d438c21a7f0ca34f6f60493368fe4bb41e5c9aa",
+      "outcome": "rejected",
+      "elapsed_ms": 12500,
+      "first_useful_ms": null,
+      "cost_microdollars": 132500
+    },
+    {
+      "case": "phone",
+      "pair": 2,
+      "side": "challenger",
+      "observed_case_sha256": "e2918ffb8b81a1033db8fbe6f532915a5c00010993f8212c283e0ffc53e33ebd",
+      "observed_config_sha256": "c5a742aa07025d9b5b3964ef9bf9ba6d9d3d51c32822731d6bf6f0b9e13dc844",
+      "outcome": "rejected",
+      "elapsed_ms": 12500,
+      "first_useful_ms": null,
+      "cost_microdollars": 112500
+    },
+    {
+      "case": "phone",
+      "pair": 3,
+      "side": "challenger",
+      "observed_case_sha256": "e2918ffb8b81a1033db8fbe6f532915a5c00010993f8212c283e0ffc53e33ebd",
+      "observed_config_sha256": "c5a742aa07025d9b5b3964ef9bf9ba6d9d3d51c32822731d6bf6f0b9e13dc844",
+      "outcome": "accepted",
+      "elapsed_ms": 12600,
+      "first_useful_ms": 2600,
+      "cost_microdollars": 112500
+    },
+    {
+      "case": "phone",
+      "pair": 3,
+      "side": "baseline",
+      "observed_case_sha256": "e2918ffb8b81a1033db8fbe6f532915a5c00010993f8212c283e0ffc53e33ebd",
+      "observed_config_sha256": "e781d37f86a55667376a35291d438c21a7f0ca34f6f60493368fe4bb41e5c9aa",
+      "outcome": "accepted",
+      "elapsed_ms": 14200,
+      "first_useful_ms": 4200,
+      "cost_microdollars": 132500
+    }
+  ]
+}

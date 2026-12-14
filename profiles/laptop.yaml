@@ -1,0 +1,19 @@
+schema_version: "2"
+rung: 1
+hosts:
+  laptop:
+    profile: laptop
+    connection: {kind: local}
+    capabilities: [core, hygiene]
+    resources:
+      max_concurrent_workers: 1
+      worker_idle_timeout_s: 900
+      min_free_disk_gb: 20
+      red_free_disk_gb: 10
+      max_swap_mb: 512
+      red_swap_mb: 1536
+knowledge:
+  adapter: git-markdown-fts
+  source_path: ~/workspace/knowledge
+  insertion_policy: proposal-first
+  retrieval_policy: explicit-tool

@@ -1,0 +1,1560 @@
+{
+  "$defs": {
+    "AgentHarness": {
+      "enum": [
+        "claude",
+        "codex"
+      ],
+      "type": "string"
+    },
+    "AgentProfile": {
+      "additionalProperties": false,
+      "properties": {
+        "config_dir": {
+          "maxLength": 128,
+          "minLength": 3,
+          "pattern": "^~/(?!.*\\.\\.)[A-Za-z0-9._/-]{1,126}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dataset_export": {
+          "default": true,
+          "type": "boolean"
+        },
+        "harness": {
+          "$ref": "#/$defs/AgentHarness"
+        },
+        "id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-z0-9._-]{1,64}$",
+          "type": "string"
+        },
+        "label": {
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        },
+        "sync_pak": {
+          "default": true,
+          "type": "boolean"
+        },
+        "trace_export": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "harness",
+        "label"
+      ],
+      "type": "object"
+    },
+    "AiDlcConfig": {
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "mechanism": {
+            "const": "custom"
+          }
+        }
+      },
+      "properties": {
+        "mechanism": {
+          "$ref": "#/$defs/AiDlcMechanism"
+        },
+        "plan_cmd": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "require_human_phase_gates": {
+          "default": false,
+          "type": "boolean"
+        },
+        "required_artifacts": {
+          "default": [],
+          "items": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "pattern": "^(?!/|~/|[A-Za-z]:|(?:\\./)*\\.?$)(?!(?:[^/]*/)*\\.\\.(?:/|$))[^\\u0000-\\u001F\\u007F-\\u009F\\\\]+$",
+            "type": "string"
+          },
+          "maxItems": 16,
+          "type": "array"
+        },
+        "ship_cmd": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verify_cmd": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "mechanism"
+      ],
+      "then": {
+        "anyOf": [
+          {
+            "properties": {
+              "verify_cmd": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "verify_cmd"
+            ]
+          },
+          {
+            "properties": {
+              "plan_cmd": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "plan_cmd"
+            ]
+          }
+        ]
+      },
+      "type": "object"
+    },
+    "AiDlcMechanism": {
+      "enum": [
+        "keel-native",
+        "kunchen-axi",
+        "aws-aidlc",
+        "anthropic-harness",
+        "google-spec",
+        "poteto",
+        "custom"
+      ],
+      "type": "string"
+    },
+    "Capability": {
+      "enum": [
+        "core",
+        "hygiene",
+        "firstmate",
+        "omnigent",
+        "tailnet-serve",
+        "second-mate",
+        "collector",
+        "trace-store",
+        "pr-board",
+        "automations",
+        "relay",
+        "upgrade-sweep",
+        "host-health",
+        "cli-update",
+        "tool-update",
+        "fork-sync",
+        "trace-copy",
+        "mlflow-gateway"
+      ],
+      "type": "string"
+    },
+    "CiBudget": {
+      "additionalProperties": false,
+      "properties": {
+        "github_owner": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "local_verify_host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "monthly_limit_minutes": {
+          "default": 2000,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "preempt_percent": {
+          "default": 85,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "skip_ci_active": {
+          "default": false,
+          "type": "boolean"
+        },
+        "warn_percent": {
+          "default": 70,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "Connection": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "local",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "identity": {
+              "maxLength": 253,
+              "pattern": "^([A-Za-z0-9_][A-Za-z0-9_.-]*|[A-Za-z0-9_][A-Za-z0-9_-]*@[A-Za-z0-9][A-Za-z0-9.-]*)$",
+              "type": "string"
+            },
+            "kind": {
+              "const": "ssh",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "identity"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ControlPlane": {
+      "additionalProperties": false,
+      "properties": {
+        "exposure": {
+          "$ref": "#/$defs/Exposure"
+        },
+        "omnigent_host": {
+          "type": "string"
+        },
+        "omnigent_url": {
+          "description": "Optional private HTTPS origin for the Studio operator link.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "omnigent_host",
+        "exposure"
+      ],
+      "type": "object"
+    },
+    "CoordinatorBridge": {
+      "enum": [
+        "firstmate-inbox"
+      ],
+      "type": "string"
+    },
+    "Exposure": {
+      "enum": [
+        "localhost",
+        "tailscale-serve"
+      ],
+      "type": "string"
+    },
+    "FrontDoor": {
+      "additionalProperties": false,
+      "properties": {
+        "adapter": {
+          "$ref": "#/$defs/FrontDoorAdapter"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "adapter"
+      ],
+      "type": "object"
+    },
+    "FrontDoorAdapter": {
+      "enum": [
+        "grok-bot"
+      ],
+      "type": "string"
+    },
+    "Gate": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "run": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 32,
+              "minItems": 1,
+              "type": "array"
+            },
+            "timeout_secs": {
+              "default": 600,
+              "format": "uint64",
+              "maximum": 3600,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": {
+              "const": "command",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "run"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "merge_authority": {
+              "$ref": "#/$defs/MergeAuthority",
+              "default": "human_only"
+            },
+            "open_pr": {
+              "default": false,
+              "type": "boolean"
+            },
+            "timeout_secs": {
+              "default": 600,
+              "format": "uint64",
+              "maximum": 3600,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": {
+              "const": "no_mistakes",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "publish_html": {
+              "default": false,
+              "type": "boolean"
+            },
+            "require_owner_signoff": {
+              "default": true,
+              "type": "boolean"
+            },
+            "type": {
+              "const": "lavish",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "artifact": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "human_approval",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Glass": {
+      "additionalProperties": false,
+      "properties": {
+        "adapter": {
+          "$ref": "#/$defs/GlassAdapter"
+        }
+      },
+      "required": [
+        "adapter"
+      ],
+      "type": "object"
+    },
+    "GlassAdapter": {
+      "enum": [
+        "omnigent",
+        "t3code",
+        "herdr",
+        "terminal"
+      ],
+      "type": "string"
+    },
+    "HarnessDefinition": {
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "items": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "type": "array"
+        },
+        "prompt_flag": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resume_flag": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "transcript_glob": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    },
+    "Host": {
+      "additionalProperties": false,
+      "properties": {
+        "capabilities": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Capability"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "connection": {
+          "$ref": "#/$defs/Connection"
+        },
+        "firstmate_checkout": {
+          "description": "Absolute or home-relative Firstmate worktree on this host.",
+          "maxLength": 4096,
+          "minLength": 2,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile": {
+          "$ref": "#/$defs/Profile"
+        },
+        "resources": {
+          "$ref": "#/$defs/Resources",
+          "default": {
+            "cold_swap_ceiling_mb": null,
+            "max_concurrent_workers": 2,
+            "max_ram_used_percent": 85,
+            "max_swap_mb": 1024,
+            "min_free_disk_gb": 20,
+            "red_free_disk_gb": null,
+            "red_ram_used_percent": 95,
+            "red_swap_mb": null,
+            "spotlight_exclude_managed_dirs": true,
+            "supervisor_idle_timeout_s": 0,
+            "worker_idle_timeout_s": 1800,
+            "yellow_max_background_workers": 0
+          }
+        },
+        "session_backend": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionBackendConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tracing_endpoint": {
+          "description": "HTTP OTLP base URL for this host when it is the trace store.",
+          "maxLength": 512,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "profile",
+        "connection"
+      ],
+      "type": "object"
+    },
+    "InsertionPolicy": {
+      "enum": [
+        "proposal-first",
+        "auto-staged",
+        "read-only"
+      ],
+      "type": "string"
+    },
+    "Knowledge": {
+      "additionalProperties": false,
+      "properties": {
+        "adapter": {
+          "$ref": "#/$defs/KnowledgeAdapter"
+        },
+        "insertion_policy": {
+          "$ref": "#/$defs/InsertionPolicy",
+          "default": "proposal-first"
+        },
+        "max_preload_tokens": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "retrieval_policy": {
+          "$ref": "#/$defs/RetrievalPolicy",
+          "default": "explicit-tool"
+        },
+        "source_path": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "KnowledgeAdapter": {
+      "enum": [
+        "git-markdown-fts",
+        "obsidian-vault",
+        "hybrid-vector",
+        "external-mcp"
+      ],
+      "type": "string"
+    },
+    "MergeAuthority": {
+      "enum": [
+        "human_only"
+      ],
+      "type": "string"
+    },
+    "Method": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "description": "Local method checkout, relative to this manifest, absolute, or home-relative.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "playbooks_path": {
+          "description": "Playbooks directory, relative to this manifest, absolute, or home-relative.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "traces_path": {
+          "description": "Directory of local backpass receipts, or a single JSONL file.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "OnBreach": {
+      "additionalProperties": false,
+      "properties": {
+        "notify_target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CoordinatorBridge"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "safe_cleanup": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "Pattern": {
+      "enum": [
+        "builder_verifier",
+        "parallel_lanes",
+        "best_of_n",
+        "model_council",
+        "specialist_reviewers",
+        "verbatim_handoff",
+        "super_team"
+      ],
+      "type": "string"
+    },
+    "PreviewAdapter": {
+      "enum": [
+        "tailscale-serve"
+      ],
+      "type": "string"
+    },
+    "PreviewExposure": {
+      "enum": [
+        "tailnet-only"
+      ],
+      "type": "string"
+    },
+    "Previews": {
+      "additionalProperties": false,
+      "properties": {
+        "adapter": {
+          "$ref": "#/$defs/PreviewAdapter"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "exposure": {
+          "$ref": "#/$defs/PreviewExposure",
+          "default": "tailnet-only"
+        }
+      },
+      "required": [
+        "adapter"
+      ],
+      "type": "object"
+    },
+    "Profile": {
+      "enum": [
+        "laptop",
+        "station",
+        "linux-worker"
+      ],
+      "type": "string"
+    },
+    "ProjectFactory": {
+      "additionalProperties": false,
+      "properties": {
+        "ai_dlc": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiDlcConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "attention_budget_per_day": {
+          "default": 3,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "coder_profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "context_hub": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "deploy_url": {
+          "maxLength": 2048,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "gate_command": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host_affinity": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "pattern": "^[a-z0-9_-]{1,64}$",
+          "type": "string"
+        },
+        "label": {
+          "pattern": "^[a-z0-9_-]{1,64}$",
+          "type": "string"
+        },
+        "max_concurrent_loops": {
+          "default": 1,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "repos": {
+          "items": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "type": "array"
+        },
+        "reviewer_profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trace_experiment_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workload": {
+          "$ref": "#/$defs/Workload",
+          "default": "standard"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "repos"
+      ],
+      "type": "object"
+    },
+    "Quota": {
+      "additionalProperties": false,
+      "properties": {
+        "probe_mode": {
+          "$ref": "#/$defs/QuotaProbeMode",
+          "default": "native"
+        }
+      },
+      "type": "object"
+    },
+    "QuotaProbeMode": {
+      "enum": [
+        "native",
+        "fallback_cli",
+        "cli_only"
+      ],
+      "type": "string"
+    },
+    "Resources": {
+      "additionalProperties": false,
+      "properties": {
+        "cold_swap_ceiling_mb": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 2,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_concurrent_workers": {
+          "default": 2,
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_ram_used_percent": {
+          "default": 85,
+          "format": "uint8",
+          "maximum": 99,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_swap_mb": {
+          "default": 1024,
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "min_free_disk_gb": {
+          "default": 20,
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "red_free_disk_gb": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "red_ram_used_percent": {
+          "default": 95,
+          "format": "uint8",
+          "maximum": 100,
+          "minimum": 2,
+          "type": "integer"
+        },
+        "red_swap_mb": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 2,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "spotlight_exclude_managed_dirs": {
+          "default": true,
+          "type": "boolean"
+        },
+        "supervisor_idle_timeout_s": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "worker_idle_timeout_s": {
+          "default": 1800,
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "yellow_max_background_workers": {
+          "default": 0,
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "RetrievalPolicy": {
+      "enum": [
+        "explicit-tool",
+        "task-scoped-preload",
+        "hybrid"
+      ],
+      "type": "string"
+    },
+    "Rung": {
+      "enum": [
+        1,
+        2,
+        3
+      ],
+      "type": "integer"
+    },
+    "Schedule": {
+      "additionalProperties": false,
+      "properties": {
+        "backup_dest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cron": {
+          "type": "string"
+        },
+        "dry_run": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "emit_skill_proposals": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "host": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ScheduleKind"
+        },
+        "mlflow_db": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "on_breach": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OnBreach"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "target_repos": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "thresholds": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScheduleThresholds"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "host",
+        "kind",
+        "cron"
+      ],
+      "type": "object"
+    },
+    "ScheduleKind": {
+      "enum": [
+        "watch-resources",
+        "inspect-clean",
+        "trace-retention",
+        "backpass",
+        "fork-sync",
+        "ci-health",
+        "tool-update",
+        "state-backup"
+      ],
+      "type": "string"
+    },
+    "ScheduleThresholds": {
+      "additionalProperties": false,
+      "properties": {
+        "max_orphan_proc_age_min": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_swap_mb": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "min_free_disk_gb": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Secrets": {
+      "additionalProperties": false,
+      "properties": {
+        "endpoint": {
+          "description": "HTTPS origin of a self-hosted Infisical instance on a Tailscale address.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "$ref": "#/$defs/SecretsProvider"
+        }
+      },
+      "type": "object"
+    },
+    "SecretsProvider": {
+      "enum": [
+        "keychain",
+        "infisical"
+      ],
+      "type": "string"
+    },
+    "SessionBackendConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "default": {
+          "$ref": "#/$defs/SessionBackendKind",
+          "default": "auto"
+        },
+        "herdr_bin": {
+          "default": "herdr",
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "idle_detach_secs": {
+          "default": 900,
+          "format": "uint64",
+          "maximum": 86400,
+          "minimum": 60,
+          "type": "integer"
+        },
+        "rex_url": {
+          "maxLength": 512,
+          "pattern": "^(https?|wss?)://(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]{1,5})?/?$",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SessionBackendKind": {
+      "enum": [
+        "auto",
+        "herdr",
+        "rex",
+        "tmux",
+        "none"
+      ],
+      "type": "string"
+    },
+    "Stage": {
+      "additionalProperties": false,
+      "properties": {
+        "gate": {
+          "$ref": "#/$defs/Gate"
+        },
+        "id": {
+          "pattern": "^[a-z][a-z0-9-]{0,62}$",
+          "type": "string"
+        },
+        "pattern": {
+          "$ref": "#/$defs/Pattern"
+        },
+        "patterns": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Pattern"
+          },
+          "maxItems": 16,
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "pattern",
+        "gate"
+      ],
+      "type": "object"
+    },
+    "StagePipeline": {
+      "additionalProperties": false,
+      "properties": {
+        "best_of_n": {
+          "default": 2,
+          "format": "uint",
+          "maximum": 4,
+          "minimum": 2,
+          "type": "integer"
+        },
+        "max_parallel_lanes": {
+          "default": 6,
+          "format": "uint",
+          "maximum": 6,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_stage_retries": {
+          "default": 3,
+          "format": "uint8",
+          "maximum": 3,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_stages": {
+          "default": 16,
+          "format": "uint",
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "name": {
+          "pattern": "^[a-z][a-z0-9-]{0,62}$",
+          "type": "string"
+        },
+        "stages": {
+          "items": {
+            "$ref": "#/$defs/Stage"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "stages"
+      ],
+      "type": "object"
+    },
+    "Tier2Policy": {
+      "enum": [
+        "visual-confirm"
+      ],
+      "type": "string"
+    },
+    "Topology": {
+      "additionalProperties": false,
+      "properties": {
+        "control_plane": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlPlane"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tracing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Tracing"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Tracing": {
+      "additionalProperties": false,
+      "properties": {
+        "bind_mode": {
+          "$ref": "#/$defs/TracingBindMode",
+          "default": "tailnet-only"
+        },
+        "engine": {
+          "$ref": "#/$defs/TracingEngine",
+          "default": "mlflow"
+        },
+        "experiment_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "export_from": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "export_timeout_ms": {
+          "default": 2000,
+          "format": "uint32",
+          "maximum": 30000,
+          "minimum": 200,
+          "type": "integer"
+        },
+        "ingest_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "port": {
+          "default": 5000,
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1024,
+          "type": "integer"
+        },
+        "primary_host": {
+          "type": "string"
+        },
+        "redactor_port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "remote_state_dir": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "retention_max_gb": {
+          "format": "uint32",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "spool_max_mb": {
+          "default": 50,
+          "format": "uint32",
+          "maximum": 1024,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "ui_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "primary_host"
+      ],
+      "type": "object"
+    },
+    "TracingBindMode": {
+      "enum": [
+        "tailnet-only",
+        "loopback"
+      ],
+      "type": "string"
+    },
+    "TracingEngine": {
+      "enum": [
+        "mlflow",
+        "otlp"
+      ],
+      "type": "string"
+    },
+    "Voice": {
+      "additionalProperties": false,
+      "properties": {
+        "coordinator_bridge": {
+          "$ref": "#/$defs/CoordinatorBridge"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "provider": {
+          "$ref": "#/$defs/VoiceProvider"
+        },
+        "tier2_policy": {
+          "$ref": "#/$defs/Tier2Policy"
+        },
+        "transport": {
+          "$ref": "#/$defs/VoiceTransport"
+        }
+      },
+      "required": [
+        "provider",
+        "transport",
+        "coordinator_bridge",
+        "tier2_policy"
+      ],
+      "type": "object"
+    },
+    "VoiceProvider": {
+      "enum": [
+        "openai-realtime",
+        "gemini-live",
+        "grok-voice",
+        "local"
+      ],
+      "type": "string"
+    },
+    "VoiceTransport": {
+      "enum": [
+        "keel-ui-webrtc"
+      ],
+      "type": "string"
+    },
+    "Workload": {
+      "enum": [
+        "light",
+        "standard",
+        "heavy"
+      ],
+      "type": "string"
+    }
+  },
+  "$id": "urn:keel:fleet:v2",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "agent_profiles": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/AgentProfile"
+      },
+      "maxItems": 16,
+      "type": "array"
+    },
+    "ci_budget": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CiBudget"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "factories": {
+      "items": {
+        "$ref": "#/$defs/ProjectFactory"
+      },
+      "type": "array"
+    },
+    "front_door": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FrontDoor"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "glass": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Glass"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "harnesses": {
+      "additionalProperties": {
+        "$ref": "#/$defs/HarnessDefinition"
+      },
+      "maxProperties": 64,
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "host_tools": {
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "hosts": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Host"
+      },
+      "propertyNames": {
+        "not": {
+          "const": "all"
+        },
+        "pattern": "^[a-z][a-z0-9-]{0,62}$"
+      },
+      "type": "object"
+    },
+    "knowledge": {
+      "$ref": "#/$defs/Knowledge"
+    },
+    "method": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Method"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "pipeline": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StagePipeline"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "previews": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Previews"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "quota": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Quota"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "rung": {
+      "$ref": "#/$defs/Rung"
+    },
+    "schedules": {
+      "items": {
+        "$ref": "#/$defs/Schedule"
+      },
+      "maxItems": 128,
+      "type": "array"
+    },
+    "schema_version": {
+      "const": "2",
+      "type": "string"
+    },
+    "secrets": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Secrets"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "session_backend": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SessionBackendConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "topology": {
+      "$ref": "#/$defs/Topology",
+      "default": {
+        "control_plane": null,
+        "tracing": null
+      }
+    },
+    "voice": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Voice"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "rung",
+    "hosts"
+  ],
+  "title": "Fleet",
+  "type": "object"
+}

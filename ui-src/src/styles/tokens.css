@@ -1,0 +1,220 @@
+/* Keel v6 quiet control plane. Light is Apple / Claude warm stone with
+   blueprint ink. Dark is Codex / Claude flat charcoal with crisp graphite.
+   Surfaces are flat and separated by 1px hairlines, not drop shadows.
+   Colour is reserved for status, flow type, drift and anomalies. */
+
+:root {
+  --paper: #f5f3ee;
+  --rail: #efece5;
+  --card: #ffffff;
+  --raised: #f4f2ec;
+  --paper-2: #efece5;
+  --paper-3: #e7e3da;
+  --surface-top: #f4f2ec;
+  --ink: #191816;
+  --ink-soft: #575550;
+  --ink-muted: #6b6862;
+  --rule: #e4e1d8;
+  --hair: rgba(25, 24, 22, 0.08);
+  --hairline: rgba(25, 24, 22, 0.1);
+  --accent: #1f4e9c;
+  --accent-tint: #e8eef8;
+  --accent-warm: #c15f3c;
+  --on-accent: #ffffff;
+  --brass: #a8792e;
+  --brass-hi: #c99a4a;
+  --copper: #c15f3c;
+  --status-good: #1b7f4b;
+  --status-warn: #a66208;
+  --status-bad: #c4322b;
+  --good-tint: #e6f4ec;
+  --warn-tint: #f6ead7;
+  --bad-tint: #fbe8e7;
+  --flow-trace: #1b7f4b;
+  --flow-raw: #c15f3c;
+  --flow-ssh: #191816;
+  --flow-control: #1f4e9c;
+  --flow-egress: #6a4fa0;
+  --layer-delivery: #1f4e9c;
+  --layer-knowledge: #6a4fa0;
+  --layer-visibility: #13756d;
+  --layer-guardrails: #c15f3c;
+  --layer-runtime: #6b6458;
+  --layer-delivery-tint: #e8eef8;
+  --layer-knowledge-tint: #efeaf6;
+  --layer-visibility-tint: #e3f1ee;
+  --layer-guardrails-tint: #f8ebe4;
+  --layer-runtime-tint: #eeebe4;
+  --face-top: #ffffff;
+  --face-left: #e9e6de;
+  --face-right: #d6d2c8;
+  /* The 3D floor reads these as six-digit colours. */
+  --gl-paper: #f5f3ee;
+  --gl-grid: #d8d4c9;
+  --gl-plinth: #eeebe4;
+  --gl-steel: #e6e3db;
+  --gl-fin: #c9c5bb;
+  --gl-dial: #ffffff;
+  --gl-brass: #b8893e;
+  --gl-copper: #c15f3c;
+  --gl-ink: #191816;
+  --gl-edge: #3a4558;
+  --gl-glass: #1f4e9c;
+  --gl-loop: #1b7f4b;
+  --gl-trace: #1f9157;
+  --gl-raw: #c15f3c;
+  --gl-ssh: #191816;
+  --gl-control: #1f4e9c;
+  --gl-egress: #6a4fa0;
+  --gl-good: #1b7f4b;
+  --gl-warn: #b86e0c;
+  --gl-bad: #c4322b;
+  --gl-off: #b5b1a7;
+  --gl-muted: #7c7973;
+  --gl-card: #ffffff;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --press: 160ms;
+  --move: 200ms;
+  --mono: ui-monospace, Menlo, Consolas, monospace;
+  --sans:
+    -apple-system, BlinkMacSystemFont, "Helvetica Neue", system-ui, sans-serif;
+  --r-tile: 1px;
+  --r-key: 4px;
+  --r-field: 6px;
+  --r-panel: 12px;
+  --r-control: 7px;
+  --r-chip: 5px;
+  --r-pill: 999px;
+  --ease-hover: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-snappy: cubic-bezier(0.175, 0.885, 0.32, 1.1);
+  --ease-smooth: cubic-bezier(0.19, 1, 0.22, 1);
+  --duration-hover: 140ms;
+  --duration-snappy: 220ms;
+  --duration-smooth: 300ms;
+  /* Flat surfaces. Shadow tokens that are composed into comma lists use a
+     transparent zero shadow, because `none` is invalid inside a list. */
+  --surface-sheen: none;
+  --control-sheen: none;
+  --card-specular: 0 0 #0000;
+  --rest-shadow: 0 0 #0000;
+  --press-shadow: 0 0 #0000;
+  --raised-shadow: 0 0 0 1px rgba(25, 24, 22, 0.1);
+  /* Floating modals and drawers keep one subtle lift. */
+  --overlay-shadow:
+    0 0 0 1px rgba(25, 24, 22, 0.06), 0 12px 32px rgba(25, 24, 22, 0.1),
+    0 2px 6px rgba(25, 24, 22, 0.05);
+  --scrim: rgba(25, 24, 22, 0.28);
+  --terminal-paper: #111113;
+  color-scheme: light;
+  font: 87.5%/1.45 var(--sans);
+  background: var(--paper);
+  color: var(--ink);
+  caret-color: var(--accent);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+:root[data-theme="dark"] {
+  --paper: #111113;
+  --rail: #141417;
+  --card: #18181b;
+  --raised: #1e1e22;
+  --paper-2: #18181b;
+  --paper-3: #222226;
+  --surface-top: #222226;
+  --ink: #eceae6;
+  --ink-soft: #a1a1aa;
+  --ink-muted: #989691;
+  --rule: rgba(255, 255, 255, 0.08);
+  --hair: rgba(255, 255, 255, 0.06);
+  --hairline: rgba(255, 255, 255, 0.09);
+  --accent: #6ea0f5;
+  --accent-tint: #1a2436;
+  --accent-warm: #e0825f;
+  --on-accent: #111113;
+  --brass: #d0a050;
+  --brass-hi: #e6bd72;
+  --copper: #e0825f;
+  --status-good: #34c759;
+  --status-warn: #d99b26;
+  --status-bad: #f05438;
+  --good-tint: rgba(52, 199, 89, 0.14);
+  --warn-tint: rgba(217, 155, 38, 0.16);
+  --bad-tint: rgba(240, 84, 56, 0.16);
+  --flow-trace: #34c759;
+  --flow-raw: #e0825f;
+  --flow-ssh: #eceae6;
+  --flow-control: #6ea0f5;
+  --flow-egress: #b59cf0;
+  --layer-delivery: #6ea0f5;
+  --layer-knowledge: #b59cf0;
+  --layer-visibility: #4cc9b8;
+  --layer-guardrails: #e0825f;
+  --layer-runtime: #a8a29a;
+  --layer-delivery-tint: #1a2436;
+  --layer-knowledge-tint: #241f33;
+  --layer-visibility-tint: #14292a;
+  --layer-guardrails-tint: #2e1f19;
+  --layer-runtime-tint: #232326;
+  --face-top: #2e2e33;
+  --face-left: #222226;
+  --face-right: #1a1a1d;
+  --gl-paper: #111113;
+  --gl-grid: #26262b;
+  --gl-plinth: #18181b;
+  --gl-steel: #2a2a2f;
+  --gl-fin: #3a3a40;
+  --gl-dial: #0c0c0e;
+  --gl-brass: #d0a050;
+  --gl-copper: #e0825f;
+  --gl-ink: #eceae6;
+  --gl-edge: #8a8a93;
+  --gl-glass: #6ea0f5;
+  --gl-loop: #34c759;
+  --gl-trace: #34c759;
+  --gl-raw: #e0825f;
+  --gl-ssh: #eceae6;
+  --gl-control: #6ea0f5;
+  --gl-egress: #b59cf0;
+  --gl-good: #34c759;
+  --gl-warn: #d99b26;
+  --gl-bad: #f05438;
+  --gl-off: #3f3f46;
+  --gl-muted: #989691;
+  --gl-card: #18181b;
+  --raised-shadow: 0 0 0 1px rgba(255, 255, 255, 0.09);
+  --overlay-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.08), 0 16px 40px rgba(0, 0, 0, 0.5),
+    0 2px 6px rgba(0, 0, 0, 0.3);
+  --scrim: rgba(0, 0, 0, 0.56);
+  color-scheme: dark;
+}
+
+/* Scoped aliases select a layer or heat colour for its descendants. */
+.layer-delivery {
+  --layer: var(--layer-delivery);
+  --layer-tint: var(--layer-delivery-tint);
+}
+.layer-knowledge {
+  --layer: var(--layer-knowledge);
+  --layer-tint: var(--layer-knowledge-tint);
+}
+.layer-visibility {
+  --layer: var(--layer-visibility);
+  --layer-tint: var(--layer-visibility-tint);
+}
+.layer-guardrails {
+  --layer: var(--layer-guardrails);
+  --layer-tint: var(--layer-guardrails-tint);
+}
+.layer-runtime {
+  --layer: var(--layer-runtime);
+  --layer-tint: var(--layer-runtime-tint);
+}
+.shelf.good .skill {
+  --heat: var(--status-good);
+}
+.shelf.warn .skill {
+  --heat: var(--status-warn);
+}

@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "binding": {
+    "origin_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "ref_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+    "scope_sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+  },
+  "issued_utc": "2026-01-01T00:00:00Z",
+  "max_age_s": 3600,
+  "source": {
+    "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "content_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "artifact": {
+    "version": "2.0",
+    "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  },
+  "selected": "user",
+  "generation_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  "catalogue_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+}

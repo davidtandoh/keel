@@ -1,0 +1,7 @@
+{
+  "case": "review",
+  "target": {
+    "review_model": "baseline-001"
+  },
+  "max_microdollars_per_attempt": 250000
+}

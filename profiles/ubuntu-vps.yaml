@@ -1,0 +1,31 @@
+# Start with one worker on a small Ubuntu virtual private server.
+schema_version: "2"
+rung: 2
+hosts:
+  station:
+    profile: station
+    connection: {kind: local}
+    capabilities: [core, hygiene, firstmate, omnigent, tailnet-serve]
+    resources:
+      max_concurrent_workers: 1
+      worker_idle_timeout_s: 900
+      supervisor_idle_timeout_s: 0
+      min_free_disk_gb: 10
+      red_free_disk_gb: 5
+      max_swap_mb: 512
+      red_swap_mb: 1024
+      spotlight_exclude_managed_dirs: false
+topology:
+  control_plane: {omnigent_host: station, exposure: tailscale-serve}
+schedules:
+  - id: watch-pressure
+    host: station
+    kind: watch-resources
+    cron: "*/10 * * * *"
+    thresholds: {max_swap_mb: 512, min_free_disk_gb: 10}
+    on_breach: {safe_cleanup: false, notify_target: firstmate-inbox}
+  - id: inspect-weekly
+    host: station
+    kind: inspect-clean
+    cron: "0 4 * * 0"
+    dry_run: true

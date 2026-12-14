@@ -1,0 +1,116 @@
+{
+  "version": 1,
+  "observations": [
+    {
+      "layer": "source",
+      "binding": {
+        "origin_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "ref_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "scope_sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+      },
+      "observed_utc": "2026-01-01T00:00:20Z",
+      "reading": {
+        "checkout": {
+          "local_head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "remote_head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "content_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "dirty": true,
+          "active": true,
+          "verified": true,
+          "state": "synced"
+        }
+      }
+    },
+    {
+      "layer": "user",
+      "binding": {
+        "origin_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "ref_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "scope_sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+      },
+      "observed_utc": "2026-01-01T00:00:20Z",
+      "reading": {
+        "installed": {
+          "artifact": {
+            "version": "2.0",
+            "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+          },
+          "selected": true
+        }
+      }
+    },
+    {
+      "layer": "system",
+      "binding": {
+        "origin_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "ref_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "scope_sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+      },
+      "observed_utc": "2026-01-01T00:00:20Z",
+      "reading": {
+        "installed": {
+          "artifact": {
+            "version": "1.0",
+            "sha256": "8888888888888888888888888888888888888888888888888888888888888888"
+          },
+          "selected": false
+        }
+      }
+    },
+    {
+      "layer": "running",
+      "binding": {
+        "origin_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "ref_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "scope_sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+      },
+      "observed_utc": "2026-01-01T00:00:20Z",
+      "reading": {
+        "process": {
+          "artifact": {
+            "version": "1.0",
+            "sha256": "8888888888888888888888888888888888888888888888888888888888888888"
+          },
+          "generation_sha256": "7777777777777777777777777777777777777777777777777777777777777777"
+        }
+      }
+    },
+    {
+      "layer": "client",
+      "binding": {
+        "origin_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "ref_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "scope_sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+      },
+      "observed_utc": "2026-01-01T00:00:20Z",
+      "reading": {
+        "catalogue": {
+          "catalogue_sha256": "6666666666666666666666666666666666666666666666666666666666666666",
+          "generation_sha256": "7777777777777777777777777777777777777777777777777777777777777777"
+        }
+      }
+    },
+    {
+      "layer": "source",
+      "binding": {
+        "origin_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "ref_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "scope_sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+      },
+      "observed_utc": "2026-01-01T00:00:10Z",
+      "reading": {
+        "checkout": {
+          "local_head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "remote_head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "content_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "dirty": false,
+          "active": false,
+          "verified": true,
+          "state": "synced"
+        }
+      }
+    }
+  ]
+}
