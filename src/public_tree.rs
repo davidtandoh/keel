@@ -68,8 +68,9 @@ fn test_no_personal_identifiers_in_keel_tree() {
         for entry in fs::read_dir(root.join(path)).unwrap() {
             let entry = entry.unwrap();
             let relative = path.join(entry.file_name());
-            // Cargo embeds compiler paths in ignored build output.
-            if relative == Path::new("target") {
+            // Cargo embeds compiler paths in ignored build output, and standalone checkouts
+            // keep remote metadata under .git.
+            if relative == Path::new("target") || relative == Path::new(".git") {
                 continue;
             }
             check(
