@@ -12,6 +12,8 @@ mod control;
 mod coordinators;
 mod decisions;
 mod demo;
+#[cfg(feature = "ui")]
+mod demo_seed;
 mod doctor;
 mod eject;
 mod export;
@@ -26,6 +28,7 @@ mod governor;
 mod hook;
 mod host;
 mod housekeep;
+mod human;
 mod init;
 mod inspect;
 mod jobs;
@@ -35,6 +38,8 @@ mod loop_engine;
 mod loop_runner;
 
 mod mcp;
+mod mcp_oversight;
+mod mcp_write;
 mod method;
 mod method_sync;
 mod network;
@@ -42,6 +47,7 @@ mod onboard;
 mod ops_files;
 mod probe;
 mod process;
+mod profile_sync;
 mod projects;
 #[cfg(test)]
 mod public_tree;
@@ -51,7 +57,9 @@ mod reconcile;
 mod replay;
 mod report;
 mod router;
+mod run;
 mod schedule;
+mod security;
 mod sessions;
 mod slo_status;
 mod traces;
@@ -71,12 +79,16 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde::Serialize;
 
 use crate::doctor::{Check, Outcome};
+use crate::human::{badge, heading, hint, wrap};
 use crate::process::Target;
 use keel::schema::{self, Connection, Fleet, Host, Resources};
+use keel::session_backend::{BackendAvailability, REX_CONTROL, resolve_backend};
+#[cfg(feature = "ui")]
+use keel::setup_hub::method_pack;
 use keel::{benchmark, experiment, json, local_file, proposals, workers};
 use keel::{dispatch, input, managed_fs, pipeline, session_backend};
 
@@ -84,15 +96,21 @@ use keel::{dispatch, input, managed_fs, pipeline, session_backend};
 #[command(
     version,
     about = "Stop your agent fleet from overloading your machines",
-    after_help = "Start here:\n  keel init             Preview or write fleet.yaml for this machine\n  keel governor status  Check machine readiness (green / yellow / red)\n  keel ui               Open Keel Studio in your browser\n  keel workers          See live coding workers\n  keel doctor           Run prerequisites and pressure checks\n  keel cleanup          Preview bounded disk and worktree cleanup (alias: housekeep)\n  keel proposals        Review pending proposals\n  keel mcp              Start read-only MCP diagnostics server"
+    after_help = "Without a command, keel shows a local dashboard and exits 0 even under pressure.\nRun keel help-all for all fleet commands."
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// List all public commands by task.
+    #[command(display_order = 50)]
+    HelpAll,
+    /// Run a local command after checking stop flags and machine capacity.
+    #[command(display_order = 3)]
+    Run(run::Options),
     /// Inspect CI allowance and recent workflow health.
     #[command(display_order = 50)]
     Ci {
@@ -108,7 +126,7 @@ enum Command {
         state_dir: PathBuf,
     },
     /// Reconcile rendered fleet artifacts and write an apply receipt.
-    #[command(display_order = 50)]
+    #[command(display_order = 50, visible_alias = "reconcile")]
     Apply {
         #[command(flatten)]
         options: ConfigOptions,
@@ -130,6 +148,12 @@ enum Command {
     Tracing {
         #[command(subcommand)]
         command: tracing::Command,
+    },
+    /// Check local security, preview sensors and manage the opt-in watchdog.
+    #[command(display_order = 50)]
+    Security {
+        #[command(subcommand)]
+        command: security::Command,
     },
     /// Explore MLflow trace stories.
     #[command(display_order = 50)]
@@ -153,7 +177,7 @@ enum Command {
         command: factory::Command,
     },
     /// Read or change emergency stop flags.
-    #[command(display_order = 50)]
+    #[command(display_order = 9)]
     Stop(control::Options),
     /// Inspect delivery and safety error budgets.
     #[command(display_order = 50)]
@@ -164,12 +188,15 @@ enum Command {
     /// Inspect fleet agent profiles and sign-in health.
     #[command(display_order = 50)]
     Accounts(Options),
-    /// Show live coding workers on this host or across the configured fleet.
-    #[command(display_order = 4)]
+    /// Show live coding workers on this host or across the fleet.
+    #[command(
+        display_order = 4,
+        after_help = "Examples:\n  keel workers\n  keel workers --config fleet.yaml --host local\n  keel workers backends"
+    )]
     Workers {
         #[command(flatten)]
         options: Options,
-        /// Probe only this fleet host ID (local when no config is supplied).
+        /// Probe one host ID (default without config: local).
         #[arg(long)]
         host: Option<String>,
         #[command(subcommand)]
@@ -191,7 +218,7 @@ enum Command {
     #[command(display_order = 50)]
     Coordinators(Options),
     /// Show all open operator decisions.
-    #[command(display_order = 7)]
+    #[command(display_order = 6)]
     Decisions(DecisionOptions),
     /// Reconcile a durable milestone loop.
     #[command(display_order = 50)]
@@ -200,24 +227,24 @@ enum Command {
         command: loop_engine::LoopCommand,
     },
     /// Show hardware and tools on this host and configured SSH hosts.
-    #[command(display_order = 50)]
+    #[command(display_order = 2)]
     Status(Options),
     /// Read saved network connectivity samples on declared hosts.
     #[command(display_order = 50)]
     Network(Options),
     /// Check local prerequisites, resource pressure and config validity.
-    #[command(display_order = 5)]
+    #[command(display_order = 8)]
     Doctor(DoctorOptions),
     /// Audit local and configured SSH hosts for hygiene findings.
     #[command(display_order = 50)]
     Inspect(InspectOptions),
-    /// Inspect or safely reclaim bounded host housekeeping candidates.
-    #[command(display_order = 6, visible_alias = "cleanup")]
+    /// Preview cleanup or apply safe changes.
+    #[command(name = "cleanup", display_order = 5, visible_alias = "housekeep")]
     Housekeep(housekeep::Options),
     /// List, render or calculate the next local execution of fleet schedules.
     #[command(display_order = 50)]
     Schedule(schedule::Options),
-    /// Summarize recorded delivery, hygiene and maintenance outcomes.
+    /// Summarize recorded outcomes or create an anonymized card with --share.
     #[command(display_order = 50)]
     Report(report::Options),
     /// Export a public stack recipe.
@@ -230,7 +257,7 @@ enum Command {
     #[command(display_order = 50)]
     Upgrade(upgrade::Options),
     /// Evaluate load and worker admission.
-    #[command(display_order = 2)]
+    #[command(display_order = 50)]
     Governor {
         #[command(subcommand)]
         command: GovernorCommand,
@@ -241,9 +268,14 @@ enum Command {
         #[command(subcommand)]
         command: kb::Command,
     },
-    /// Analyze offline receipts for skill decay and knowledge candidates.
-    #[command(display_order = 50, visible_alias = "skill-review")]
-    Backpass(backpass::Options),
+    /// Review skill health, trace findings, and offline evaluations.
+    #[command(
+        name = "retro",
+        alias = "backpass",
+        visible_alias = "skill-review",
+        display_order = 50
+    )]
+    Retro(backpass::Options),
     /// Inspect or sync local harness instructions.
     #[command(display_order = 50, args_conflicts_with_subcommands = true)]
     Method {
@@ -276,11 +308,13 @@ enum Command {
         #[command(subcommand)]
         command: benchmark::Command,
     },
-    /// Review cost-bounded benchmark changes for an isolated local config.
-    #[command(display_order = 8)]
+    /// Show operator decisions or review isolated benchmark proposals.
+    #[command(display_order = 50, args_conflicts_with_subcommands = true)]
     Proposals {
+        #[command(flatten)]
+        options: DecisionOptions,
         #[command(subcommand)]
-        command: proposals::Command,
+        command: Option<proposals::Command>,
     },
     /// Preview or apply the verified inverse of an offline proposal.
     #[command(display_order = 50)]
@@ -308,8 +342,8 @@ enum Command {
         #[command(subcommand)]
         command: worktree::Command,
     },
-    /// Serve read-only diagnostics over MCP on stdin and stdout.
-    #[command(display_order = 9)]
+    /// Serve diagnostics, proposals and guarded actions over MCP on stdin and stdout.
+    #[command(display_order = 50)]
     Mcp(mcp::Options),
     /// Search local harness session transcripts.
     #[command(display_order = 50)]
@@ -317,9 +351,9 @@ enum Command {
         #[command(subcommand)]
         command: sessions::Command,
     },
-    /// Serve Keel Studio locally (read-only by default).
+    /// Serve Keel Studio with loopback controls. Use --read-only to lock.
     #[cfg(feature = "ui")]
-    #[command(display_order = 3)]
+    #[command(display_order = 7)]
     Ui(ui::Options),
     /// List, inspect, or cancel durable detached jobs.
     #[command(display_order = 50)]
@@ -361,7 +395,7 @@ enum Command {
     #[command(display_order = 50)]
     Watch(watch::Options),
     /// Preview or scaffold an isolated worker demo.
-    #[command(display_order = 10)]
+    #[command(display_order = 50)]
     Demo(demo::Options),
     /// Inspect pluggable ecosystem adapters and render their descriptors.
     #[command(display_order = 50)]
@@ -383,8 +417,10 @@ enum MethodCommand {
     Sync(method_sync::Options),
     /// Export bounded per-host skill telemetry.
     Telemetry {
-        #[arg(long, required = true)]
+        #[arg(long)]
         local: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -464,7 +500,7 @@ struct Options {
 struct DecisionOptions {
     #[command(flatten)]
     options: Options,
-    /// Collect live account and coordinator evidence for the operator queue.
+    /// Include live account and coordinator evidence.
     #[arg(long)]
     operator_evidence: bool,
 }
@@ -473,7 +509,7 @@ struct DecisionOptions {
 struct DoctorOptions {
     #[command(flatten)]
     options: Options,
-    /// Also validate component pins and compare configured hosts.
+    /// Check component pins across configured hosts.
     #[arg(long)]
     lock: Option<PathBuf>,
 }
@@ -609,6 +645,129 @@ fn hosts(fleet: Option<&Fleet>) -> impl Iterator<Item = HostProbe<'_>> {
     )
 }
 
+// Discovery can authorize SSH probes. Never search the working directory or
+// trust a relative XDG path, a linked file, or a replaceable parent directory.
+pub(crate) fn user_config_path() -> Result<Option<PathBuf>> {
+    keel::ssh::user_config_path()
+}
+
+pub(crate) fn resolve_existing_config(explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return managed_fs::absolute(path);
+    }
+    let path = discover_config()?.context(
+        "fleet config missing — run `keel host add <target> --apply` or `keel init --write`, or pass `--config`",
+    )?;
+    managed_fs::absolute(&path)
+}
+
+pub(crate) fn resolve_target_config(explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return managed_fs::absolute(path);
+    }
+    if let Some(existing) = discover_config()? {
+        return managed_fs::absolute(&existing);
+    }
+    let path = user_config_path()?
+        .context("unable to resolve ~/.config/keel/fleet.yaml — set $HOME or pass --config")?;
+    managed_fs::absolute(&path)
+}
+
+fn config_uid() -> Result<u32> {
+    // Query the effective user without trusting USER, HOME ownership or PATH.
+    // A local numeric ID lookup needs no directory service or network.
+    const ID_TIMEOUT_SECONDS: u64 = 2;
+    let output = process::bounded_output(
+        std::process::Command::new("/usr/bin/id").arg("-u"),
+        ID_TIMEOUT_SECONDS,
+    )
+    .context("verify fleet config owner")?;
+    Ok(std::str::from_utf8(&output)?.trim().parse()?)
+}
+
+fn trusted_config_directory(dir: &std::fs::Metadata, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    dir.is_dir()
+        && (dir.uid() == uid || dir.uid() == 0)
+        && (dir.mode() & 0o022 == 0 || dir.mode() & 0o1000 != 0)
+}
+
+pub(crate) fn discover_config() -> Result<Option<PathBuf>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(candidate) = user_config_path()? else {
+        return Ok(None);
+    };
+    let path = managed_fs::absolute(&candidate)?;
+    let Some(file) = managed_fs::regular_file(&path)? else {
+        return Ok(None);
+    };
+    let uid = config_uid()?;
+    anyhow::ensure!(
+        file.uid() == uid
+            && file.mode() & 0o400 != 0
+            && file.mode() & 0o022 == 0
+            && path.ancestors().skip(1).all(|parent| {
+                std::fs::symlink_metadata(parent)
+                    .is_ok_and(|dir| trusted_config_directory(&dir, uid))
+            }),
+        "check ownership and permissions on {} and its parent directories",
+        path.display()
+    );
+    Ok(Some(path))
+}
+
+// Local diagnostics and recovery can proceed without a usable manifest.
+// Keep the warning out of JSON and avoid echoing potentially private YAML.
+fn discover_for_recovery() -> Result<Option<Fleet>> {
+    discover_config()
+        .and_then(|path| load_fleet(path.as_deref()))
+        .inspect_err(|_| eprintln!("keel: warning: cannot use the user fleet config. Using local defaults. Run `keel doctor` to diagnose it."))
+}
+
+fn worker_fleet(config: Option<&Path>) -> Result<Option<Fleet>> {
+    match config {
+        Some(path) => schema::load(path).map(Some),
+        None => Ok(discover_for_recovery().unwrap_or_default()),
+    }
+}
+
+fn discover_for_command(command: &mut Command) -> Result<()> {
+    let config = match command {
+        Command::Status(options)
+        | Command::Accounts(options)
+        | Command::Network(options)
+        | Command::Governor {
+            command: GovernorCommand::Status(options),
+        }
+        | Command::Workers {
+            options,
+            command: None,
+            ..
+        } => &mut options.config,
+        Command::Decisions(options)
+        | Command::Proposals {
+            options,
+            command: None,
+        } => &mut options.options.config,
+        Command::Inspect(options) => &mut options.options.config,
+        Command::Mcp(options) => &mut options.config,
+        Command::Watch(options) => &mut options.config,
+        #[cfg(feature = "ui")]
+        Command::Ui(options) if !options.demo => &mut options.config,
+        Command::Housekeep(options) => &mut options.config,
+        Command::Method {
+            command: Some(MethodCommand::Telemetry { config, .. }),
+            ..
+        } => config,
+        _ => return Ok(()),
+    };
+    if config.is_none() {
+        *config = discover_config()?;
+    }
+    Ok(())
+}
+
 fn load(options: &Options) -> Result<Option<Fleet>> {
     load_fleet(options.config.as_deref())
 }
@@ -618,6 +777,11 @@ fn load_fleet(path: Option<&std::path::Path>) -> Result<Option<Fleet>> {
 }
 
 fn worker_roster(fleet: Option<&Fleet>, host: Option<&str>) -> Result<workers::Roster> {
+    if let Some(id) = host
+        && !fleet.map_or(id == "local", |fleet| fleet.hosts.contains_key(id))
+    {
+        anyhow::bail!("unknown host '{id}' — run keel host list");
+    }
     workers::collect(fleet, host, |connection| {
         let target = match connection {
             Connection::Local {} => Target::local(),
@@ -712,7 +876,7 @@ fn diagnostic_reports_until(
                 probe::status_with_budget(
                     target,
                     host.model
-                        .and_then(|model| model.firstmate_checkout.as_deref()),
+                        .and_then(|model| model.coordinator_checkout.as_deref()),
                     // Allow the one-second tool watchdog to publish partial inventory.
                     3,
                     true,
@@ -775,7 +939,7 @@ fn status_reports(fleet: Option<&Fleet>) -> Vec<HostReport<probe::System>> {
         probe::status(
             host.target,
             host.model
-                .and_then(|model| model.firstmate_checkout.as_deref()),
+                .and_then(|model| model.coordinator_checkout.as_deref()),
         )
     })
 }
@@ -791,7 +955,7 @@ fn status_reports_for_tools(
         probe::status_with_extra_tools(
             host.target,
             host.model
-                .and_then(|model| model.firstmate_checkout.as_deref()),
+                .and_then(|model| model.coordinator_checkout.as_deref()),
             extra_tools,
         )
     })
@@ -801,60 +965,80 @@ fn run_status(options: Options, out: &mut impl Write) -> Result<ExitCode> {
     let fleet = load(&options)?;
     let reports = diagnostic_reports(fleet.as_ref(), true);
     if options.json {
-        json(out, &serde_json::json!({ "hosts": reports }))?;
+        keel::json_value(out, &serde_json::json!({ "hosts": reports }))?;
     } else {
-        writeln!(
-            out,
-            "{:<16} {:<5} {:<22} {:<15} {:>17} {:>10} {:>10}",
-            "HOST", "VIA", "HOSTNAME", "OS / ARCH", "RAM USED / GiB", "SWAP GiB", "FREE GiB"
-        )?;
+        let config = options.config.as_ref().map_or_else(
+            || "none".to_owned(),
+            |path| terminal(&path.to_string_lossy()),
+        );
+        writeln!(out, "Config   {}", wrap(&config, 9))?;
+        print_backends(fleet.as_ref(), out)?;
+        let defaults = Resources::default();
         for report in &reports {
-            match &report.result {
-                ProbeResult::Available { data } => {
-                    let metrics = &data.metrics;
-                    writeln!(
-                        out,
-                        "{:<16} {:<5} {:<22} {:<15} {:>17} {:>10} {:>10}",
-                        report.id,
-                        report.connection,
-                        terminal(&data.hostname),
-                        terminal(&format!("{} / {}", data.os, data.arch)),
-                        format!(
-                            "{} / {}",
-                            gib(metrics.ram_used_bytes),
-                            gib(metrics.ram_total_bytes)
-                        ),
-                        gib(metrics.swap_used_bytes),
-                        gib(metrics.free_disk_bytes),
-                    )?;
-                    if let Some(status) = report
-                        .diagnostic_status
-                        .filter(|status| *status != "measured")
-                    {
-                        writeln!(out, "  Pressure coverage: {status}")?;
-                    }
+            let id = &report.id;
+            let data = match &report.result {
+                ProbeResult::Available { data } => data,
+                ProbeResult::Unavailable { error } => {
+                    writeln!(out, "\nHost state   {id}   unavailable")?;
+                    writeln!(out, "  {}", wrap(&terminal(error), 2))?;
+                    continue;
                 }
-                ProbeResult::Unavailable { error } => writeln!(
-                    out,
-                    "{:<16} {:<5} {}",
-                    report.id,
-                    report.connection,
-                    terminal(error)
-                )?,
-            }
-        }
-        writeln!(out, "\n{:<16} {:<15} VERSION", "HOST", "TOOL")?;
-        for report in &reports {
-            if let ProbeResult::Available { data } = &report.result
-                && let Some(tools) = &data.tools
+            };
+            let policy = fleet
+                .as_ref()
+                .and_then(|fleet| fleet.hosts.get(id))
+                .map_or(&defaults, |host| &host.resources);
+            let metrics = &data.metrics;
+            let state = governor::evaluate(metrics, policy).state;
+            writeln!(
+                out,
+                "\nHost state   {id}   {}   via {}",
+                badge(&state.to_string()),
+                report.connection
+            )?;
+            writeln!(
+                out,
+                "  {}",
+                wrap(
+                    &terminal(&format!("{}   {} / {}", data.hostname, data.os, data.arch)),
+                    2
+                )
+            )?;
+            writeln!(
+                out,
+                "  RAM {} / {} GiB   Swap {} GiB   Disk free {} GiB",
+                gib(metrics.ram_used_bytes),
+                gib(metrics.ram_total_bytes),
+                gib(metrics.swap_used_bytes),
+                gib(metrics.free_disk_bytes)
+            )?;
+            if let Some(status) = report
+                .diagnostic_status
+                .filter(|status| *status != "measured")
             {
-                for (name, tool) in tools {
-                    let version = tool.version.as_deref().unwrap_or(if tool.present {
-                        "unavailable"
-                    } else {
-                        "missing"
-                    });
-                    writeln!(out, "{:<16} {:<15} {}", report.id, name, terminal(version))?;
+                writeln!(out, "  Pressure coverage: {status}")?;
+            }
+            if let Some(tools) = &data.tools {
+                for (secondary, title) in [
+                    (false, "  TOOL            VERSION"),
+                    (true, "  Ecosystem tools (optional)"),
+                ] {
+                    writeln!(out, "\n{}", heading(title))?;
+                    for (name, tool) in tools {
+                        if matches!(
+                            name.as_str(),
+                            "agy" | "firstmate" | "no-mistakes" | "treehouse"
+                        ) != secondary
+                        {
+                            continue;
+                        }
+                        let version = tool.version.as_deref().unwrap_or(if tool.present {
+                            "present"
+                        } else {
+                            "missing"
+                        });
+                        writeln!(out, "  {name:<15} {}", wrap(&terminal(version), 18))?;
+                    }
                 }
             }
         }
@@ -866,14 +1050,50 @@ fn run_doctor(doctor: DoctorOptions, out: &mut impl Write) -> Result<ExitCode> {
     render_doctor_checks(doctor, false, out)
 }
 
+#[cfg(feature = "ui")]
+pub(crate) fn doctor_json(config: Option<&Path>) -> serde_json::Value {
+    let mut bytes = Vec::new();
+    match render_doctor_checks(
+        DoctorOptions {
+            options: Options {
+                config: config.map(Path::to_path_buf),
+                json: true,
+            },
+            lock: None,
+        },
+        false,
+        &mut bytes,
+    )
+    .and_then(|_| Ok(serde_json::from_slice::<serde_json::Value>(&bytes)?))
+    {
+        Ok(report) => report,
+        Err(_) => serde_json::json!({
+            "host": local_host(None).id,
+            "outcome": "fail",
+            "checks": [],
+            "host_checks": [],
+            "status": "unavailable"
+        }),
+    }
+}
+
 fn render_doctor_checks(
     doctor: DoctorOptions,
     diagnostic: bool,
     out: &mut impl Write,
 ) -> Result<ExitCode> {
-    let DoctorOptions { options, lock } = doctor;
+    let DoctorOptions { mut options, lock } = doctor;
     let mut checks = Vec::new();
-    let fleet = match load(&options) {
+    let selected = if options.config.is_none() && !diagnostic {
+        discover_config().and_then(|config| {
+            options.config = config;
+            load(&options)
+        })
+    } else {
+        load(&options)
+    };
+    let config_valid = selected.is_ok();
+    let fleet = match selected {
         Ok(fleet) => {
             if fleet.is_some() {
                 checks.push(Check::pass("fleet_config", "fleet-v2 config is valid"));
@@ -881,9 +1101,22 @@ fn render_doctor_checks(
             fleet
         }
         Err(error) => {
-            checks.push(Check::issue("fleet_config", Outcome::Fail, format!("{error:#}"), "Correct the reported field in fleet.yaml and rerun `keel doctor --config fleet.yaml`."));
-            // A rejected manifest is not a request to probe the default host.
-            return render_doctor(out, options.json, local_host(None).id, &checks, &[]);
+            let hint = if options.config.is_none() {
+                "Use an absolute XDG_CONFIG_HOME and a readable, user-owned fleet.yaml. Rerun `keel doctor`."
+            } else {
+                "Check fleet.yaml permissions and correct the reported field. Rerun `keel doctor` with the same config."
+            };
+            checks.push(Check::issue(
+                "fleet_config",
+                Outcome::Fail,
+                format!("{error:#}"),
+                hint,
+            ));
+            if diagnostic {
+                return render_doctor(out, options.json, local_host(None).id, &checks, &[]);
+            }
+            // Never probe peers or check pins from a rejected manifest.
+            None
         }
     };
     let host = local_host(fleet.as_ref());
@@ -939,7 +1172,9 @@ fn render_doctor_checks(
             ));
         }
     }
-    if let Some(lock) = lock {
+    if let Some(lock) = lock
+        && config_valid
+    {
         let command = format!(
             "keel component check-pins --lock {}{} --json",
             process::shell_word(&lock.to_string_lossy()),
@@ -987,24 +1222,36 @@ fn render_doctor(
         Outcome::Pass
     };
     if as_json {
-        json(
+        keel::json_value(
             out,
             &serde_json::json!({
                 "host": host_id, "outcome": outcome, "checks": checks, "host_checks": isolation
             }),
         )?;
     } else {
-        writeln!(out, "{:<16} {:<6} DETAIL", "CHECK", "RESULT")?;
+        let width = checks
+            .iter()
+            .map(|check| check.id.len())
+            .max()
+            .unwrap_or(0)
+            .max(18);
+        let indent = width + 8;
+        writeln!(
+            out,
+            "{}",
+            heading(&format!("{:<width$} RESULT DETAIL", "CHECK"))
+        )?;
         for check in checks {
+            let result = format!("{:<6}", format!("{:?}", check.outcome));
             writeln!(
                 out,
-                "{:<16} {:<6?} {}",
+                "{:<width$} {} {}",
                 check.id,
-                check.outcome,
-                terminal(&check.detail)
+                badge(&result),
+                wrap(&terminal(&check.detail), indent)
             )?;
-            if let Some(hint) = &check.fix_hint {
-                writeln!(out, "                        {}", terminal(hint))?;
+            if let Some(fix) = &check.fix_hint {
+                writeln!(out, "{:indent$}{}", "", hint(fix, indent))?;
             }
         }
         for report in isolation.iter().filter(|report| report.host != host_id) {
@@ -1081,7 +1328,7 @@ fn render_inspect(
         })
         .fold(0, u64::saturating_add);
     if as_json {
-        json(
+        keel::json_value(
             out,
             &serde_json::json!({ "estimated_reclaimable_bytes": estimated, "hosts": reports }),
         )?;
@@ -1166,11 +1413,28 @@ fn render_decisions(
             .count();
         writeln!(
             out,
-            "{} decisions; {} urgent; pressure coverage {measured}/{} complete",
+            "{} decision{} · {} urgent · pressure coverage {measured}/{} complete",
             report.total,
+            if report.total == 1 { "" } else { "s" },
             report.urgent,
             report.pressure_coverage.len()
         )?;
+        for item in &report.items {
+            writeln!(
+                out,
+                "\n{} {}",
+                badge(&format!("[{}]", item.severity)),
+                terminal(&item.id)
+            )?;
+            writeln!(out, "  {}", heading(&wrap(&terminal(&item.title), 2)))?;
+            writeln!(out, "  Why   {}", wrap(&terminal(&item.why), 8))?;
+            if let Some(command) = &item.command_hint {
+                writeln!(out, "  Next  {}", hint(command, 8))?;
+            }
+        }
+        if !report.items.is_empty() {
+            writeln!(out)?;
+        }
         for row in report
             .pressure_coverage
             .iter()
@@ -1195,15 +1459,10 @@ fn render_decisions(
 
 fn run_governor(options: Options, out: &mut impl Write) -> Result<ExitCode> {
     let fleet = load(&options)?;
-    let host = local_host(fleet.as_ref());
-    let defaults = Resources::default();
-    let resources = host.model.map_or(&defaults, |host| &host.resources);
-    let system = probe::system(host.target, false);
+    let system = probe::local_snapshot(true);
     let unavailable = probe::Metrics::default();
-    let metrics = system
-        .as_ref()
-        .map_or(&unavailable, |system| &system.metrics);
-    let report = governor_report(&system, &unavailable, resources);
+    let report = local_governor(&system, &unavailable, fleet.as_ref());
+    let metrics = report.metrics;
     if options.json {
         json(out, &report)?;
     } else {
@@ -1235,7 +1494,7 @@ fn run_governor(options: Options, out: &mut impl Write) -> Result<ExitCode> {
         writeln!(
             out,
             "\n{}   idle timeout {} s   background spawns {}",
-            format!("{:?}", report.state).to_uppercase(),
+            badge(&report.state.to_string()),
             report.recommended_worker_idle_timeout_s,
             if report.allow_background_spawns {
                 "allowed"
@@ -1269,17 +1528,53 @@ pub(crate) fn run_housekeep(options: Options, out: &mut impl Write) -> Result<Ex
     housekeep::run(opts, out)
 }
 
-pub(crate) fn run_workers_mcp(options: Options, out: &mut impl Write) -> Result<ExitCode> {
-    let fleet = load(&options)?;
-    let roster = worker_roster(fleet.as_ref(), None)?;
-    json(out, &roster)?;
-    Ok(ExitCode::SUCCESS)
-}
-
 pub(crate) fn run_proposals_mcp(_options: Options, out: &mut impl Write) -> Result<ExitCode> {
     let evidence = ui::load_method_evidence_default();
     json(out, &evidence)?;
     Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn experiment_context() -> Result<keel::experiment::runner::ExecutionContext<'static>> {
+    experiment_context_for(jobs::state_dir()?)
+}
+
+pub(crate) fn experiment_context_for(
+    state_dir: PathBuf,
+) -> Result<keel::experiment::runner::ExecutionContext<'static>> {
+    let state_for_ready = state_dir.clone();
+    Ok(keel::experiment::runner::ExecutionContext {
+        state_dir,
+        check_readiness: Box::new(move || {
+            let ctrl = control::read(&state_for_ready)?;
+            let fleet = discover_config()
+                .ok()
+                .flatten()
+                .and_then(|path| schema::load(&path).ok());
+            let system = probe::local_snapshot(true);
+            let fallback = probe::Metrics::default();
+            let gov = local_governor(&system, &fallback, fleet.as_ref());
+            Ok(keel::experiment::runner::ReadinessCheck {
+                governor_state: gov.state.to_string(),
+                allow_background_spawns: gov.allow_background_spawns,
+                control_paused: ctrl.paused,
+                control_block_new: ctrl.block_new,
+                reason: gov.reasons.first().cloned(),
+            })
+        }),
+        redact: Box::new(jobs::redact),
+    })
+}
+
+fn local_governor<'a>(
+    system: &'a Result<probe::System>,
+    fallback: &'a probe::Metrics,
+    fleet: Option<&Fleet>,
+) -> governor::Governor<'a> {
+    let defaults = Resources::default();
+    let resources = local_host(fleet)
+        .model
+        .map_or(&defaults, |host| &host.resources);
+    governor_report(system, fallback, resources)
 }
 
 fn governor_report<'a>(
@@ -1364,58 +1659,108 @@ fn exit(failure: bool) -> ExitCode {
 enum WorkersCommand {
     /// Preview or apply bounded lease expiry on this host.
     Reap {
+        /// Read host policy from this fleet YAML.
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Preview expired leases without reclaiming them.
         #[arg(long, conflicts_with = "apply")]
         dry_run: bool,
+        /// Apply the previewed change.
         #[arg(long)]
         apply: bool,
-        /// Override the grace interval after lease expiry for this pass.
+        /// Set the grace period after lease expiry.
         #[arg(long)]
         grace_secs: Option<u64>,
+        /// Print the result as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Detect session backends on configured hosts without changing them.
+    /// Detect session backends locally or on configured hosts.
     Backends {
+        /// Read host policy from this fleet YAML.
         #[arg(long)]
-        config: PathBuf,
+        config: Option<PathBuf>,
+        /// Print the result as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// End a worker takeover or recover an interrupted takeover ledger write.
+    /// Return control or recover an interrupted handback.
+    #[command(
+        override_usage = "keel workers handback [OPTIONS] --milestone <ID>\n       --worker-id <ID> --reason <REASON>"
+    )]
     Handback {
+        /// Select the milestone that owns this worker.
         #[arg(long)]
         milestone: String,
+        /// Select the worker to hand back.
         #[arg(long)]
         worker_id: String,
+        /// Record why control is returning.
         #[arg(long)]
         reason: String,
+        /// Describe how to continue the work.
         #[arg(long)]
         continuation: Option<String>,
+        /// Recover an interrupted handback.
         #[arg(long)]
         force: bool,
+        /// Apply the previewed change.
         #[arg(long)]
         apply: bool,
+        /// Print the result as JSON.
         #[arg(long)]
         json: bool,
     },
 }
 
-fn worker_backends(
-    config_path: &Path,
-    json_output: bool,
-    out: &mut impl Write,
-) -> Result<ExitCode> {
-    use session_backend::{BackendAvailability, REX_CONTROL, resolve_backend};
+#[derive(Serialize)]
+struct BackendReport<'a> {
+    host: &'a str,
+    detected: Option<BackendAvailability>,
+    resolved: session_backend::ResolvedBackend,
+    idle_detach_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_class: Option<&'static str>,
+}
 
+fn detect_backends<'a>(
+    id: &'a str,
+    target: Target<'_>,
+    config: &schema::SessionBackendConfig,
+) -> BackendReport<'a> {
     // Allow SSH negotiation and a two-second loopback WebSocket handshake.
     const DETECTION_SECONDS: u64 = 8;
-    const SCRIPT: &str = r#"
+    const SCRIPT: &str = concat!(
+        "(\n",
+        probe::tool_paths!(),
+        r#"
         if [ -n "$1" ] && command -v "$1" >/dev/null 2>&1; then printf '%s\n' herdr; fi
         if command -v tmux >/dev/null 2>&1; then printf '%s\n' tmux; fi
-        if [ -n "$2" ] && command -v curl >/dev/null 2>&1; then
-            status=$(curl -q --silent --noproxy '*' --http1.1 --max-time 2 \
+        )
+        if [ -z "$2" ]; then
+            # A stale socket still passes -S. A nonblocking connect checks
+            # the listener without sending input, starting Rex or waiting
+            # for a full accept queue. Use the same probe over SSH.
+            rex_socket() {
+                case "$1" in
+                    /*) [ ! -L "$1" ] && [ -S "$1" ] && [ -O "$1" ] || return 1 ;;
+                    *) return 1 ;;
+                esac
+                python3 -IBS -c '
+import socket, sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    client.setblocking(False)
+    sys.exit(client.connect_ex(sys.argv[1]) != 0)
+' "$1" >/dev/null 2>&1
+            }
+            REX_SERVER=${REX_SERVER:-}
+            if { [ -n "${XDG_RUNTIME_DIR:-}" ] && rex_socket "$XDG_RUNTIME_DIR/rex/control.sock"; } ||
+               { [ -n "${HOME:-}" ] && rex_socket "$HOME/Library/Application Support/rex/server.sock"; } ||
+               { [ "${REX_SERVER#unix://}" != "${REX_SERVER:-}" ] && rex_socket "${REX_SERVER#unix://}"; }; then
+                printf '%s\n' rex
+            fi
+        elif command -v curl >/dev/null 2>&1; then
+            status=$(curl -q --globoff --silent --noproxy '*' --http1.1 --max-time 2 \
                 --output /dev/null --write-out '%{http_code}' \
                 -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
                 -H 'Sec-WebSocket-Version: 13' \
@@ -1423,89 +1768,105 @@ fn worker_backends(
                 -H "Sec-WebSocket-Protocol: $3" "$2")
             if [ "$status" = 101 ]; then printf '%s\n' rex; fi
         fi
-    "#;
+    "#
+    );
 
-    #[derive(Serialize)]
-    struct BackendReport<'a> {
-        host: &'a str,
-        detected: Option<BackendAvailability>,
-        resolved: session_backend::ResolvedBackend,
-        idle_detach_secs: u64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        error_class: Option<&'static str>,
-    }
-
-    let fleet = schema::load(config_path)?;
-    let defaults = schema::SessionBackendConfig::default();
-    let mut reports = Vec::new();
-    for (id, host) in &fleet.hosts {
-        let config = host
-            .session_backend
-            .as_ref()
-            .or(fleet.session_backend.as_ref())
-            .unwrap_or(&defaults);
-        let target = match &host.connection {
-            Connection::Local {} => process::Target::local(),
-            Connection::Ssh { identity } => process::Target::ssh(identity),
-        };
-        let endpoint = config.rex_url.as_deref().map_or_else(String::new, |url| {
-            let url = if let Some(rest) = url.strip_prefix("ws://") {
-                format!("http://{rest}")
-            } else if let Some(rest) = url.strip_prefix("wss://") {
-                format!("https://{rest}")
-            } else {
-                url.to_owned()
-            };
-            format!("{}{}", url.trim_end_matches('/'), REX_CONTROL.0)
-        });
-        let (detected, error_class) = if config.default == session_backend::SessionBackendKind::None
-        {
-            (None, None)
+    let endpoint = config.rex_url.as_deref().map_or_else(String::new, |url| {
+        let url = if let Some(rest) = url.strip_prefix("ws://") {
+            format!("http://{rest}")
+        } else if let Some(rest) = url.strip_prefix("wss://") {
+            format!("https://{rest}")
         } else {
-            match target.shell_status(
-                SCRIPT,
-                &[
-                    config.herdr_bin.as_deref().unwrap_or(""),
-                    &endpoint,
-                    REX_CONTROL.1,
-                ],
-                DETECTION_SECONDS,
-            ) {
-                Ok((status, output)) if status.success() => match String::from_utf8(output) {
-                    Ok(text) => (
-                        Some(BackendAvailability {
-                            herdr: text.lines().any(|line| line == "herdr"),
-                            rex: text.lines().any(|line| line == "rex"),
-                            tmux: text.lines().any(|line| line == "tmux"),
-                        }),
-                        None,
-                    ),
-                    Err(_) => (None, Some("invalid_probe_response")),
-                },
-                Ok((status, _))
-                    if status.code() == Some(255)
-                        && matches!(host.connection, Connection::Ssh { .. }) =>
-                {
-                    (None, Some("host_unreachable"))
-                }
-                Ok(_) | Err(_) => (None, Some("backend_probe_failed")),
-            }
+            url.to_owned()
         };
-        let resolved = resolve_backend(config.default, &detected.unwrap_or_default());
-        if !json_output {
-            write!(out, "{id}  {:?}", resolved.kind)?;
-            if let Some(error_class) = error_class {
+        format!("{}{}", url.trim_end_matches('/'), REX_CONTROL.0)
+    });
+    let (detected, error_class) = if config.default == session_backend::SessionBackendKind::None {
+        (None, None)
+    } else {
+        match target.shell_status(
+            SCRIPT,
+            &[
+                config.herdr_bin.as_deref().unwrap_or(""),
+                &endpoint,
+                REX_CONTROL.1,
+            ],
+            DETECTION_SECONDS,
+        ) {
+            Ok((status, output)) if status.success() => match String::from_utf8(output) {
+                Ok(text) => (
+                    Some(BackendAvailability {
+                        herdr: text.lines().any(|line| line == "herdr"),
+                        rex: text.lines().any(|line| line == "rex"),
+                        tmux: text.lines().any(|line| line == "tmux"),
+                    }),
+                    None,
+                ),
+                Err(_) => (None, Some("invalid_probe_response")),
+            },
+            Ok((status, _)) if status.code() == Some(255) && !target.is_local() => {
+                (None, Some("host_unreachable"))
+            }
+            Ok(_) | Err(_) => (None, Some("backend_probe_failed")),
+        }
+    };
+    let resolved = resolve_backend(config.default, &detected.unwrap_or_default());
+
+    BackendReport {
+        host: id,
+        detected,
+        resolved,
+        idle_detach_secs: config.idle_detach_secs,
+        error_class,
+    }
+}
+
+fn local_backends(fleet: Option<&Fleet>) -> BackendReport<'_> {
+    let host = local_host(fleet);
+    let defaults = schema::SessionBackendConfig::default();
+    let config = host
+        .model
+        .and_then(|h| h.session_backend.as_ref())
+        .or_else(|| fleet.and_then(|f| f.session_backend.as_ref()))
+        .unwrap_or(&defaults);
+    detect_backends(host.id, host.target, config)
+}
+
+fn worker_backends(
+    config_path: Option<&Path>,
+    json_output: bool,
+    out: &mut impl Write,
+) -> Result<ExitCode> {
+    let fleet = worker_fleet(config_path)?;
+    let reports = if let Some(fleet) = &fleet {
+        let defaults = schema::SessionBackendConfig::default();
+        fleet
+            .hosts
+            .iter()
+            .map(|(id, host)| {
+                let config = host
+                    .session_backend
+                    .as_ref()
+                    .or(fleet.session_backend.as_ref())
+                    .unwrap_or(&defaults);
+                let target = match &host.connection {
+                    Connection::Local {} => Target::local(),
+                    Connection::Ssh { identity } => Target::ssh(identity),
+                };
+                detect_backends(id, target, config)
+            })
+            .collect::<Vec<_>>()
+    } else {
+        vec![local_backends(None)]
+    };
+    if !json_output {
+        for report in &reports {
+            write!(out, "{}  {:?}", report.host, report.resolved.kind)?;
+            if let Some(error_class) = report.error_class {
                 write!(out, " ({error_class})")?;
             }
             writeln!(out)?;
         }
-        reports.push(BackendReport {
-            host: id,
-            detected,
-            resolved,
-            idle_detach_secs: config.idle_detach_secs,
-            error_class,
-        });
     }
     if json_output {
         json(out, &reports)?;
@@ -1513,8 +1874,136 @@ fn worker_backends(
     Ok(ExitCode::SUCCESS)
 }
 
-fn run(cli: Cli, out: &mut impl Write) -> Result<ExitCode> {
-    match cli.command {
+fn print_backends(fleet: Option<&Fleet>, out: &mut impl Write) -> io::Result<()> {
+    let backends = local_backends(fleet);
+    let detected = backends.detected.unwrap_or_default();
+    let names = [
+        ("Herdr", detected.herdr),
+        ("Rex", detected.rex),
+        ("tmux", detected.tmux),
+    ]
+    .into_iter()
+    .filter_map(|(name, present)| present.then_some(name))
+    .collect::<Vec<_>>();
+    let summary = if backends.error_class.is_some() {
+        "probe unavailable".into()
+    } else if names.is_empty() {
+        "none detected".into()
+    } else {
+        names.join(", ")
+    };
+    writeln!(out, "Session backends   {summary}")
+}
+
+fn readiness(out: &mut impl Write) -> Result<()> {
+    let discovered = discover_for_recovery();
+    let fleet = discovered.as_ref().ok().and_then(Option::as_ref);
+    let system = probe::local_snapshot(true);
+    let fallback = probe::Metrics::default();
+    let report = local_governor(&system, &fallback, fleet);
+    let host = local_host(fleet);
+    writeln!(out, "keel {}", env!("CARGO_PKG_VERSION"))?;
+    writeln!(
+        out,
+        "Host {}   {}",
+        host.id,
+        badge(&report.state.to_string())
+    )?;
+    for reason in &report.reasons {
+        writeln!(out, "  {}", terminal(reason))?;
+    }
+    match control::state() {
+        Ok(flags) if flags.blocks_new_dispatch() => {
+            writeln!(out, "Dispatch stopped — check keel stop --status")?
+        }
+        Err(_) => writeln!(out, "Stop flags unavailable — check keel stop --status")?,
+        _ => {}
+    }
+    print_backends(fleet, out)?;
+    match fleet.and_then(|f| f.config_path.as_deref()) {
+        Some(path) => writeln!(out, "Config   {}", terminal(&path.to_string_lossy()))?,
+        None if discovered.is_err() => writeln!(out, "Config   unavailable — run keel doctor")?,
+        None => {
+            writeln!(out, "Config   none")?;
+            writeln!(
+                out,
+                "  {}",
+                hint("keel init --write   Create a laptop config (optional)", 2)
+            )?;
+        }
+    }
+    writeln!(out, "\n{}", heading("Next steps"))?;
+    if report.state != governor::State::Green {
+        writeln!(out, "  keel governor status   Review pressure and capacity")?;
+        writeln!(out, "  keel workers           Inspect work before retrying")?;
+    }
+    writeln!(
+        out,
+        "  keel status            Inspect this host and its tools"
+    )?;
+    #[cfg(feature = "ui")]
+    writeln!(out, "  keel ui                Open Keel Studio")?;
+    writeln!(
+        out,
+        "  keel run -- ...        Check capacity and run a command"
+    )?;
+    writeln!(
+        out,
+        "  keel doctor            Diagnose setup and resource issues"
+    )?;
+    Ok(())
+}
+
+// The first nine display slots are reserved for the short help. Keep the
+// underlying command metadata visible for completions and the full catalog.
+fn core_command(cmd: &clap::Command) -> bool {
+    (1..=9).contains(&cmd.get_display_order())
+}
+
+fn help_all(out: &mut impl Write) -> Result<ExitCode> {
+    let cli = Cli::command();
+    let mut groups = std::collections::BTreeMap::new();
+    for command in cli.get_subcommands().filter(|cmd| !cmd.is_hide_set()) {
+        let group = match command.get_name() {
+            _ if core_command(command) => "Day 0",
+            "accounts" | "apply" | "backup" | "component" | "eject" | "export" | "fleet"
+            | "host" | "network" | "onboard" | "plan" | "upgrade" => "Fleet management",
+            "ci" | "governor" | "inspect" | "report" | "security" | "slo" | "traces"
+            | "tracing" | "watch" => "Health and diagnostics",
+            "benchmark" | "experiment" | "proposals" | "rollback" | "replay" | "retro"
+            | "backpass" => "Evaluation and proposals",
+            "coordinators" | "dispatch" | "factory" | "front-door" | "jobs" | "loop"
+            | "pipeline" | "route" | "schedule" | "sessions" | "worktree" => {
+                "Workers and automation"
+            }
+            _ => "Projects and integrations",
+        };
+        groups.entry(group).or_insert_with(Vec::new).push(command);
+    }
+    writeln!(out, "Run keel <command> --help for options.")?;
+    for (group, mut commands) in groups {
+        writeln!(out, "\n{}", heading(group))?;
+        commands.sort_by_key(|cmd| (cmd.get_display_order(), cmd.get_name()));
+        for cmd in commands {
+            let mut description = cmd.get_about().map(ToString::to_string).unwrap_or_default();
+            for alias in cmd.get_visible_aliases() {
+                description.push_str(&format!(" [alias: {alias}]"));
+            }
+            writeln!(out, "  {:<14} {}", cmd.get_name(), wrap(&description, 17))?;
+            // Older clients enumerate the first column of help-all.
+            if cmd.get_name() == "retro" {
+                writeln!(out, "  {:<14} Alias for retro", "backpass")?;
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run(mut command: Command, out: &mut impl Write) -> Result<ExitCode> {
+    discover_for_command(&mut command)?;
+    match command {
+        Command::HelpAll => help_all(out),
+        Command::Run(options) => run::execute(options, out),
         Command::Plan { options, state_dir } => {
             reconcile::run(&options.config, &state_dir, true, options.json, out)?;
             Ok(ExitCode::SUCCESS)
@@ -1530,6 +2019,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<ExitCode> {
         }
         Command::Host { command } => command.run(out),
         Command::Tracing { command } => tracing::run(command, out),
+        Command::Security { command } => command.run(out),
         Command::Traces { command } => {
             command.run(out)?;
             Ok(ExitCode::SUCCESS)
@@ -1565,7 +2055,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<ExitCode> {
             options,
             host,
         } => {
-            let fleet = load_fleet(config.as_deref().or(options.config.as_deref()))?;
+            let fleet = worker_fleet(config.as_deref().or(options.config.as_deref()))?;
             let local = local_host(fleet.as_ref());
             anyhow::ensure!(
                 host.as_deref().is_none_or(|id| id == local.id),
@@ -1597,8 +2087,13 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<ExitCode> {
         }
         Command::Workers {
             command: Some(WorkersCommand::Backends { config, json }),
+            options,
             ..
-        } => worker_backends(&config, json, out),
+        } => worker_backends(
+            config.or(options.config).as_deref(),
+            json || options.json,
+            out,
+        ),
         Command::Workers {
             command:
                 Some(WorkersCommand::Handback {
@@ -1648,20 +2143,37 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<ExitCode> {
                     "{} workers ({} working, {} idle) across {} hosts probed",
                     roster.total_workers, roster.working, roster.idle, roster.hosts_probed
                 )?;
+                writeln!(
+                    out,
+                    "{}",
+                    heading(&format!(
+                        "{:<12} {:>7}  {:<18} {:<7} {:>11} {:>7} {:>8}",
+                        "HOST", "PID", "WORKER", "STATE", "ELAPSED", "CPU %", "MEM MiB"
+                    ))
+                )?;
                 for worker in &roster.workers {
+                    let host = if worker.host.len() > 12 {
+                        writeln!(out, "{}", wrap(&terminal(&worker.host), 0))?;
+                        ""
+                    } else {
+                        &worker.host
+                    };
                     writeln!(
                         out,
-                        "{}  {}  {}  {}  {}  {:.1}% CPU  {} MiB  {}  {}",
-                        worker.host,
+                        "{host:<12} {:>7}  {:<18} {:<7} {:>11} {:>7.1} {:>8}",
                         worker.pid,
                         worker.summary,
                         worker.state.as_str(),
                         worker.elapsed,
                         worker.cpu_percent,
-                        worker.rss_mb,
-                        worker.worktree.as_deref().unwrap_or("-"),
-                        worker.branch.as_deref().unwrap_or("-"),
+                        worker.rss_mb
                     )?;
+                    let context = format!(
+                        "REPO  {}    BRANCH  {}",
+                        worker.worktree.as_deref().unwrap_or("-"),
+                        worker.branch.as_deref().unwrap_or("-")
+                    );
+                    writeln!(out, "  {}", wrap(&terminal(&context), 2))?;
                 }
                 if !roster.hosts_unavailable.is_empty() {
                     writeln!(
@@ -1693,16 +2205,18 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Decisions(options) => {
-            render_decisions(options.options, options.operator_evidence, out)
-        }
+        Command::Decisions(options)
+        | Command::Proposals {
+            options,
+            command: None,
+        } => render_decisions(options.options, options.operator_evidence, out),
         Command::Loop { command } => loop_engine::run(command, out),
         Command::Status(options) => run_status(options, out),
         Command::Network(options) => {
             let fleet = load(&options)?;
             let reports = network::collect(fleet.as_ref());
             if options.json {
-                json(out, &serde_json::json!({"hosts": reports}))?;
+                keel::json_value(out, &serde_json::json!({"hosts": reports}))?;
             } else {
                 for report in &reports {
                     writeln!(
@@ -1742,7 +2256,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<ExitCode> {
             command.run(out)?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Backpass(options) => {
+        Command::Retro(options) => {
             backpass::run(options, out)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -1751,9 +2265,12 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<ExitCode> {
             ..
         } => method_sync::run(options, out),
         Command::Method {
-            command: Some(MethodCommand::Telemetry { json, .. }),
+            command: Some(MethodCommand::Telemetry { config, json, .. }),
             ..
-        } => method::run_local_telemetry(json, out),
+        } => {
+            let fleet = load_fleet(config.as_deref())?;
+            method::run_host_telemetry(fleet.as_ref(), json, out)
+        }
         Command::Method { options, .. } => {
             let fleet = load(&options)?;
             let summary = method::discover_method(fleet.as_ref());
@@ -1774,10 +2291,25 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<ExitCode> {
         Command::Replay { command } => replay::run(command, out),
         Command::Init(options) => init::run(options, out),
         Command::Onboard(options) => onboard::run(options, out),
-        Command::Benchmark { command } => command.run(out),
-        Command::Proposals { command } => command.run(out),
+        Command::Benchmark { command } => {
+            let ctx = match &command {
+                benchmark::Command::Run { apply: true, .. } => Some(experiment_context()?),
+                _ => experiment_context().ok(),
+            };
+            command.run_with_context(ctx.as_ref(), out)
+        }
+        Command::Proposals {
+            command: Some(command),
+            ..
+        } => command.run(out),
         Command::Rollback(options) => proposals::Command::Rollback(options).run(out),
-        Command::Experiment { command } => command.run(out),
+        Command::Experiment { command } => {
+            let ctx = match &command {
+                experiment::Command::Run { apply: true, .. } => Some(experiment_context()?),
+                _ => experiment_context().ok(),
+            };
+            command.run_with_context(ctx.as_ref(), out)
+        }
         Command::Catalog { command } => command.run(out),
         Command::Completions { shell } => {
             out.write_all(worktree::completions::render_completions(shell).as_bytes())?;
@@ -1989,20 +2521,54 @@ impl PipelineCommand {
 }
 
 fn main() -> ExitCode {
-    let cli = match Cli::try_parse() {
+    // Keep `keel help <command>` available without a tenth entry in the short list.
+    let mut parser = Cli::command();
+    parser.build();
+    let mut parser = parser.mut_subcommands(|cmd| {
+        let hide = cmd.is_hide_set() || !core_command(&cmd);
+        cmd.hide(hide)
+    });
+    let cli = match parser
+        .try_get_matches_from_mut(std::env::args_os())
+        .and_then(|mut matches| Cli::from_arg_matches_mut(&mut matches))
+    {
         Ok(cli) => cli,
         Err(error) => {
-            // Clap can echo a private path before the comparison reader runs.
+            // Clap can echo a private path before the comparison or share reader runs.
             // Preserve its normal help, version and unrelated command behavior.
             let mut args = std::env::args_os().skip(1);
-            if !error.use_stderr()
-                || args.next().as_deref() != Some(std::ffi::OsStr::new("fleet"))
-                || args.next().as_deref() != Some(std::ffi::OsStr::new("compare"))
+            let command = args.next();
+            if error.use_stderr()
+                && command.as_deref() == Some(std::ffi::OsStr::new("run"))
+                && !args.any(|arg| arg == "--")
             {
+                let _ = error.print();
+                eprintln!("Hint: pass '--' before your command, e.g. keel run -- echo ready");
+                return ExitCode::from(2);
+            }
+            if !error.use_stderr() {
                 error.exit();
             }
-            let message = "invalid fleet comparison arguments";
-            if args.any(|arg| arg == "--json") {
+            let message = match command.as_ref().and_then(|name| name.to_str()) {
+                Some("security") => "invalid security arguments. See keel security --help",
+                Some("report") if std::env::args_os().any(|arg| arg == "--share") => {
+                    "invalid report --share arguments. See keel report --help"
+                }
+                Some("fleet")
+                    if args.next().as_deref() == Some(std::ffi::OsStr::new("compare")) =>
+                {
+                    "invalid fleet comparison arguments"
+                }
+                _ => error.exit(),
+            };
+            let raw: Vec<_> = args.collect();
+            let json_error = raw
+                .iter()
+                .any(|arg| arg == "--json" || arg == "--format=json")
+                || raw
+                    .windows(2)
+                    .any(|pair| pair[0] == "--format" && pair[1] == "json");
+            if json_error {
                 let _ = json(
                     &mut io::stdout().lock(),
                     &serde_json::json!({"error":message}),
@@ -2013,10 +2579,22 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let json_requested = match &cli.command {
+    let Some(command) = cli.command else {
+        return match readiness(&mut io::stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("keel: {}", terminal(&format!("{error:#}")));
+                ExitCode::FAILURE
+            }
+        };
+    };
+    let json_requested = match &command {
+        Command::HelpAll => false,
+        Command::Run(options) => options.json,
         Command::Plan { options, .. } | Command::Apply { options, .. } => options.json,
         Command::Host { command } => command.json_requested(),
         Command::Tracing { command } => command.json_requested(),
+        Command::Security { command } => command.json_requested(),
         Command::Traces { command } => command.json_requested(),
         Command::Context {
             command: projects::ContextCommand::Audit { json, .. },
@@ -2031,8 +2609,9 @@ fn main() -> ExitCode {
         Command::Workers {
             command:
                 Some(WorkersCommand::Backends { json, .. } | WorkersCommand::Handback { json, .. }),
+            options,
             ..
-        } => *json,
+        } => *json || options.json,
         Command::Workers { options, .. }
         | Command::Accounts(options)
         | Command::Coordinators(options) => options.json,
@@ -2069,12 +2648,12 @@ fn main() -> ExitCode {
         Command::Upgrade(options) => options.json,
         Command::Kb { command } => command.json_requested(),
         Command::Sessions { command } => command.json_requested(),
-        Command::Backpass(options) => options.json_requested(),
+        Command::Retro(options) => options.json_requested(),
         Command::Advise(options) => options.options.json,
         Command::Inspect(options) => options.options.json,
         Command::Housekeep(options) => options.json,
         Command::Schedule(options) => options.json,
-        Command::Report(options) => options.json,
+        Command::Report(options) => options.json_requested(),
         Command::Export(options) => options.json,
         Command::Eject(options) => options.json,
         Command::Replay {
@@ -2084,7 +2663,14 @@ fn main() -> ExitCode {
         Command::Onboard(options) => options.json || options.init_json(),
         Command::Worktree { command } => command.json_requested(),
         Command::Benchmark { command } => command.json_requested(),
-        Command::Proposals { command } => command.json_requested(),
+        Command::Proposals {
+            command: Some(command),
+            ..
+        } => command.json_requested(),
+        Command::Proposals {
+            command: None,
+            options,
+        } => options.options.json,
         Command::Rollback(options) => options.json_requested(),
         Command::Experiment { command } => command.json_requested(),
         Command::Catalog { command } => command.json_requested(),
@@ -2094,7 +2680,7 @@ fn main() -> ExitCode {
         | Command::Schema { .. } => false,
     };
     let mut out = io::stdout().lock();
-    match run(cli, &mut out) {
+    match run(command, &mut out) {
         Ok(code) => code,
         Err(error) => {
             if json_requested {

@@ -17,7 +17,7 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(600);
 #[derive(Args)]
 pub struct Options {
     #[arg(long)]
-    config: Option<PathBuf>,
+    pub(super) config: Option<PathBuf>,
     /// Atomically replace this JSON snapshot after each evaluation.
     #[arg(long)]
     state_out: Option<PathBuf>,

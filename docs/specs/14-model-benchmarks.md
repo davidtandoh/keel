@@ -1,7 +1,8 @@
 # 14 · Compare models on engineering work
 
-Status — approved for the offline planner and scorecard on 2026-12-13.
-The owner selected “Approve the offline planner and scorecard”.
+Status — Implemented
+
+On 2026-12-13 the owner selected “Approve the offline planner and scorecard”.
 ADR-0015
 covers offline planning and scoring only. No execution authority follows.
 

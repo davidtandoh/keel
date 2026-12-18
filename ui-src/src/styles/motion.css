@@ -1,3 +1,8 @@
+/* Keel Studio Motion Craft: calm, physical, critically-damped motion
+   across cards, modals, loaders, segmented controls, and telemetry.
+   Keyboard-invoked Command Palette (.palette) stays instant (0ms).
+   Every animation honours prefers-reduced-motion: reduce. */
+
 button {
   transition:
     transform var(--press) var(--ease-out),
@@ -7,7 +12,9 @@ button {
 button:active:not(:disabled) {
   transform: scale(0.97);
 }
-.bar-fill {
+.bar-fill,
+.tl-fill {
+  transform-origin: 0 50%;
   transition:
     transform var(--move) var(--ease-out),
     fill var(--move) var(--ease-out);
@@ -37,74 +44,316 @@ button:active:not(:disabled) {
   transform: none !important;
 }
 
-/* The browser keeps the dialog and its scrim in the top layer during exit.
-   The inspector uses the same transition inside its workspace column. */
-.drawer,
+/* 1. Tactile card hover lift + top-edge specular hairline (clickable cards only). */
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .ov-host,
+  .proj,
+  .ph-card {
+    transition:
+      transform 180ms var(--ease-out),
+      border-color 160ms var(--ease-out),
+      box-shadow 180ms var(--ease-out),
+      background-color 160ms var(--ease-out);
+  }
+  .ov-host:hover,
+  .proj:hover,
+  .ph-card:hover {
+    transform: translateY(-2px);
+    box-shadow: var(--card-lift-hover);
+  }
+  .ov-host:active {
+    transform: translateY(0) scale(0.992);
+  }
+}
+
+/* 2. Origin-anchored modal & drawer expansion + receding blurred backdrop.
+   Command Palette (.palette) is a 100+/day keyboard shortcut: always 0ms. */
 .palette,
 .palette::backdrop {
+  transition: none;
+  animation: none;
+}
+
+.drawer {
   opacity: 0;
   transition-property: opacity, transform, display;
-  transition-duration: var(--duration-smooth);
-  transition-timing-function: var(--ease-smooth);
+  transition-duration: 220ms;
+  transition-timing-function: var(--ease-out);
   transition-behavior: allow-discrete;
 }
-.palette,
-.palette::backdrop {
-  transition-property: opacity, transform, display, overlay;
-}
-.drawer.is-open,
-.palette[open],
-.palette[open]::backdrop {
+.drawer.is-open {
   opacity: 1;
+}
+
+.overlay {
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
+}
+.modal {
+  box-shadow: var(--modal-specular), var(--overlay-shadow);
 }
 
 @media (prefers-reduced-motion: no-preference) {
   .drawer {
-    transform: translateX(1rem);
+    transform: translateX(0.85rem);
   }
-  .palette {
-    transform: translateY(1rem);
-  }
-  .drawer.is-open,
-  .palette[open] {
+  .drawer.is-open {
     transform: none;
   }
   @starting-style {
     .drawer.is-open {
-      transform: translateX(1rem);
+      transform: translateX(0.85rem);
     }
-    .palette[open] {
-      transform: translateY(1rem);
-    }
+  }
+
+  .app-shell {
+    transition:
+      transform 220ms var(--ease-out),
+      opacity 220ms var(--ease-out);
+    transform-origin: center top;
+  }
+  body:has(.overlay[data-state="open"]) .app-shell {
+    transform: scale(0.992);
+    opacity: 0.92;
+  }
+
+  .overlay[data-state="open"] {
+    animation: keel-scrim-in 180ms var(--ease-out) both;
+  }
+  .modal[data-state="open"] {
+    animation: keel-modal-in 220ms var(--ease-out) both;
+  }
+
+  /* 3. Whisper-subtle content transitions: opacity-only on .view (zero subpixel
+     layout/ResizeObserver shift), blur-crossfade on drawer body & modals. */
+  .view:not([hidden]) {
+    animation: keel-view-in 140ms var(--ease-out) both;
+  }
+  .drawer.is-open .drawer-body > * {
+    animation: keel-reveal 160ms var(--ease-out) both;
+  }
+
+  /* 4. Live agent loaders, active worker breathing ring, and checkmark stroke-draw. */
+  .keel-spinner {
+    animation: keel-spin 780ms linear infinite;
+  }
+  .keel-check path {
+    stroke-dasharray: 18;
+    stroke-dashoffset: 18;
+    animation: keel-check-draw 200ms var(--ease-out) forwards;
+  }
+  .worker-status .status-dot.good,
+  .tl-dot.is-working {
+    position: relative;
+  }
+  .worker-status .status-dot.good::after,
+  .tl-dot.is-working::after {
+    content: "";
+    position: absolute;
+    inset: -3px;
+    border-radius: 999px;
+    border: 1.5px solid var(--status-good);
+    opacity: 0;
+    pointer-events: none;
+    animation: keel-pulse 2.2s var(--ease-out) infinite;
+  }
+
+  /* 5. Smooth Light <-> Dark surface crossfade during explicit theme flip only. */
+  html.is-theme-switching,
+  html.is-theme-switching
+    :is(
+      .app-shell,
+      .rail,
+      .topbar,
+      .sheet,
+      .ov-host,
+      .proj,
+      .ph-card,
+      .drawer,
+      .modal,
+      .chips button
+    ) {
+    transition:
+      background-color 200ms var(--ease-out),
+      color 200ms var(--ease-out),
+      border-color 200ms var(--ease-out),
+      box-shadow 200ms var(--ease-out) !important;
   }
 }
 
 @starting-style {
-  .drawer.is-open,
-  .palette[open],
-  .palette[open]::backdrop {
+  .drawer.is-open {
+    opacity: 0;
+  }
+}
+
+/* 4b. Inline loader & checkmark primitives. */
+.keel-spinner,
+.keel-check {
+  flex: none;
+  display: inline-block;
+  vertical-align: -0.15em;
+}
+.run-action-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  transition: color 180ms var(--ease-out);
+}
+.run-action-status.is-done {
+  color: var(--status-good);
+}
+.run-action-status.is-failed {
+  color: var(--status-bad);
+}
+
+/* 5b. Gliding segmented pill for .chips groups. */
+.chips.has-glide {
+  position: relative;
+}
+.chips.has-glide > button {
+  position: relative;
+  z-index: 1;
+}
+.chips.has-glide.glide-ready > button[aria-pressed="true"],
+.chips.has-glide.glide-ready > button[aria-selected="true"] {
+  background: transparent;
+  border-color: transparent;
+}
+.chips-glide {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  border-radius: var(--r-control);
+  background: var(--glide-pill-bg);
+  border: 1px solid var(--glide-pill-border);
+  pointer-events: none;
+  transition:
+    transform 200ms var(--ease-out),
+    width 200ms var(--ease-out),
+    height 200ms var(--ease-out),
+    opacity 140ms var(--ease-out);
+}
+
+/* 6. Steady tabular numbers for live telemetry counters. */
+.ov-stat,
+.ov-gbar strong,
+.tl-bar,
+.pack-budget-text {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes keel-scrim-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes keel-modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes keel-view-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes keel-reveal {
+  from {
+    opacity: 0;
+    filter: blur(2.5px);
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0);
+    transform: none;
+  }
+}
+@keyframes keel-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes keel-check-draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+@keyframes keel-pulse {
+  0% {
+    transform: scale(0.85);
+    opacity: 0.65;
+  }
+  70% {
+    transform: scale(1.75);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.75);
     opacity: 0;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .ov-fill,
+  .tl-fill,
+  .net-refresh,
+  .proj,
+  .ph-card,
+  .pack-meter > span,
+  .chips-glide,
+  :is(.dot, .mark)::before {
+    transition: none;
+  }
   button {
     transform: none !important;
-    transition-property: color, background-color, border-color, opacity;
-    transition-duration: var(--duration-hover);
+    transition-duration: 0s;
     transition-delay: 0s;
   }
   .drawer,
   .palette,
-  .palette::backdrop {
-    transition-duration: var(--duration-hover);
+  .palette::backdrop,
+  .app-shell {
+    transition-duration: 0s;
   }
+  .ov-host:hover,
+  .ov-host:active,
+  .proj:hover,
+  .ph-card:hover {
+    transform: none;
+  }
+  .keel-spinner,
+  .keel-check path,
+  .view:not([hidden]),
+  .drawer.is-open .drawer-body > *,
+  .overlay,
+  .modal,
+  .worker-status .status-dot.good::after,
+  .tl-dot.is-working::after,
   .plate,
   .bar-fill,
+  .mode-line,
+  .ov-host,
   .ctrl-bar,
   .ctrl-bar.is-settling {
     transition-duration: 0s;
     transition-delay: 0s;
     animation: none;
+  }
+  .keel-check path {
+    stroke-dashoffset: 0;
   }
 }

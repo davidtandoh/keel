@@ -610,7 +610,7 @@ fn onboarding_projects_tools_profile_and_export_enrolment() {
     );
     assert!(plan["tools"].get("uv").is_some());
     if plan["tools"]["uv"]["present"] == false {
-        // Darwin plans `brew install uv`; Linux plans `python3 -m pip install --user uv`.
+        // Darwin plans brew install uv; Linux plans python3 -m pip install --user uv.
         let commands = plan["steps"][0]["commands"].as_array().unwrap();
         assert!(
             commands.iter().any(|command| {

@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::inspect::SPOTLIGHT_DIRS;
 use crate::managed_fs;
-use crate::schema::{self, Connection, Fleet, Profile, Tracing, TracingBindMode, TracingEngine};
+use crate::schema::{self, Connection, Fleet, Profile, Tracing, TracingBackend, TracingBindMode};
 
 const BACKUP_LIMIT: usize = 1024 * 1024;
 const RECEIPT: &str = "receipts/apply-latest.json";
@@ -109,6 +109,9 @@ fn render_tracing(
     fleet: &Fleet,
     tracing: &Tracing,
 ) -> Result<()> {
+    if tracing.backend == TracingBackend::Local {
+        return Ok(());
+    }
     let primary = &tracing.primary_host;
     let host = &fleet.hosts[primary];
     let address = match &host.connection {
@@ -121,16 +124,17 @@ fn render_tracing(
     let endpoint = if tracing.bind_mode == TracingBindMode::Loopback {
         format!("http://127.0.0.1:{port}")
     } else {
-        host.tracing_endpoint
-            .clone()
-            .unwrap_or_else(|| format!("http://{address}:{port}"))
+        host.tracing_endpoint.clone().unwrap_or_else(|| {
+            if tracing.backend == TracingBackend::KeelHub {
+                schema::hub_origin(primary, &host.connection, port)
+            } else {
+                format!("http://{address}:{port}")
+            }
+        })
     };
     let root = rendered.join(primary);
     let experiment_id = tracing.experiment_id.as_deref().unwrap_or("1");
-    let engine = match tracing.engine {
-        TracingEngine::Mlflow => "mlflow",
-        TracingEngine::Otlp => "otlp",
-    };
+    let engine = tracing.backend.as_str();
     let mode = if tracing.bind_mode == TracingBindMode::Loopback {
         "loopback"
     } else {
@@ -152,8 +156,8 @@ fn render_tracing(
         r#"PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"; export PATH; exec "$@""#.into(),
         "keel-tracing-server".into(),
     ];
-    match tracing.engine {
-        TracingEngine::Mlflow => {
+    match tracing.backend {
+        TracingBackend::Mlflow => {
             let endpoint_host = endpoint
                 .split_once("://")
                 .map_or(address, |(_, authority)| authority);
@@ -180,7 +184,34 @@ fn render_tracing(
                 allowed_hosts,
             ]);
         }
-        TracingEngine::Otlp => {
+        TracingBackend::KeelHub => {
+            // The unit runs on the destination. Give it a receiver-only, local
+            // manifest instead of copying the operator's fleet or SSH bindings.
+            let config = serde_json::json!({
+                "schema_version":"2", "rung":3,
+                "hosts":{primary:{"profile":host.profile,"connection":{"kind":"local"}}},
+                "topology":{"tracing":{"primary_host":primary,"engine":engine,"port":port,"bind_mode":mode}}
+            });
+            let yaml = serde_yaml_ng::to_string(&config)?;
+            schema::parse(&yaml)?;
+            files.insert(root.join("tracing-hub.yaml"), yaml);
+            args.extend(
+                [
+                    "keel",
+                    "tracing",
+                    "hub",
+                    "--config",
+                    "tracing-hub.yaml",
+                    "--apply",
+                ]
+                .map(String::from),
+            );
+        }
+        TracingBackend::Local | TracingBackend::Langfuse | TracingBackend::Phoenix => {
+            // External add-ons have their own service lifecycle.
+            args.clear();
+        }
+        TracingBackend::Otlp => {
             files.insert(root.join("tracing-collector.yaml"), format!(
                 "receivers:\n  otlp:\n    protocols:\n      http:\n        endpoint: 127.0.0.1:{port}\nexporters:\n  debug: {{}}\nservice:\n  pipelines:\n    traces:\n      receivers: [otlp]\n      exporters: [debug]\n"
             ));
@@ -193,22 +224,114 @@ fn render_tracing(
             .map(|(key, value)| format!("{key}={value}\n"))
             .collect(),
     );
+    if !args.is_empty() {
+        render_tracing_unit(files, &root, host.profile, tracing, &args, &env)?;
+    }
+    if tracing.backend == TracingBackend::KeelHub {
+        files.insert(
+            root.join("tailscale-serve.sh"),
+            format!("tailscale serve --bg --https={port} http://127.0.0.1:{port}\n"),
+        );
+    } else if tracing.backend == TracingBackend::Mlflow
+        && tracing.bind_mode == TracingBindMode::TailnetOnly
+    {
+        let ingest_port = tracing.redactor_port.unwrap_or(port);
+        files.insert(root.join("tailscale-serve.sh"), format!("tailscale serve --yes --service=svc:mlflow-ingest --https=443 http://127.0.0.1:{ingest_port}\ntailscale serve --yes --service=svc:mlflow-ui --https=443 http://127.0.0.1:{port}\n"));
+        files.insert(root.join("tailnet-acl-snippet.hujson"), "// Merge these generic roles into your tailnet policy.\n{\n  \"autoApprovers\": {\"services\": {\"svc:mlflow-ingest\": [\"tag:tracing-server\"], \"svc:mlflow-ui\": [\"tag:tracing-server\"]}},\n  \"grants\": [\n    {\"src\": [\"tag:trace-exporter\"], \"dst\": [\"svc:mlflow-ingest\"], \"ip\": [\"tcp:443\"]},\n    {\"src\": [\"tag:trace-viewer\"], \"dst\": [\"svc:mlflow-ui\"], \"ip\": [\"tcp:443\"]}\n  ]\n}\n".into());
+    }
+    if let Some(redactor_port) = tracing.redactor_port {
+        render_redactor(
+            files,
+            &root,
+            host.profile,
+            redactor_port,
+            &format!("http://127.0.0.1:{port}"),
+            experiment_id,
+        );
+    }
+    for source in &tracing.export_from {
+        let target = if let Some(redactor_port) = tracing.redactor_port {
+            format!("http://127.0.0.1:{redactor_port}")
+        } else {
+            tracing
+                .ingest_url
+                .clone()
+                .unwrap_or_else(|| endpoint.clone())
+        };
+        let upstream = tracing.ingest_url.as_deref().unwrap_or(&endpoint);
+        let protocol = tracing.backend.protocol();
+        let trace_url = format!("{target}{}", tracing.backend.ingest_path());
+        let mlflow = tracing.backend == TracingBackend::Mlflow;
+        let headers = if mlflow {
+            format!("OTEL_EXPORTER_OTLP_TRACES_HEADERS=x-mlflow-experiment-id={experiment_id}\n")
+        } else {
+            String::new()
+        };
+        let source_root = rendered.join(source);
+        files.insert(
+            source_root.join("tracing-exporter.env"),
+            format!(
+                "OTEL_EXPORTER_OTLP_ENDPOINT={target}\nOTEL_EXPORTER_OTLP_PROTOCOL={protocol}\nOTEL_EXPORTER_OTLP_TRACES_ENDPOINT={trace_url}\nOTEL_EXPORTER_OTLP_TRACES_PROTOCOL={protocol}\n{headers}OTEL_EXPORTER_OTLP_TIMEOUT={}\nKEEL_OTEL_CONNECT_TIMEOUT_MS={}\nKEEL_OTEL_SPOOL_DIR=${{HOME}}/.keel/spool/traces\nKEEL_OTEL_SPOOL_MAX_MB={}\nKEEL_OTEL_ON_UNREACHABLE=spool-then-drop\n",
+                tracing.export_timeout_ms, tracing.export_timeout_ms, tracing.spool_max_mb
+            ),
+        );
+        let claude = if mlflow {
+            serde_json::json!({"env": {"MLFLOW_CLAUDE_TRACING_ENABLED": "true", "MLFLOW_TRACKING_URI": target, "MLFLOW_EXPERIMENT_ID": experiment_id}, "_note": "Omit MLFLOW_EXPERIMENT_NAME against an OTLP-only redacting ingress."})
+        } else {
+            serde_json::json!({"env":{"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": trace_url,"OTEL_EXPORTER_OTLP_TRACES_PROTOCOL":protocol}})
+        };
+        files.insert(
+            source_root.join("claude-settings-patch.json"),
+            format!("{}\n", serde_json::to_string_pretty(&claude)?),
+        );
+        // Codex's binary-only exporter cannot send to the JSON Hub.
+        if tracing.backend != TracingBackend::KeelHub {
+            let headers = if mlflow {
+                format!("headers = {{ \"x-mlflow-experiment-id\" = \"{experiment_id}\" }}\n")
+            } else {
+                String::new()
+            };
+            files.insert(source_root.join("codex-otel-snippet.toml"), format!("[otel]\nexporter = \"none\"\nmetrics_exporter = \"none\"\nlog_user_prompt = false\n\n[otel.trace_exporter.otlp-http]\nendpoint = \"{trace_url}\"\nprotocol = \"binary\"\n{headers}"));
+        }
+        if let Some(redactor_port) = tracing.redactor_port {
+            let source_host = &fleet.hosts[source];
+            render_redactor(
+                files,
+                &source_root,
+                source_host.profile,
+                redactor_port,
+                upstream,
+                experiment_id,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn render_tracing_unit(
+    files: &mut BTreeMap<PathBuf, String>,
+    root: &Path,
+    profile: Profile,
+    tracing: &Tracing,
+    args: &[String],
+    env: &BTreeMap<&str, String>,
+) -> Result<()> {
     let service_root = tracing
         .remote_state_dir
         .as_deref()
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            if host.profile == Profile::LinuxWorker {
+            if profile == Profile::LinuxWorker {
                 PathBuf::from("/var/lib/keel-tracing")
             } else {
-                root.clone()
+                root.to_path_buf()
             }
         });
     let directory = service_root
         .to_str()
         .filter(|path| !path.chars().any(char::is_control))
         .ok_or_else(|| anyhow::anyhow!("tracing state directory must be printable UTF-8"))?;
-    if host.profile == Profile::LinuxWorker {
+    if profile == Profile::LinuxWorker {
         // Unit directives support specifiers, and ExecStart also expands dollar signs.
         let systemd = |value: &str| {
             format!(
@@ -250,62 +373,6 @@ fn render_tracing(
         files.insert(root.join("io.keel.tracing-server.plist"), format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>io.keel.tracing-server</string>\n<key>ProgramArguments</key><array>\n{argv}</array>\n<key>EnvironmentVariables</key><dict>\n{environment}</dict>\n<key>WorkingDirectory</key><string>{}</string>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n</dict></plist>\n", xml(directory)
         ));
-    }
-    if tracing.bind_mode == TracingBindMode::TailnetOnly {
-        let ingest_port = tracing.redactor_port.unwrap_or(port);
-        files.insert(root.join("tailscale-serve.sh"), format!("tailscale serve --yes --service=svc:mlflow-ingest --https=443 http://127.0.0.1:{ingest_port}\ntailscale serve --yes --service=svc:mlflow-ui --https=443 http://127.0.0.1:{port}\n"));
-        files.insert(root.join("tailnet-acl-snippet.hujson"), "// Merge these generic roles into your tailnet policy.\n{\n  \"autoApprovers\": {\"services\": {\"svc:mlflow-ingest\": [\"tag:tracing-server\"], \"svc:mlflow-ui\": [\"tag:tracing-server\"]}},\n  \"grants\": [\n    {\"src\": [\"tag:trace-exporter\"], \"dst\": [\"svc:mlflow-ingest\"], \"ip\": [\"tcp:443\"]},\n    {\"src\": [\"tag:trace-viewer\"], \"dst\": [\"svc:mlflow-ui\"], \"ip\": [\"tcp:443\"]}\n  ]\n}\n".into());
-    }
-    if let Some(redactor_port) = tracing.redactor_port {
-        render_redactor(
-            files,
-            &root,
-            host.profile,
-            redactor_port,
-            &format!("http://127.0.0.1:{port}"),
-            experiment_id,
-        );
-    }
-    for source in &tracing.export_from {
-        let target = if let Some(redactor_port) = tracing.redactor_port {
-            format!("http://127.0.0.1:{redactor_port}")
-        } else {
-            tracing
-                .ingest_url
-                .clone()
-                .unwrap_or_else(|| endpoint.clone())
-        };
-        let upstream = tracing.ingest_url.as_deref().unwrap_or(&endpoint);
-        let headers = if matches!(tracing.engine, TracingEngine::Mlflow) {
-            format!("OTEL_EXPORTER_OTLP_TRACES_HEADERS=x-mlflow-experiment-id={experiment_id}\n")
-        } else {
-            String::new()
-        };
-        let source_root = rendered.join(source);
-        files.insert(
-            source_root.join("tracing-exporter.env"),
-            format!(
-                "OTEL_EXPORTER_OTLP_ENDPOINT={target}\nOTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf\n{headers}OTEL_EXPORTER_OTLP_TIMEOUT={}\nKEEL_OTEL_CONNECT_TIMEOUT_MS={}\nKEEL_OTEL_SPOOL_DIR=${{HOME}}/.keel/spool/traces\nKEEL_OTEL_SPOOL_MAX_MB={}\nKEEL_OTEL_ON_UNREACHABLE=spool-then-drop\n",
-                tracing.export_timeout_ms, tracing.export_timeout_ms, tracing.spool_max_mb
-            ),
-        );
-        let claude = serde_json::json!({"env": {"MLFLOW_CLAUDE_TRACING_ENABLED": "true", "MLFLOW_TRACKING_URI": target, "MLFLOW_EXPERIMENT_ID": experiment_id}, "_note": "Omit MLFLOW_EXPERIMENT_NAME against an OTLP-only redacting ingress."});
-        files.insert(
-            source_root.join("claude-settings-patch.json"),
-            format!("{}\n", serde_json::to_string_pretty(&claude)?),
-        );
-        files.insert(source_root.join("codex-otel-snippet.toml"), format!("[otel]\nexporter = \"none\"\nmetrics_exporter = \"none\"\nlog_user_prompt = false\n\n[otel.trace_exporter.otlp-http]\nendpoint = \"{target}/v1/traces\"\nprotocol = \"binary\"\nheaders = {{ \"x-mlflow-experiment-id\" = \"{experiment_id}\" }}\n"));
-        if let Some(redactor_port) = tracing.redactor_port {
-            let source_host = &fleet.hosts[source];
-            render_redactor(
-                files,
-                &source_root,
-                source_host.profile,
-                redactor_port,
-                upstream,
-                experiment_id,
-            );
-        }
     }
     Ok(())
 }

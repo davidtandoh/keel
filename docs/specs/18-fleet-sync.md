@@ -1,6 +1,8 @@
 # 18 · Check fleet sync after a merge or update
 
-Approved for manual comparison only under ADR-0019.
+Status — Implemented
+
+ADR-0019 covers manual comparison only.
 On 2026-12-13 the owner replied “Approve the read-only comparison”.
 Only offline comparison of supplied evidence is in scope. Remote refresh,
 automated reconciliation and all mutations remain proposed.

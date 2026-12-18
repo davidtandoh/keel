@@ -3,8 +3,9 @@ mod audit;
 mod cli;
 pub use cli::{Command, Transition};
 
-use crate::benchmark::{canonical, fingerprint, label, verified_case};
+use crate::benchmark::{canonical, fingerprint, label, verified_case, verified_suite};
 use crate::dispatch::sha256;
+use crate::experiment::runner::verified_ablation;
 use crate::experiment::{MAX_SAFE_INTEGER, digest, spend_ceiling};
 use crate::local_file::{
     display_metadata, open_single_link, read_single_link, reject_secrets, secret_field,
@@ -158,7 +159,12 @@ impl Proposal {
             args.criterion.qualifies(baseline[0], challenger[0]),
             "case does not qualify"
         );
-        let raw = read(&args.location.config, CONFIG_BYTES)?;
+        Self::bind(evidence, change, &args.location.config)
+    }
+
+    /// Bind verified evidence and a change to the exact prior config bytes.
+    fn bind(evidence: Evidence, change: Change, config_path: &Path) -> Result<Self> {
+        let raw = read(config_path, CONFIG_BYTES)?;
         let prior: Value = parse(&raw)?;
         let key = Self::key(&prior, &change, &evidence)?;
         // H0 binds both canonical JSON and exact bytes for byte-for-byte rollback.
@@ -225,31 +231,258 @@ fn propose(args: &cli::Propose) -> Result<Value> {
         Ok(proposal) => proposal,
         Err(reason) => return Ok(json!({"status":"withheld", "reason":reason.to_string()})),
     };
-    let store = Store::open(&args.location)?;
+    record_proposal(&proposal, &args.location, args.write.apply)
+}
+
+fn record_proposal(proposal: &Proposal, location: &cli::Location, apply: bool) -> Result<Value> {
+    let store = Store::open(location)?;
     let id = fingerprint(&proposal.key)?;
-    let path = store.record(&id)?;
-    let bytes = canonical(&proposal)?;
-    ensure!(bytes.len() <= RECORD_BYTES, "oversized proposal");
-    let status = if let Some(stored) = existing_record(&path)? {
-        ensure!(stored == bytes, "proposal conflict");
-        "deduplicated"
-    } else if args.write.apply {
-        managed_fs::create_private_directory(&store.dir)?;
-        let mut file = input::open_regular(
-            &path,
-            OpenOptions::new().write(true).create_new(true).mode(0o600),
-            true,
-        )?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        "created"
-    } else {
-        "preview"
-    };
+    let status = store_record(
+        &store.dir,
+        &store.record(&id)?,
+        &canonical(proposal)?,
+        apply,
+    )?;
     Ok(
         json!({"status":status, "id":id, "key":proposal.key, "case":proposal.evidence.case,
             "max_microdollars_per_attempt":proposal.change.max_microdollars_per_attempt,
             "target":fingerprint(&proposal.change.target)?}),
+    )
+}
+
+/// Create a content-addressed record once. Never replace a stored one.
+fn store_record(dir: &Path, path: &Path, bytes: &[u8], apply: bool) -> Result<&'static str> {
+    ensure!(bytes.len() <= RECORD_BYTES, "oversized proposal");
+    if let Some(stored) = existing_record(path)? {
+        ensure!(stored == bytes, "proposal conflict");
+        return Ok("deduplicated");
+    }
+    if !apply {
+        return Ok("preview");
+    }
+    managed_fs::create_private_directory(dir)?;
+    let mut file = input::open_regular(
+        path,
+        OpenOptions::new().write(true).create_new(true).mode(0o600),
+        true,
+    )?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok("created")
+}
+
+/// What the operator wants to propose after reading a scored experiment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExperimentDecision {
+    Retire,
+    Keep,
+}
+
+/// Scored files. Counts are always recomputed and never taken from the caller.
+///
+/// A suite's baseline is the arm without the component and its challenger is
+/// the arm with it, like the `off` and `on` arms of an ablation case.
+#[derive(Clone, Copy, Debug)]
+pub enum ExperimentEvidence<'a> {
+    Suite {
+        suite_path: &'a Path,
+        results_path: &'a Path,
+    },
+    Case {
+        case_path: &'a Path,
+        score_path: &'a Path,
+    },
+}
+
+/// Accepted and planned counts without and with the component.
+struct Lift {
+    cases: Vec<(String, [usize; 2], [usize; 2])>,
+    score_sha256: String,
+    baseline_sha256: String,
+    ceiling: u64,
+    command: &'static str,
+}
+
+impl Lift {
+    fn verify(
+        evidence: ExperimentEvidence<'_>,
+        decision: ExperimentDecision,
+        component: &str,
+        l0_lines_saved: usize,
+    ) -> Result<Self> {
+        match evidence {
+            ExperimentEvidence::Suite {
+                suite_path,
+                results_path,
+            } => {
+                let suite = verified_suite(
+                    &read(suite_path, CONFIG_BYTES)?,
+                    &read(results_path, RESULTS_BYTES)?,
+                )?;
+                ensure!(
+                    suite.components.is_empty() || suite.components.contains(component),
+                    "suite does not cover this component"
+                );
+                Ok(Self {
+                    cases: suite.cases,
+                    score_sha256: suite.score_sha256,
+                    baseline_sha256: suite.baseline_sha256,
+                    ceiling: suite.ceiling,
+                    command: "keel benchmark score --suite suite.json --results results.json --json",
+                })
+            }
+            ExperimentEvidence::Case {
+                case_path,
+                score_path,
+            } => {
+                let case = verified_ablation(
+                    &read(case_path, CONFIG_BYTES)?,
+                    &read(score_path, RESULTS_BYTES)?,
+                )?;
+                ensure!(
+                    case.component == component,
+                    "case does not vary this component"
+                );
+                ensure!(
+                    decision == ExperimentDecision::Keep
+                        || case.l0_lines_saved.is_none_or(|n| n == l0_lines_saved),
+                    "L0 line count does not match the case"
+                );
+                Ok(Self {
+                    cases: vec![(case.component, case.off, case.on)],
+                    score_sha256: case.score_sha256,
+                    baseline_sha256: case.component_sha256,
+                    ceiling: case.ceiling,
+                    command: "keel experiment run --case case.json --dry-run --json",
+                })
+            }
+        }
+    }
+
+    fn totals(&self) -> ([usize; 2], [usize; 2]) {
+        self.cases
+            .iter()
+            .fold(([0; 2], [0; 2]), |(a, b), (_, off, on)| {
+                ([a[0] + off[0], a[1] + off[1]], [b[0] + on[0], b[1] + on[1]])
+            })
+    }
+}
+
+/// Drop a component's key, list entry or `{"id": ...}` item from a config.
+fn without_component(value: &Value, id: &str) -> Value {
+    match value {
+        Value::Object(fields) => fields
+            .iter()
+            .filter(|(key, _)| key.as_str() != id)
+            .map(|(key, value)| (key.clone(), without_component(value, id)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        Value::Array(items) => items
+            .iter()
+            .filter(|item| item.as_str() != Some(id) && item["id"].as_str() != Some(id))
+            .map(|item| without_component(item, id))
+            .collect(),
+        other => other.clone(),
+    }
+}
+
+/// Propose retiring or keeping a component from scored evidence (Spec 41).
+///
+/// Nothing is retired here. Without `apply` the proposal is only previewed, and
+/// with it one pending record is stored for the owner's review. A retirement
+/// with a config becomes a Spec 19 change that still needs a grant to apply.
+/// Evidence that does not support the proposal returns a `withheld` receipt.
+pub fn create_experiment_proposal(
+    store_dir: &Path,
+    config_path: Option<&Path>,
+    decision: ExperimentDecision,
+    component_id: &str,
+    evidence: ExperimentEvidence<'_>,
+    l0_lines_saved: usize,
+    apply: bool,
+) -> Result<Value> {
+    ensure!(label(component_id), "invalid component identifier");
+    let withheld = |reason: String| Ok(json!({"status":"withheld", "reason":reason}));
+    let lift = match Lift::verify(evidence, decision, component_id, l0_lines_saved) {
+        Ok(lift) => lift,
+        Err(reason) => return withheld(reason.to_string()),
+    };
+    let (off, on) = lift.totals();
+    let retire = decision == ExperimentDecision::Retire;
+    if retire && on[0] > off[0] && l0_lines_saved == 0 {
+        return withheld("component improved the pass rate and saves no startup lines".into());
+    }
+    if let (true, Some(config)) = (retire, config_path) {
+        let proposal = match spec19_retirement(&lift, component_id, config) {
+            Ok(proposal) => proposal,
+            Err(reason) => return withheld(reason.to_string()),
+        };
+        let location = cli::Location {
+            store: store_dir.into(),
+            config: config.into(),
+            json: true,
+        };
+        return record_proposal(&proposal, &location, apply);
+    }
+    let action = if retire { "retire" } else { "keep" };
+    let summary = format!(
+        "{} {component_id}: {}/{} passed without it, {}/{} with it, {l0_lines_saved} startup lines saved if removed",
+        if retire { "Retire" } else { "Keep" },
+        off[0],
+        off[1],
+        on[0],
+        on[1]
+    );
+    let mut record = json!({
+        "version": 1, "origin": "benchmark", "risk_tier": "review", "status": "pending",
+        "decision": action, "case": component_id, "summary": summary,
+        "affected_items": [component_id], "l0_lines_saved": l0_lines_saved,
+        "max_microdollars_per_attempt": lift.ceiling,
+        "baseline_sha256": lift.baseline_sha256,
+        "change_sha256": fingerprint(&json!({"component": component_id, "decision": action}))?,
+        "evidence_digest": lift.score_sha256,
+        "decision_history": [],
+        // Commands that reproduce the evidence. Spec 19 approval needs a config.
+        "cli_commands": {"status": lift.command},
+    });
+    let id = fingerprint(&record)?;
+    record["id"] = json!(id);
+    record["proposal_hash"] = json!(id);
+    let dir = managed_fs::absolute(store_dir).map_err(|_| anyhow::anyhow!("invalid store path"))?;
+    managed_fs::directory(&dir).map_err(|_| anyhow::anyhow!("unsafe proposal store"))?;
+    let path = dir.join(format!("{id}.json"));
+    let status = store_record(&dir, &path, &canonical(&record)?, apply)?;
+    Ok(json!({"status": status, "id": id, "proposal_hash": id, "proposal": record}))
+}
+
+fn spec19_retirement(lift: &Lift, component: &str, config_path: &Path) -> Result<Proposal> {
+    // Prefer the case named after the component, then any case it regressed.
+    let (case, off, on) = lift
+        .cases
+        .iter()
+        .find(|(id, _, _)| id == component)
+        .or_else(|| {
+            lift.cases
+                .iter()
+                .find(|(_, off, on)| cli::Criterion::Regression.qualifies(off[0], on[0]))
+        })
+        .or_else(|| lift.cases.first())
+        .ok_or_else(|| anyhow::anyhow!("missing scored case"))?;
+    let prior: Value = parse(&read(config_path, CONFIG_BYTES)?)?;
+    Proposal::bind(
+        Evidence {
+            epoch: 1,
+            case: case.clone(),
+            score_sha256: lift.score_sha256.clone(),
+            baseline: *off,
+            challenger: *on,
+        },
+        Change {
+            case: case.clone(),
+            max_microdollars_per_attempt: lift.ceiling.min(DEFAULT_CAP),
+            target: without_component(&prior, component),
+        },
+        config_path,
     )
 }
 

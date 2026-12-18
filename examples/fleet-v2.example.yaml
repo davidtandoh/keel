@@ -35,7 +35,7 @@ schedules:
     kind: watch-resources
     cron: "*/10 * * * *"
     thresholds: {max_swap_mb: 1024, min_free_disk_gb: 20, max_orphan_proc_age_min: 30}
-    on_breach: {safe_cleanup: false, notify_target: firstmate-inbox}
+    on_breach: {safe_cleanup: false, notify_target: coordinator-inbox}
   - id: inspect-weekly
     host: all
     kind: inspect-clean
@@ -70,12 +70,12 @@ knowledge:
   retrieval_policy: explicit-tool
   max_preload_tokens: 1500
 glass: {adapter: omnigent}
-front_door: {adapter: grok-bot, enabled: false}
+front_door: {adapter: external-relay, enabled: false}
 voice:
   enabled: false
   provider: openai-realtime
   transport: keel-ui-webrtc
-  coordinator_bridge: firstmate-inbox
+  coordinator_bridge: coordinator-inbox
   tier2_policy: visual-confirm
 secrets: {provider: keychain}
 previews: {adapter: tailscale-serve, enabled: false}

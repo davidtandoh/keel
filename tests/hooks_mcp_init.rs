@@ -320,16 +320,48 @@ esac
             "keel_proposals",
             "keel_sessions_list",
             "keel_sessions_search",
-            "keel_sessions_read"
+            "keel_sessions_read",
+            "keel_fleet_sync_plan",
+            "keel_projects",
+            "keel_skills",
+            "keel_traces_list",
+            "keel_traces_show",
+            "keel_health_summary",
+            "keel_propose_decision",
+            "keel_propose_method_update",
+            "keel_action_catalog",
+            "keel_action_plan",
+            "keel_action_apply"
         ]
     );
     let advisor = &list["result"]["tools"][4];
     assert_eq!(advisor["annotations"]["readOnlyHint"], true);
     for tool in list["result"]["tools"].as_array().unwrap() {
-        assert_eq!(
-            tool["annotations"],
-            json!({"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false})
-        );
+        let name = tool["name"].as_str().unwrap();
+        let expected_annotations = match name {
+            "keel_propose_decision" | "keel_propose_method_update" | "keel_action_plan" => json!({
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false
+            }),
+            "keel_action_apply" => json!({
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false
+            }),
+            "keel_action_catalog" => json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true
+            }),
+            _ => json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }),
+        };
+        assert_eq!(tool["annotations"], expected_annotations, "{name}");
     }
     assert_eq!(
         advisor["inputSchema"]["properties"]["local_only"]["type"],
@@ -353,8 +385,8 @@ esac
         (14, "keel_doctor", json!({})),
         (15, "keel_inspect", json!({})),
         (16, "keel_housekeep", json!({})),
-        (17, "keel_workers", json!({})),
-        (18, "keel_workers", json!({"host": "x"})),
+        (17, "keel_workers", json!({"limit": 10})),
+        (18, "keel_workers", json!({"apply": true})),
         (19, "keel_proposals", json!({})),
         (20, "keel_proposals", json!({"apply": true})),
     ] {
@@ -431,6 +463,7 @@ esac
     )
     .unwrap();
     assert!(workers["total_workers"].is_number());
+    assert!(workers["lifecycle_counts"].is_object());
     assert!(workers["workers"].is_array());
     assert_eq!(responses[15]["error"]["code"], -32602);
     let proposals: Value = serde_json::from_str(

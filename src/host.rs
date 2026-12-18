@@ -1,30 +1,48 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::net::IpAddr;
-use std::process::ExitCode;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 
-use crate::managed_fs;
-use crate::probe;
-use crate::schema::{self, Capability, Connection, Host, Profile};
-use crate::{ConfigOptions, ProbeResult, exit, gib, json, terminal};
+use crate::{ProbeResult, exit, gib, jobs, json, managed_fs, probe, process, sessions, terminal};
+use keel::discover::{
+    self, AuthHelp, DiscoveredHost, DiscoveryReport, HostKeyOffer, ProbeReport, SshProbeStatus,
+    TailscalePeerHealth,
+};
+use keel::schema::{self, Capability, Connection, Host, Profile};
+
+const DISCOVER_SECONDS: u64 = 5;
+const PROBE_SSH_SECONDS: u64 = 8;
+
+#[derive(Args, Clone)]
+pub struct HostConfigOptions {
+    /// Fleet YAML path (default: ~/.config/keel/fleet.yaml).
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
 
 #[derive(Subcommand)]
 pub enum HostCommand {
     /// List the declared hosts and their fleet roles.
-    List(ConfigOptions),
+    List(HostConfigOptions),
+    /// Discover Tailscale peers and direct ~/.ssh/config aliases ready to onboard.
+    Discover(HostConfigOptions),
     /// Read hardware metrics from one declared host or the whole fleet.
     Probe {
         #[command(flatten)]
-        options: ConfigOptions,
+        options: HostConfigOptions,
+        /// Probe only the named host ID.
         #[arg(long)]
         host: Option<String>,
     },
-    /// Preview a new host entry or save it with --apply.
+    /// Preview adding a discovered peer or explicit host entry, or save with --apply.
     Add(AddOptions),
     /// Preview SSH and manifest setup for an unprivileged worker.
     Onboard(OnboardOptions),
@@ -33,15 +51,22 @@ pub enum HostCommand {
 #[derive(Args)]
 pub struct AddOptions {
     #[command(flatten)]
-    options: ConfigOptions,
+    options: HostConfigOptions,
+    /// Discovered peer name, SSH alias, or user@host destination.
+    target: Option<String>,
+    /// Host ID override when adding explicitly.
     #[arg(long)]
-    id: String,
+    id: Option<String>,
+    /// Host profile (laptop, station, or linux-worker).
     #[arg(long)]
-    profile: String,
+    profile: Option<String>,
+    /// SSH alias or user@host destination.
     #[arg(long, allow_hyphen_values = true)]
     ssh: Option<String>,
+    /// Declared host capability (repeatable).
     #[arg(long)]
     capability: Vec<String>,
+    /// Write the updated fleet YAML to disk instead of only previewing.
     #[arg(long)]
     apply: bool,
 }
@@ -55,29 +80,40 @@ enum RemoteProfile {
 #[derive(Args)]
 pub struct OnboardOptions {
     #[command(flatten)]
-    options: ConfigOptions,
+    options: HostConfigOptions,
+    /// Unique host identifier to add or update.
     #[arg(long)]
     id: String,
+    /// Target host profile (station or linux-worker).
     #[arg(long)]
     profile: RemoteProfile,
+    /// Non-root SSH username on the target machine.
     #[arg(long)]
     user: String,
+    /// Tailscale IP, .ts.net FQDN, or short tailnet hostname.
     #[arg(long)]
     host: String,
+    /// Optional local SSH alias (defaults to host ID).
     #[arg(long)]
     ssh_alias: Option<String>,
+    /// Configure this host as the primary tracing store.
     #[arg(long)]
     set_tracing_primary: bool,
+    /// Add this host to tracing.export_from.
     #[arg(long)]
     export_traces: bool,
+    /// Save manifest updates (with backup) instead of dry-run preview.
     #[arg(long, conflicts_with = "dry_run")]
     apply: bool,
+    /// Explicitly preview manifest updates without writing.
     #[arg(long)]
     dry_run: bool,
 }
 
 #[derive(Serialize)]
 struct Entry<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tailscale_health: Option<&'a TailscalePeerHealth>,
     id: &'a str,
     profile: Profile,
     connection: String,
@@ -87,6 +123,8 @@ struct Entry<'a> {
 
 #[derive(Serialize)]
 struct Report<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tailscale_health: Option<&'a TailscalePeerHealth>,
     id: &'a str,
     connection: String,
     reachable: bool,
@@ -97,7 +135,9 @@ struct Report<'a> {
 impl HostCommand {
     pub fn json_requested(&self) -> bool {
         match self {
-            Self::List(options) | Self::Probe { options, .. } => options.json,
+            Self::List(options) | Self::Discover(options) | Self::Probe { options, .. } => {
+                options.json
+            }
             Self::Add(args) => args.options.json,
             Self::Onboard(args) => args.options.json,
         }
@@ -106,12 +146,389 @@ impl HostCommand {
     pub fn run(self, out: &mut impl Write) -> Result<ExitCode> {
         match self {
             Self::List(options) => list(options, out)?,
+            Self::Discover(options) => discover_cmd(options, out)?,
             Self::Probe { options, host } => return probe(options, host.as_deref(), out),
             Self::Add(args) => add(args, out)?,
             Self::Onboard(args) => onboard(args, out)?,
         }
         Ok(ExitCode::SUCCESS)
     }
+}
+
+fn current_username() -> String {
+    if let Some(user) = std::env::var_os("USER")
+        .and_then(|value| value.into_string().ok())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty() && value != "root")
+    {
+        return user;
+    }
+    if let Ok(bytes) = process::bounded_output(Command::new("/usr/bin/id").arg("-un"), 2)
+        && let Ok(text) = String::from_utf8(bytes)
+    {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && trimmed != "root" {
+            return trimmed.to_owned();
+        }
+    }
+    "operator".to_owned()
+}
+
+/// Discover Tailscale peers and direct `~/.ssh/config` aliases cleanly without probing network hosts.
+pub(crate) fn discover_local(fleet: Option<&schema::Fleet>) -> DiscoveryReport {
+    let user = current_username();
+    let mut report = local_candidates(&user);
+    let (checked, aliases) = ssh_candidates(&user);
+    report.ssh_config_checked = checked;
+    report.candidates = discover::merge_discovered(report.candidates, aliases, fleet);
+    report
+}
+
+fn local_candidates(default_user: &str) -> DiscoveryReport {
+    let mut notes = Vec::new();
+    let mut tailscale_available = false;
+    let mut tailscale_hosts = Vec::new();
+
+    if let Some(tailscale) = probe::local_executable("tailscale") {
+        let mut command = Command::new(tailscale);
+        command.args(["status", "--json"]);
+        match process::bounded_output_with_stderr(&mut command, DISCOVER_SECONDS) {
+            Ok((status, stdout, _stderr)) if status.success() => {
+                match serde_json::from_slice::<serde_json::Value>(&stdout) {
+                    Ok(value) if value["BackendState"] == "Running" => {
+                        tailscale_available = true;
+                        match discover::tailscale_peers(
+                            &value,
+                            default_user,
+                            std::time::SystemTime::now(),
+                        ) {
+                            Ok(hosts) => tailscale_hosts = hosts,
+                            Err(error) => {
+                                notes.push(format!("tailscale status parse failed: {error}"));
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        notes.push(
+                            "Tailscale is installed but not signed in (`tailscale up`).".into(),
+                        );
+                    }
+                    Err(error) => {
+                        notes.push(format!("Tailscale status output was unreadable: {error}"));
+                    }
+                }
+            }
+            Ok((_, _, stderr)) => {
+                let err = String::from_utf8_lossy(&stderr).trim().to_owned();
+                notes.push(if err.is_empty() {
+                    "Tailscale did not report active tailnet peers.".to_owned()
+                } else {
+                    format!("Tailscale unavailable: {}", terminal(&jobs::redact(&err)))
+                });
+            }
+            Err(error) => {
+                notes.push(format!("Tailscale check failed: {error}"));
+            }
+        }
+    }
+
+    DiscoveryReport {
+        tailscale_available,
+        ssh_config_checked: false,
+        candidates: tailscale_hosts,
+        notes,
+    }
+}
+
+fn ssh_candidates(default_user: &str) -> (bool, Vec<DiscoveredHost>) {
+    let mut ssh_config_checked = false;
+    let mut ssh_hosts = Vec::new();
+    if let Ok(home) = sessions::home() {
+        let ssh_config = home.join(".ssh/config");
+        if let Ok(Some(_)) = managed_fs::regular_file_without_links(&ssh_config) {
+            ssh_config_checked = true;
+            if let Ok(bytes) =
+                managed_fs::read_prefix(&ssh_config, discover::MAX_SSH_CONFIG_BYTES + 1)
+                && bytes.len() <= discover::MAX_SSH_CONFIG_BYTES
+                && let Ok(text) = String::from_utf8(bytes)
+            {
+                ssh_hosts = discover::parse_ssh_config(&text, default_user);
+            }
+        }
+    }
+
+    (ssh_config_checked, ssh_hosts)
+}
+
+fn destination<'a>(identity: &'a str, aliases: &'a [DiscoveredHost]) -> (&'a str, Option<&'a str>) {
+    let dest = identity.rsplit('@').next().unwrap_or(identity);
+    match aliases
+        .iter()
+        .find(|entry| entry.label.eq_ignore_ascii_case(dest))
+    {
+        Some(entry) => (&entry.host, entry.host_key_alias.as_deref()),
+        None => (dest, None),
+    }
+}
+
+pub(crate) type PeerHealth = BTreeMap<String, TailscalePeerHealth>;
+
+pub(crate) fn peer_health(fleet: &schema::Fleet) -> PeerHealth {
+    if !fleet
+        .hosts
+        .values()
+        .any(|host| matches!(host.connection, Connection::Ssh { .. }))
+    {
+        return PeerHealth::new();
+    }
+    let peers = local_candidates("operator").candidates;
+    let (_, aliases) = ssh_candidates("operator");
+    fleet
+        .hosts
+        .iter()
+        .filter_map(|(id, host)| {
+            let Connection::Ssh { identity } = &host.connection else {
+                return None;
+            };
+            let (dest, _) = destination(identity, &aliases);
+            let index = discover::matching_peer(&peers, dest)?;
+            Some((id.clone(), peers[index].tailscale_health.clone()?))
+        })
+        .collect()
+}
+
+fn read_local_pubkey() -> Option<String> {
+    let home = sessions::home().ok()?;
+    for name in ["id_ed25519.pub", "id_rsa.pub"] {
+        let path = home.join(".ssh").join(name);
+        if matches!(managed_fs::regular_file_without_links(&path), Ok(Some(_)))
+            && let Ok(bytes) = managed_fs::read_prefix(&path, 4096)
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            let trimmed = text.trim();
+            if !trimmed.is_empty()
+                && !trimmed.chars().any(char::is_control)
+                && trimmed.starts_with("ssh-")
+            {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn scan_host_keys(host: &str, coordinated: bool) -> Result<Vec<HostKeyOffer>> {
+    ensure!(
+        schema::valid_ssh(host) && !host.contains('@'),
+        "invalid SSH host for keyscan"
+    );
+    let Some(scanner) = probe::local_executable("ssh-keyscan") else {
+        return Ok(Vec::new());
+    };
+    let mut scan = Command::new(scanner);
+    let types = if coordinated {
+        "ed25519,ecdsa,rsa"
+    } else {
+        "ed25519"
+    };
+    scan.args(["-T", "5", "-t", types, host]);
+    // Some scanners return partial results with a nonzero exit status.
+    // Any key returned is evidence and must be checked.
+    let (_, stdout, _) = process::bounded_output_with_stderr(&mut scan, 7)?;
+    let text = String::from_utf8(stdout).context("ssh-keyscan output must be UTF-8")?;
+    let mut offers = Vec::new();
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let (name, key) = line
+            .split_once(char::is_whitespace)
+            .context("malformed host key scan")?;
+        ensure!(
+            name.eq_ignore_ascii_case(host),
+            "unexpected keyscan destination"
+        );
+        let offer =
+            discover::host_key_offer(host, key.trim()).context("invalid scanned host key")?;
+        ensure!(
+            offers.len() < discover::MAX_HOST_KEYS,
+            "too many scanned host keys"
+        );
+        offers.push(offer);
+    }
+    Ok(offers)
+}
+
+fn auth_help_for_user(identity: &str) -> AuthHelp {
+    let pubkey = read_local_pubkey();
+    let authorized_keys_command = pubkey.as_deref().map(|key| {
+        format!(
+            "mkdir -p -m 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && grep -Fqx -- {word} ~/.ssh/authorized_keys || printf '%s\\n' {word} >> ~/.ssh/authorized_keys",
+            word = process::shell_word(key)
+        )
+    });
+    let _ = identity;
+    AuthHelp {
+        tailscale_ssh_command: "sudo tailscale set --ssh".to_owned(),
+        authorized_keys_command,
+        has_local_pubkey: pubkey.is_some(),
+    }
+}
+
+fn ssh_probe(identity: &str) -> Result<(ProbeReport, Option<String>)> {
+    let mut command =
+        keel::ssh::ssh_command(identity, 5, "LC_ALL=C sh -c 'uname -s; uname -m; id -un'")?;
+    let (status, stdout, stderr) =
+        process::bounded_output_with_stderr(&mut command, PROBE_SSH_SECONDS)?;
+    let text = String::from_utf8_lossy(&stdout);
+    let mut lines = text.lines().map(str::trim);
+    let mut field = || {
+        lines
+            .next()
+            .filter(|s| status.success() && !s.is_empty())
+            .map(str::to_owned)
+    };
+    let diagnostic = String::from_utf8_lossy(&stderr);
+    let kind = if status.success() {
+        SshProbeStatus::Ok
+    } else {
+        discover::classify_ssh_failure(&diagnostic)
+    };
+    let summary = match kind {
+        SshProbeStatus::Ok => "SSH connection succeeded",
+        SshProbeStatus::UnknownHostKey => "Verify the host fingerprint before pinning",
+        SshProbeStatus::HostKeyChanged => {
+            "Remote SSH host key changed. Verify the replacement before confirming rotation."
+        }
+        SshProbeStatus::AuthDenied => "SSH reached the host, but key authentication failed",
+        SshProbeStatus::Unreachable => "SSH could not connect to the target host",
+    };
+    // Extract before escaping newlines or truncating the display diagnostic.
+    let fingerprint = matches!(
+        kind,
+        SshProbeStatus::HostKeyChanged | SshProbeStatus::UnknownHostKey
+    )
+    .then(|| discover::extract_ssh_keygen_fingerprint(&diagnostic))
+    .flatten();
+    let report = ProbeReport {
+        status: kind,
+        summary: summary.into(),
+        remote_os: field(),
+        remote_arch: field(),
+        remote_user: field(),
+        host_key: None,
+        tailscale_health: None,
+        auth_help: (kind == SshProbeStatus::AuthDenied).then(|| auth_help_for_user(identity)),
+        diagnostic: if status.success() {
+            String::new()
+        } else {
+            terminal(&jobs::redact(diagnostic.trim()))
+                .chars()
+                .take(512)
+                .collect()
+        },
+    };
+    Ok((report, fingerprint))
+}
+
+/// Resolve the destination from the SSH identity. A display name supplied
+/// by the client may only refer to the same peer. Repeat this check at confirm.
+pub(crate) fn probe_candidate(
+    identity: &str,
+    requested: Option<&str>,
+) -> Result<(ProbeReport, Option<String>)> {
+    ensure!(schema::valid_ssh(identity), "invalid SSH destination");
+    let peers = local_candidates("operator").candidates;
+    let (_, aliases) = ssh_candidates("operator");
+    let name = identity.rsplit('@').next().unwrap_or(identity);
+    let (host, alias) = destination(identity, &aliases);
+    let index = discover::matching_peer(&peers, host);
+    ensure!(
+        discover::valid_tailnet_host(name)
+            || index.is_some()
+            || aliases.iter().any(|entry| {
+                entry.supported
+                    && (entry.host.eq_ignore_ascii_case(name)
+                        || entry.label.eq_ignore_ascii_case(name))
+            }),
+        "target must be a discovered candidate, tailnet IP, or .ts.net host"
+    );
+    if let Some(requested) = requested {
+        ensure!(
+            host.eq_ignore_ascii_case(requested)
+                || name.eq_ignore_ascii_case(requested)
+                || index.is_some() && discover::matching_peer(&peers, requested) == index,
+            "probe host does not match SSH destination"
+        );
+    }
+    let peer = index.map(|i| &peers[i]);
+    let keys = peer.map_or(&[][..], |p| p.ssh_host_keys.as_slice());
+    let coordinated = discover::parse_coordination_ssh_keys(host, keys);
+    let path =
+        keel::ssh::keel_known_hosts_path()?.context("unable to resolve Keel known_hosts path")?;
+    // Reject linked paths before even passing the configuration to OpenSSH.
+    managed_fs::regular_file(&managed_fs::absolute(&path)?)?;
+    let (mut report, reported) = ssh_probe(identity)?;
+    report.tailscale_health = peer.and_then(|p| p.tailscale_health.clone());
+    if coordinated.is_none()
+        && !matches!(
+            report.status,
+            SshProbeStatus::UnknownHostKey | SshProbeStatus::HostKeyChanged
+        )
+    {
+        return Ok((report, None));
+    }
+    let scanned = scan_host_keys(host, coordinated.is_some());
+    let mut offer = if let Some(mut offer) = coordinated {
+        let live = scanned?;
+        let advertised: BTreeSet<_> = keys
+            .iter()
+            .filter_map(|key| discover::host_key_offer(host, key).map(|o| o.fingerprint))
+            .collect();
+        let differing = live
+            .iter()
+            .map(|key| key.fingerprint.as_str())
+            .chain(reported.as_deref())
+            .find(|fp| !advertised.contains(*fp));
+        if let Some(other) = differing {
+            offer.conflict_detected = true;
+            offer.previous_fingerprint = Some(other.to_owned());
+            offer.note = Some(format!(
+                "Live SSH key {other} differs from Tailscale coordination. OpenSSH and Tailscale SSH may use different keys. Confirm only to pin the coordination key."
+            ));
+        } else if live.is_empty() && reported.is_none() {
+            offer.note = Some(
+                "No live key was available for comparison. The key comes from Tailscale coordination.".into()
+            );
+        }
+        offer
+    } else {
+        match scanned.and_then(|keys| keys.into_iter().next().context("no ED25519 host key")) {
+            Ok(offer) => offer,
+            Err(error) => {
+                report.summary = format!("{} Keyscan failed: {error}", report.summary);
+                return Ok((report, None));
+            }
+        }
+    };
+    offer.key_line = discover::with_host_key_alias(&offer.key_line, alias)?;
+    let digest = discover::review_known_host(&path, &mut offer)?;
+    if report.status == SshProbeStatus::HostKeyChanged && !offer.conflict_detected {
+        offer.rotation_detected = true;
+    }
+    if offer.rotation_detected || offer.conflict_detected {
+        report.status = SshProbeStatus::HostKeyChanged;
+        report.summary = if offer.conflict_detected {
+            offer.note.clone().unwrap_or_default()
+        } else {
+            "SSH host key changed. Verify the replacement and explicitly confirm rotation.".into()
+        };
+    } else if offer.source.is_some() && report.status == SshProbeStatus::UnknownHostKey {
+        report.summary = "Tailscale coordination supplied the unpinned SSH host key.".into();
+    }
+    report.host_key = Some(offer);
+    Ok((report, Some(digest)))
 }
 
 fn connection(host: &Host) -> String {
@@ -121,8 +538,10 @@ fn connection(host: &Host) -> String {
     }
 }
 
-fn list(options: ConfigOptions, out: &mut impl Write) -> Result<()> {
-    let fleet = schema::load(&options.config)?;
+fn list(options: HostConfigOptions, out: &mut impl Write) -> Result<()> {
+    let config = crate::resolve_existing_config(options.config.as_deref())?;
+    let fleet = schema::load(&config)?;
+    let health = options.json.then(|| peer_health(&fleet));
     let mut entries = Vec::new();
     for (id, host) in &fleet.hosts {
         let mut roles = Vec::new();
@@ -143,6 +562,7 @@ fn list(options: ConfigOptions, out: &mut impl Write) -> Result<()> {
             }
         }
         entries.push(Entry {
+            tailscale_health: health.as_ref().and_then(|h| h.get(id)),
             id,
             profile: host.profile,
             connection: connection(host),
@@ -170,11 +590,63 @@ fn list(options: ConfigOptions, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-fn probe(options: ConfigOptions, selected: Option<&str>, out: &mut impl Write) -> Result<ExitCode> {
-    let fleet = schema::load(&options.config)?;
-    if let Some(id) = selected {
-        ensure!(fleet.hosts.contains_key(id), "unknown host {id}");
+fn discover_cmd(options: HostConfigOptions, out: &mut impl Write) -> Result<()> {
+    let existing = match options.config.as_deref() {
+        Some(path) => Some(schema::load(path)?),
+        None => crate::discover_config()?
+            .as_deref()
+            .map(schema::load)
+            .transpose()?,
+    };
+    let report = discover_local(existing.as_ref());
+    if options.json {
+        return json(out, &report);
     }
+    if report.candidates.is_empty() {
+        writeln!(out, "No Tailscale peers or SSH config aliases found.")?;
+    } else {
+        writeln!(out, "ID\tADDRESS\tOS\tSOURCE\tSTATUS")?;
+        for item in &report.candidates {
+            let status = if item.in_fleet {
+                "in fleet"
+            } else if !item.supported {
+                item.unsupported_reason.as_deref().unwrap_or("unsupported")
+            } else if item.online {
+                "ready to test"
+            } else {
+                "offline"
+            };
+            writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}",
+                terminal(&item.id),
+                terminal(&item.suggested_identity),
+                terminal(&item.os),
+                terminal(&item.source),
+                terminal(status),
+            )?;
+        }
+    }
+    for note in &report.notes {
+        writeln!(out, "note: {}", terminal(note))?;
+    }
+    Ok(())
+}
+
+fn probe(
+    options: HostConfigOptions,
+    selected: Option<&str>,
+    out: &mut impl Write,
+) -> Result<ExitCode> {
+    let config = crate::resolve_existing_config(options.config.as_deref())?;
+    let fleet = schema::load(&config)?;
+    if let Some(id) = selected {
+        ensure!(
+            fleet.hosts.contains_key(id),
+            "unknown host '{id}' — run keel host list"
+        );
+    }
+    let health = options.json.then(|| peer_health(&fleet));
     let mut reports = Vec::new();
     for (id, host) in &fleet.hosts {
         if selected.is_some_and(|selected| selected != id) {
@@ -182,6 +654,7 @@ fn probe(options: ConfigOptions, selected: Option<&str>, out: &mut impl Write) -
         }
         let probe = probe::probe_host(&host.connection);
         reports.push(Report {
+            tailscale_health: health.as_ref().and_then(|h| h.get(id)),
             id,
             connection: connection(host),
             reachable: probe.is_ok(),
@@ -231,89 +704,176 @@ fn value<T: for<'de> Deserialize<'de>>(input: String) -> Result<T> {
     Ok(serde_yaml_ng::from_value(Value::String(input))?)
 }
 
-fn add(args: AddOptions, out: &mut impl Write) -> Result<()> {
-    let config = managed_fs::absolute(&args.options.config)?;
-    let parent = config
-        .parent()
-        .context("fleet config has no parent directory")?;
-    let _lock = args
-        .apply
-        .then(|| managed_fs::lock_directory(parent, false))
-        .transpose()?;
-    managed_fs::regular_file(&config)?
-        .with_context(|| format!("fleet config does not exist: {}", config.display()))?;
-    let (fleet, original) = schema::load_with_source(&config)?;
-    ensure!(
-        !fleet.hosts.contains_key(&args.id),
-        "host {} already exists",
-        args.id
-    );
-
-    #[derive(Serialize)]
-    struct NewHost {
-        profile: Profile,
-        connection: Connection,
-        capabilities: BTreeSet<Capability>,
-    }
-
-    let host = NewHost {
-        profile: value(args.profile).context("invalid host profile")?,
-        connection: args
-            .ssh
-            .map_or(Connection::Local {}, |identity| Connection::Ssh {
-                identity,
-            }),
-        capabilities: args
-            .capability
-            .into_iter()
-            .map(|capability| value(capability).context("invalid host capability"))
-            .collect::<Result<_>>()?,
-    };
-    let mut document: Value = serde_yaml_ng::from_str(&original)?;
-    let hosts = document
-        .get_mut("hosts")
-        .and_then(Value::as_mapping_mut)
-        .context("fleet config has no hosts mapping")?;
-    hosts.insert(
-        Value::String(args.id.clone()),
-        serde_yaml_ng::to_value(host)?,
-    );
-    let yaml = serde_yaml_ng::to_string(&document)?;
-    schema::parse(&yaml).context("updated fleet config is invalid")?;
-    let backup = if args.apply {
+fn write_added_yaml(
+    config: &std::path::Path,
+    yaml: &str,
+    id: &str,
+    apply: bool,
+    json_out: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    let config = managed_fs::absolute(config)?;
+    let backup = if apply {
+        let parent = config
+            .parent()
+            .context("fleet config has no parent directory")?;
+        managed_fs::create_private_directory(parent)?;
+        let _lock = managed_fs::lock_directory(parent, false)?;
         managed_fs::write_with_backup(&config, yaml.as_bytes(), schema::MAX_CONFIG_BYTES)?
     } else {
         None
     };
-    if args.options.json {
+    if json_out {
         json(
             out,
             &serde_json::json!({
-                "applied": args.apply, "backup": backup, "config": config, "id": args.id, "yaml": yaml
+                "applied": apply, "backup": backup, "config": config, "id": id, "yaml": yaml
             }),
         )?;
-    } else if let Some(backup) = backup {
-        writeln!(
-            out,
-            "Added {}. Backup written to {}",
-            args.id,
-            terminal(&backup.display().to_string())
-        )?;
+    } else if apply {
+        if let Some(backup) = backup {
+            writeln!(
+                out,
+                "Added {}. Updated {} (backup at {}).",
+                terminal(id),
+                terminal(&config.display().to_string()),
+                terminal(&backup.display().to_string())
+            )?;
+        } else {
+            writeln!(
+                out,
+                "Added {}. Saved {}.",
+                terminal(id),
+                terminal(&config.display().to_string())
+            )?;
+        }
     } else {
         out.write_all(yaml.as_bytes())?;
     }
     Ok(())
 }
 
-fn valid_tailnet_host(host: &str) -> bool {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return probe::tailnet_address(ip);
+fn add(args: AddOptions, out: &mut impl Write) -> Result<()> {
+    let capabilities = args
+        .capability
+        .into_iter()
+        .map(|cap| value::<Capability>(cap).context("invalid host capability"))
+        .collect::<Result<Vec<_>>>()?;
+
+    if let Some(target) = args.target {
+        let config = crate::resolve_target_config(args.options.config.as_deref())?;
+        let existing_source = if managed_fs::regular_file(&config)?.is_some() {
+            Some(schema::load_with_source(&config)?)
+        } else {
+            None
+        };
+        let fleet = existing_source.as_ref().map(|(fleet, _)| fleet);
+        let discovery = discover_local(fleet);
+        let matched = discovery.candidates.iter().find(|item| {
+            item.id.eq_ignore_ascii_case(&target)
+                || item.label.eq_ignore_ascii_case(&target)
+                || item.host.eq_ignore_ascii_case(&target)
+                || item.suggested_identity == target
+                || item
+                    .dns_name
+                    .as_deref()
+                    .is_some_and(|dns| dns.eq_ignore_ascii_case(&target))
+        });
+
+        let (id, profile, identity) = if let Some(candidate) = matched {
+            ensure!(
+                candidate.supported,
+                "cannot add '{}': {}",
+                candidate.label,
+                candidate
+                    .unsupported_reason
+                    .as_deref()
+                    .unwrap_or("unsupported target")
+            );
+            (
+                args.id.unwrap_or_else(|| candidate.id.clone()),
+                match args.profile {
+                    Some(p) => value(p).context("invalid host profile")?,
+                    None => candidate.suggested_profile,
+                },
+                args.ssh
+                    .unwrap_or_else(|| candidate.suggested_identity.clone()),
+            )
+        } else {
+            let user = current_username();
+            let raw_host = target.rsplit('@').next().unwrap_or(&target);
+            let id = args.id.unwrap_or_else(|| discover::sanitize_id(raw_host));
+            let identity = args.ssh.unwrap_or_else(|| {
+                if target.contains('@') {
+                    target.clone()
+                } else {
+                    format!("{user}@{target}")
+                }
+            });
+            let profile = match args.profile {
+                Some(p) => value(p).context("invalid host profile")?,
+                None => Profile::LinuxWorker,
+            };
+            (id, profile, identity)
+        };
+
+        let existing_yaml = existing_source.as_ref().map(|(_, src)| src.as_str());
+        let yaml =
+            discover::render_fleet_addition(existing_yaml, &id, profile, &identity, &capabilities)?;
+        return write_added_yaml(&config, &yaml, &id, args.apply, args.options.json, out);
     }
-    let host = host.to_ascii_lowercase();
-    if host.contains('.') && !host.ends_with(".ts.net") {
-        return false;
+
+    let id = args.id.context(
+        "pass a discovered target (`keel host add <peer>`) or explicit `--id`, `--profile`",
+    )?;
+    let profile_str = args
+        .profile
+        .context("pass `--profile` (laptop, station, linux-worker) or a discovered target")?;
+    let profile: Profile = value(profile_str).context("invalid host profile")?;
+    let config = crate::resolve_target_config(args.options.config.as_deref())?;
+    let existing_yaml = if managed_fs::regular_file(&config)?.is_some() {
+        Some(schema::load_with_source(&config)?.1)
+    } else if args.options.config.is_some() {
+        bail!("fleet config does not exist: {}", config.display());
+    } else {
+        None
+    };
+
+    if let Some(original) = existing_yaml {
+        let (fleet, mut document) = schema::parse_document(&original)?;
+        ensure!(!fleet.hosts.contains_key(&id), "host {id} already exists");
+
+        #[derive(Serialize)]
+        struct NewHost {
+            profile: Profile,
+            connection: Connection,
+            capabilities: BTreeSet<Capability>,
+        }
+
+        let host = NewHost {
+            profile,
+            connection: args
+                .ssh
+                .map_or(Connection::Local {}, |identity| Connection::Ssh {
+                    identity,
+                }),
+            capabilities: capabilities.into_iter().collect(),
+        };
+        let hosts = document
+            .get_mut("hosts")
+            .and_then(Value::as_mapping_mut)
+            .context("fleet config has no hosts mapping")?;
+        hosts.insert(Value::String(id.clone()), serde_yaml_ng::to_value(host)?);
+        let yaml = serde_yaml_ng::to_string(&document)?;
+        schema::parse(&yaml).context("updated fleet config is invalid")?;
+        return write_added_yaml(&config, &yaml, &id, args.apply, args.options.json, out);
     }
-    host.len() <= 253 && host.split('.').all(schema::valid_id)
+
+    let identity = args
+        .ssh
+        .context("initializing a new config requires --ssh <user@host>")?;
+    let yaml = discover::render_fleet_addition(None, &id, profile, &identity, &capabilities)?;
+    write_added_yaml(&config, &yaml, &id, args.apply, args.options.json, out)
 }
 
 fn onboard(args: OnboardOptions, out: &mut impl Write) -> Result<()> {
@@ -341,11 +901,13 @@ fn onboard(args: OnboardOptions, out: &mut impl Write) -> Result<()> {
     );
     let hostname = &args.host;
     ensure!(
-        valid_tailnet_host(hostname),
+        discover::valid_tailnet_host(hostname),
         "host must be a Tailscale IP, .ts.net name or short tailnet DNS name"
     );
 
-    let config = managed_fs::absolute(&args.options.config)?;
+    let config = managed_fs::absolute(&crate::resolve_existing_config(
+        args.options.config.as_deref(),
+    )?)?;
     let parent = config
         .parent()
         .context("fleet config has no parent directory")?;

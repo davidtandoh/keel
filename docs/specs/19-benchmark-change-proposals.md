@@ -1,12 +1,13 @@
 # 19 · Benchmark-driven change proposals
 
-Status — accepted by owner on 2026-12-14.
+Status — Implemented
+
+The owner accepted this change on 2026-12-14.
 ADR-0020 covers an
 offline lifecycle that turns verified [Spec 14](14-model-benchmarks.md)
 regressions into cost-bounded, prior-hash-bound, reversible configuration
-proposals. Owner acceptance and `scripts/check_keel_records.py --before 19`
-clear Spec 19 / ADR-0020 under [Spec 08](08-design-records.md) for offline
-isolated target implementation.
+proposals. The original approval under [Spec 08](08-design-records.md)
+covered offline, isolated targets.
 
 ```text
 Verified Spec 14 scorecard ─▶ Cost-bounded proposal ─▶ Owner decision log

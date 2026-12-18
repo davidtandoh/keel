@@ -11,15 +11,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::Skill;
-use crate::managed_fs::{absolute, bounded_entries, open_regular, regular_file};
-use crate::schema::AgentHarness;
+use crate::managed_fs::{absolute, bounded_entries, directory, open_regular, regular_file};
+use crate::schema::{AgentHarness, Connection, Fleet};
 use crate::utc::{DAY_SECONDS, format_timestamp, timestamp};
 
 const TAIL_BYTES: usize = 2 * 1024 * 1024;
 const TRACE_FILES: usize = 16;
 const EVENT_BYTES: usize = 64 * 1024;
 const SESSION_FILES: usize = 100;
-const ANTIGRAVITY_SESSIONS: usize = 16;
+pub(crate) const ANTIGRAVITY_SESSIONS: usize = 64;
+const MAX_ALT_PROFILES: usize = 16;
+const SSH_TELEMETRY_TIMEOUT_SECS: u64 = 4;
+const MAX_REMOTE_TELEMETRY_HOSTS: usize = 9;
 const LEGACY_TRANSCRIPT: &str = ".system_generated/logs/transcript.jsonl";
 const SESSION_BYTES: usize = 512 * 1024;
 const SESSION_HEAD_BYTES: usize = 256 * 1024;
@@ -28,6 +31,31 @@ const SKILLS_PER_EVENT: usize = 8;
 
 type EventTime = (i64, u32);
 
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct TelemetryCoverage {
+    pub hosts_sampled: usize,
+    pub hosts_total: usize,
+    pub hosts_missing: Vec<String>,
+    pub sessions_scanned: usize,
+    pub antigravity_limit: usize,
+    pub is_partial: bool,
+    pub summary: String,
+}
+
+pub(super) struct LocalCollectReport {
+    pub sources: BTreeSet<&'static str>,
+    pub sessions_scanned: usize,
+    pub hit_cap: bool,
+}
+
+pub(super) struct RemoteCollection {
+    pub snapshots: Vec<HostTelemetry>,
+    pub hosts_total: usize,
+    pub hosts_sampled: usize,
+    pub hosts_missing: Vec<String>,
+    pub any_truncated: bool,
+}
+
 #[derive(Serialize)]
 pub(super) struct Metrics {
     pub(super) invocations_7d: u64,
@@ -35,9 +63,10 @@ pub(super) struct Metrics {
     pub(super) invocations_total: u64,
     last_invoked_utc: Option<String>,
     harnesses: BTreeSet<&'static str>,
-    friction_count: u64,
-    review_flags: BTreeSet<&'static str>,
+    pub(super) friction_count: u64,
+    pub(super) review_flags: BTreeSet<&'static str>,
     pub(super) health_status: &'static str,
+    pub(super) coverage_status: &'static str,
     #[serde(skip)]
     latest: Option<(i64, u32)>,
     #[serde(skip)]
@@ -61,6 +90,7 @@ impl Default for Metrics {
             friction_count: 0,
             review_flags: BTreeSet::new(),
             health_status: "unobserved",
+            coverage_status: "not_seen_in_sample",
             latest: None,
             events: Vec::new(),
             capture: false,
@@ -130,6 +160,38 @@ impl Metrics {
             "unobserved"
         };
     }
+
+    pub(super) fn update_coverage_status(&mut self, is_partial: bool) {
+        self.coverage_status = skill_health_with_coverage(
+            self.invocations_total,
+            self.invocations_30d,
+            self.friction_count,
+            !self.review_flags.is_empty(),
+            is_partial,
+        );
+    }
+
+    pub(super) fn apply_merged(&mut self, usage: &SkillUsage, observed: bool) {
+        self.invocations_7d = self.invocations_7d.max(usage.invocations_7d);
+        self.invocations_30d = self.invocations_30d.max(usage.invocations_window);
+        self.invocations_total = self.invocations_total.max(usage.invocations_total);
+        if let Some(last) = &usage.last_utc {
+            match &self.last_invoked_utc {
+                Some(existing) if existing.as_str() >= last.as_str() => {}
+                _ => self.last_invoked_utc = Some(last.clone()),
+            }
+        }
+        self.friction_count = self.friction_count.max(usage.friction_count);
+        for item in &usage.harnesses {
+            if let Some(known) = harness(item) {
+                self.harnesses.insert(known);
+            }
+        }
+        if usage.review_needed {
+            self.review_flags.insert("backpass_review");
+        }
+        self.finish(observed);
+    }
 }
 
 #[derive(Deserialize)]
@@ -184,6 +246,7 @@ fn harness(value: &str) -> Option<&'static str> {
         "codex" => Some("codex"),
         "gemini" => Some("gemini"),
         "kiro" => Some("kiro"),
+        "cursor" => Some("cursor"),
         "antigravity" => Some("antigravity"),
         _ => None,
     }
@@ -425,7 +488,7 @@ fn tool_skills<'a>(
     };
     match call["name"].as_str() {
         Some("Skill") => arguments["skill"].as_str().into_iter().for_each(add),
-        Some("Read" | "read_file" | "view_file") => {
+        Some("Read" | "read_file" | "view_file" | "readFile" | "fs_read") => {
             for field in ["file_path", "path", "Path", "AbsolutePath"] {
                 if let Some(path) = arguments[field].as_str() {
                     let path = display_argument(path);
@@ -739,7 +802,7 @@ fn read_report(bytes: &[u8], skills: &mut BTreeMap<String, Skill>) {
     }
 }
 
-fn read_traces(path: &Path, skills: &mut BTreeMap<String, Skill>, now: i64) -> bool {
+fn read_traces(path: &Path, skills: &mut BTreeMap<String, Skill>, now: i64) -> (bool, usize) {
     let paths = if path
         .extension()
         .is_some_and(|extension| extension == "jsonl" || extension == "json")
@@ -765,11 +828,13 @@ fn read_traces(path: &Path, skills: &mut BTreeMap<String, Skill>, now: i64) -> b
     };
     let mut sessions = HashSet::new();
     let mut observed = false;
+    let mut files_read = 0usize;
     for path in paths {
         let Some(bytes) = tail(&path, TAIL_BYTES) else {
             continue;
         };
         observed = true;
+        files_read += 1;
         if path
             .extension()
             .is_some_and(|extension| extension == "json")
@@ -779,16 +844,70 @@ fn read_traces(path: &Path, skills: &mut BTreeMap<String, Skill>, now: i64) -> b
             read_receipts(&bytes, skills, now, &mut sessions);
         }
     }
-    observed
+    (observed, files_read)
 }
 
-pub(super) fn collect(
+fn discover_alternate_profiles(home: &Path) -> Vec<(AgentHarness, PathBuf)> {
+    let Ok(entries) = bounded_entries(home, 512) else {
+        return Vec::new();
+    };
+    let mut discovered = Vec::new();
+    for entry in entries {
+        if discovered.len() >= MAX_ALT_PROFILES {
+            break;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_dir() || kind.is_symlink() {
+            continue;
+        }
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let harness = if name.starts_with(".claude-") || name.starts_with(".claude_") {
+            Some(AgentHarness::Claude)
+        } else if name.starts_with(".codex-") || name.starts_with(".codex_") {
+            Some(AgentHarness::Codex)
+        } else {
+            None
+        };
+        if let Some(harness) = harness {
+            let path = entry.path();
+            if directory(&path).ok().flatten().is_some() {
+                discovered.push((harness, path));
+            }
+        }
+    }
+    discovered
+}
+
+fn env_profile_dir(var: &str) -> Option<PathBuf> {
+    let raw = std::env::var_os(var).filter(|value| !value.is_empty())?;
+    let path = PathBuf::from(raw);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return None;
+    }
+    let abs = absolute(&path).ok()?;
+    directory(&abs).ok().flatten().map(|_| abs)
+}
+
+pub(super) fn collect_with_report(
     home: Option<&Path>,
     profiles: &[(AgentHarness, PathBuf)],
     traces: Option<&Path>,
     skills: &mut BTreeMap<String, Skill>,
-) -> BTreeSet<&'static str> {
+) -> LocalCollectReport {
     let mut sources = BTreeSet::new();
+    let mut sessions_scanned = 0usize;
+    let mut hit_cap = false;
+    let alternates = home.map(discover_alternate_profiles).unwrap_or_default();
+    let env_claude = env_profile_dir("CLAUDE_CONFIG_DIR");
+    let env_codex = env_profile_dir("CODEX_HOME");
     if let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH)
         && let Ok(now) = i64::try_from(now.as_secs())
     {
@@ -810,34 +929,52 @@ pub(super) fn collect(
                 &[("sessions", 3)][..],
             ),
         ] {
-            let roots: BTreeSet<_> =
-                home.map(|home| home.join(default))
-                    .into_iter()
-                    .chain(profiles.iter().filter_map(|(kind, path)| {
-                        (*kind == profile_harness).then_some(path.clone())
-                    }))
-                    .collect();
+            let env_root = match profile_harness {
+                AgentHarness::Claude => env_claude.as_ref(),
+                AgentHarness::Codex => env_codex.as_ref(),
+            };
+            let roots: BTreeSet<_> = home
+                .map(|home| home.join(default))
+                .into_iter()
+                .chain(env_root.cloned())
+                .chain(
+                    profiles
+                        .iter()
+                        .chain(alternates.iter())
+                        .filter_map(|(kind, path)| {
+                            (*kind == profile_harness).then_some(path.clone())
+                        }),
+                )
+                .collect();
             let mut candidates = Vec::new();
             for root in roots {
                 if read_history(&root.join("history.jsonl"), harness, skills, now) {
                     sources.insert(history_source);
+                    sessions_scanned += 1;
                 }
-                for &(directory, depth) in directories {
+                for &(directory_name, depth) in directories {
                     let mut entries_left = SESSION_ENTRIES;
                     session_candidates(
-                        &root.join(directory),
+                        &root.join(directory_name),
                         depth,
                         false,
                         &mut entries_left,
                         &mut candidates,
                     );
+                    if entries_left == 0 {
+                        hit_cap = true;
+                    }
                 }
-                candidates.sort_unstable();
+            }
+            candidates.sort_unstable();
+            if candidates.len() > SESSION_FILES {
+                hit_cap = true;
                 candidates.truncate(SESSION_FILES);
             }
             for (Reverse(modified), path) in candidates {
                 if read_session(&path, modified, harness, skills, now) {
                     sources.insert(session_source);
+                    sessions_scanned += 1;
                 }
             }
         }
@@ -851,21 +988,194 @@ pub(super) fn collect(
                 &mut entries_left,
                 &mut candidates,
             );
+            if entries_left == 0 {
+                hit_cap = true;
+            }
             candidates.sort_unstable();
+            if candidates.len() > ANTIGRAVITY_SESSIONS {
+                hit_cap = true;
+            }
             for (Reverse(modified), path) in candidates.into_iter().take(ANTIGRAVITY_SESSIONS) {
                 if read_session(&path, modified, "antigravity", skills, now) {
                     sources.insert("antigravity_sessions");
+                    sessions_scanned += 1;
+                }
+            }
+            for (harness_name, history_source, session_source, dirs) in [
+                (
+                    "kiro",
+                    "kiro_history",
+                    "kiro_sessions",
+                    &[".kiro/sessions", ".kiro/spec-sessions", ".kiro/logs"][..],
+                ),
+                (
+                    "cursor",
+                    "cursor_history",
+                    "cursor_sessions",
+                    &[".cursor/projects"][..],
+                ),
+            ] {
+                let root_dir = match harness_name {
+                    "kiro" => ".kiro",
+                    _ => ".cursor",
+                };
+                if read_history(
+                    &home.join(root_dir).join("history.jsonl"),
+                    harness_name,
+                    skills,
+                    now,
+                ) {
+                    sources.insert(history_source);
+                    sessions_scanned += 1;
+                }
+                let mut extra_candidates = Vec::new();
+                for rel in dirs {
+                    let mut entries_left = SESSION_ENTRIES;
+                    session_candidates(
+                        &home.join(rel),
+                        3,
+                        false,
+                        &mut entries_left,
+                        &mut extra_candidates,
+                    );
+                    if entries_left == 0 {
+                        hit_cap = true;
+                    }
+                }
+                extra_candidates.sort_unstable();
+                if extra_candidates.len() > SESSION_FILES {
+                    hit_cap = true;
+                    extra_candidates.truncate(SESSION_FILES);
+                }
+                for (Reverse(modified), path) in extra_candidates {
+                    if read_session(&path, modified, harness_name, skills, now) {
+                        sources.insert(session_source);
+                        sessions_scanned += 1;
+                    }
                 }
             }
         }
-        if traces.is_some_and(|traces| read_traces(traces, skills, now)) {
-            sources.insert("backpass");
+        if let Some(traces) = traces {
+            let (observed, trace_files) = read_traces(traces, skills, now);
+            if observed {
+                sources.insert("backpass");
+                sessions_scanned += trace_files;
+            }
         }
     }
     for skill in skills.values_mut() {
         skill.metrics.finish(!sources.is_empty());
     }
-    sources
+    LocalCollectReport {
+        sources,
+        sessions_scanned,
+        hit_cap,
+    }
+}
+
+pub(super) fn collect_remote_hosts(
+    fleet: Option<&Fleet>,
+    include_remote: bool,
+) -> RemoteCollection {
+    let Some(fleet) = fleet else {
+        return RemoteCollection {
+            snapshots: Vec::new(),
+            hosts_total: 1,
+            hosts_sampled: 1,
+            hosts_missing: Vec::new(),
+            any_truncated: false,
+        };
+    };
+    let hosts_total = fleet.hosts.len().max(1);
+    let ssh_hosts: Vec<(&str, &str)> = fleet
+        .hosts
+        .iter()
+        .filter_map(|(id, host)| match &host.connection {
+            Connection::Ssh { identity } => Some((id.as_str(), identity.as_str())),
+            Connection::Local {} => None,
+        })
+        .collect();
+    if !include_remote || ssh_hosts.is_empty() {
+        return RemoteCollection {
+            snapshots: Vec::new(),
+            hosts_total,
+            hosts_sampled: 1,
+            hosts_missing: ssh_hosts.into_iter().map(|(id, _)| id.to_owned()).collect(),
+            any_truncated: false,
+        };
+    }
+    let sampled_targets = ssh_hosts.len().min(MAX_REMOTE_TELEMETRY_HOSTS);
+    let mut hosts_missing: Vec<String> = ssh_hosts[sampled_targets..]
+        .iter()
+        .map(|(id, _)| (*id).to_owned())
+        .collect();
+    let results: Vec<(String, anyhow::Result<HostTelemetry>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = ssh_hosts[..sampled_targets]
+            .iter()
+            .map(|&(id, identity)| {
+                scope.spawn(move || {
+                    let result = (|| -> anyhow::Result<HostTelemetry> {
+                        let mut command = keel::ssh::ssh_command(
+                            identity,
+                            SSH_TELEMETRY_TIMEOUT_SECS,
+                            "keel method telemetry --json",
+                        )?;
+                        let bytes = crate::process::bounded_output(
+                            &mut command,
+                            SSH_TELEMETRY_TIMEOUT_SECS,
+                        )?;
+                        let mut snapshot = HostTelemetry::from_json(&bytes)?;
+                        snapshot.host = id.to_owned();
+                        Ok(snapshot)
+                    })();
+                    (id.to_owned(), result)
+                })
+            })
+            .collect();
+        let mut results = Vec::with_capacity(handles.len());
+        for handle in handles {
+            if let Ok(item) = handle.join() {
+                results.push(item);
+            }
+        }
+        results
+    });
+    let mut snapshots = Vec::new();
+    let mut any_truncated = false;
+    for (id, result) in results {
+        match result {
+            Ok(snapshot) => {
+                any_truncated |= snapshot.truncated;
+                snapshots.push(snapshot);
+            }
+            Err(_) => hosts_missing.push(id),
+        }
+    }
+    hosts_missing.sort();
+    let hosts_sampled = 1 + snapshots.len();
+    RemoteCollection {
+        snapshots,
+        hosts_total,
+        hosts_sampled,
+        hosts_missing,
+        any_truncated,
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Retained for existing telemetry unit tests and backward-compatible callers"
+    )
+)]
+pub(super) fn collect(
+    home: Option<&Path>,
+    profiles: &[(AgentHarness, PathBuf)],
+    traces: Option<&Path>,
+    skills: &mut BTreeMap<String, Skill>,
+) -> BTreeSet<&'static str> {
+    collect_with_report(home, profiles, traces, skills).sources
 }
 
 /// Default policy for the new fleet-wide telemetry entrypoints.
@@ -923,6 +1233,7 @@ pub struct SkillUsage {
     pub friction_count: u64,
     pub review_needed: bool,
     pub health_status: &'static str,
+    pub coverage_status: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -931,6 +1242,7 @@ pub struct MergedTelemetry {
     pub stale_hosts: Vec<String>,
     pub incomplete_hosts: Vec<String>,
     pub dormant_after_days: u32,
+    pub is_partial: bool,
 }
 
 pub fn skill_health(total: u64, window: u64, friction: u64, open_backpass: bool) -> &'static str {
@@ -940,6 +1252,26 @@ pub fn skill_health(total: u64, window: u64, friction: u64, open_backpass: bool)
         "active"
     } else if total > 0 {
         "dormant"
+    } else {
+        "unused"
+    }
+}
+
+pub fn skill_health_with_coverage(
+    total: u64,
+    window: u64,
+    friction: u64,
+    open_backpass: bool,
+    is_partial: bool,
+) -> &'static str {
+    if friction > 0 || open_backpass {
+        "review_needed"
+    } else if window > 0 {
+        "active"
+    } else if total > 0 {
+        "dormant"
+    } else if is_partial {
+        "not_seen_in_sample"
     } else {
         "unused"
     }
@@ -955,10 +1287,6 @@ fn valid_label(label: &str) -> bool {
 }
 
 impl HostTelemetry {
-    #[expect(
-        dead_code,
-        reason = "Cross-host telemetry ingestion will use the snapshot decoder"
-    )]
     pub fn from_json(bytes: &[u8]) -> anyhow::Result<Self> {
         anyhow::ensure!(
             bytes.len() <= MAX_HOST_BYTES,
@@ -1147,6 +1475,7 @@ pub fn merge_host_telemetry(
             }
         }
     }
+    let is_partial = !stale_hosts.is_empty() || !incomplete_hosts.is_empty();
     for usage in skills.values_mut() {
         usage.health_status = skill_health(
             usage.invocations_total,
@@ -1154,17 +1483,25 @@ pub fn merge_host_telemetry(
             usage.friction_count,
             usage.review_needed,
         );
+        usage.coverage_status = skill_health_with_coverage(
+            usage.invocations_total,
+            usage.invocations_window,
+            usage.friction_count,
+            usage.review_needed,
+            is_partial,
+        );
     }
     Ok(MergedTelemetry {
         skills,
         stale_hosts: stale_hosts.into_iter().collect(),
         incomplete_hosts: incomplete_hosts.into_iter().collect(),
         dormant_after_days,
+        is_partial,
     })
 }
 
-pub(super) fn snapshot(
-    summary: &super::MethodSummary,
+pub(super) fn snapshot_skills<'a>(
+    skills: impl IntoIterator<Item = &'a Skill>,
     dormant_after_days: u32,
 ) -> anyhow::Result<HostTelemetry> {
     let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
@@ -1179,7 +1516,7 @@ pub(super) fn snapshot(
         reviews: Vec::new(),
         truncated: false,
     };
-    for skill in &summary.skills {
+    for skill in skills {
         if !valid_label(&skill.name) || result.skills.len() == MAX_HOST_SKILLS {
             result.truncated = true;
             continue;
@@ -1217,6 +1554,15 @@ pub(super) fn snapshot(
     Ok(result)
 }
 
+pub(super) fn snapshot(
+    summary: &super::MethodSummary,
+    dormant_after_days: u32,
+) -> anyhow::Result<HostTelemetry> {
+    let mut snap = snapshot_skills(&summary.skills, dormant_after_days)?;
+    snap.truncated |= summary.telemetry_coverage.is_partial;
+    Ok(snap)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1248,6 +1594,9 @@ mod tests {
                         description: None,
                         sources: BTreeSet::new(),
                         triggers: BTreeSet::new(),
+                        scope: "global",
+                        origin: "custom",
+                        project: None,
                         metrics: Metrics::default(),
                     },
                 )
@@ -1296,6 +1645,9 @@ mod tests {
                 description: None,
                 sources: BTreeSet::new(),
                 triggers: BTreeSet::new(),
+                scope: "global",
+                origin: "custom",
+                project: None,
                 metrics: Metrics::default(),
             },
         )]);
@@ -1318,6 +1670,9 @@ mod tests {
                 description: None,
                 sources: BTreeSet::new(),
                 triggers: BTreeSet::new(),
+                scope: "global",
+                origin: "custom",
+                project: None,
                 metrics: Metrics::default(),
             },
         )]);

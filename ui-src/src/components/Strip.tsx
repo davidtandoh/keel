@@ -2,8 +2,14 @@
 // 42px top bar. Counts and alert dots appear only when something is active.
 import { useEffect, type ReactNode } from "react";
 import { plural } from "../format";
-import { workerState } from "../model";
-import { priorities, providers, tracingState } from "../console/model";
+import { serverMode, workerState } from "../model";
+import {
+  dispatchState,
+  extraDecisionMcpProposals,
+  priorities,
+  providers,
+  tracingState,
+} from "../console/model";
 import {
   ciStates,
   decisionItems,
@@ -15,16 +21,18 @@ import {
   openMode,
   openProvider,
   openTriage,
-  openWaiting,
   governorTones,
 } from "../console/inspectors";
 import {
   RAIL_SECTIONS,
   useConsole,
   VIEWS,
+  visibleViews,
   type ViewId,
 } from "../console/store";
 import { scopedWorkers } from "../views/Workers";
+import { BrandMark } from "./BrandMark";
+import { DomainIcon } from "./icons";
 
 /** The network checks that make the rail show a red dot when they fail. */
 const CORE_NETWORK_KEYS = [
@@ -39,7 +47,7 @@ const CORE_NETWORK_KEYS = [
 const STALE_AFTER_S = 180;
 
 type IconName =
-  ViewId | "waiting" | "schedules" | "ci" | "jobs" | "advisor" | "system";
+  ViewId | "schedules" | "ci" | "jobs" | "advisor" | "system" | "more";
 
 const ICONS: Record<IconName, ReactNode> = {
   overview: (
@@ -50,12 +58,13 @@ const ICONS: Record<IconName, ReactNode> = {
       <rect x="9" y="9" width="5" height="5" rx="1" />
     </>
   ),
-  waiting: (
+  decisions: (
     <>
       <circle cx="8" cy="8" r="6" />
       <path d="M8 4.8V8l2.2 1.4" />
     </>
   ),
+  more: <path d="M3.5 8h.01M8 8h.01M12.5 8h.01" />,
   floor: (
     <>
       <path d="M8 2 14 5.5 8 9 2 5.5 8 2Z" />
@@ -75,6 +84,12 @@ const ICONS: Record<IconName, ReactNode> = {
       <circle cx="12.5" cy="4" r="1.5" />
       <circle cx="12.5" cy="12" r="1.5" />
       <path d="M5 7.3 11 4.6M5 8.7 11 11.4" />
+    </>
+  ),
+  security: (
+    <>
+      <path d="M8 1.8 13 3.8v4c0 3.1-2.1 5.4-5 6.4-2.9-1-5-3.3-5-6.4v-4L8 1.8Z" />
+      <path d="m5.8 8 1.6 1.6 2.9-3" />
     </>
   ),
   schedules: (
@@ -212,7 +227,7 @@ function NavItem({
   );
 }
 
-/** Red when a core check fails, amber when a receipt is stale, else nothing. */
+/** Red when a core check fails, amber when a measured receipt is stale, else nothing. */
 function networkDot(network: ReturnType<typeof useConsole>["e"]["network"]) {
   const hosts: { data?: { latest?: Record<string, unknown> } }[] =
     Array.isArray(network?.hosts) ? network.hosts : [];
@@ -222,10 +237,8 @@ function networkDot(network: ReturnType<typeof useConsole>["e"]["network"]) {
   let stale = 0;
   for (const host of hosts) {
     const latest = host.data?.latest;
-    if (!latest) {
-      stale += 1;
-      continue;
-    }
+    // Unsampled hosts have not run the network sampler yet; do not alarm the rail.
+    if (!latest) continue;
     if (CORE_NETWORK_KEYS.some((key) => latest[key] === false)) failing += 1;
     const at = latest.timestamp;
     if (typeof at !== "number" || now - at > STALE_AFTER_S || now - at < -60)
@@ -244,6 +257,16 @@ function networkDot(network: ReturnType<typeof useConsole>["e"]["network"]) {
   return null;
 }
 
+/** Red on a critical posture, amber on a warning, else nothing. */
+function securityDot(security: ReturnType<typeof useConsole>["e"]["security"]) {
+  const grade = String(security?.posture?.grade ?? "");
+  if (grade === "critical")
+    return { tone: "bad", label: "Critical security findings" } as const;
+  if (grade === "warning")
+    return { tone: "warn", label: "Security findings to review" } as const;
+  return null;
+}
+
 export function SidebarRail({
   open,
   onClose,
@@ -255,12 +278,14 @@ export function SidebarRail({
   const origin = c.e.shell?.topology?.control_plane?.omnigent_url;
   const meta = c.e.shell?.meta;
   const decisions = decisionItems(c);
+  const extraMcp = extraDecisionMcpProposals(c.e.decisions, decisions);
   const urgent = decisions.filter((d) => d.severity === "urgent").length;
   const warnings = decisions.filter((d) => d.severity === "warning").length;
-  const waiting = urgent + warnings;
-  const active = scopedWorkers(c).filter(
-    (worker) => workerState(worker) !== "Idle",
-  ).length;
+  const waiting = urgent + warnings + extraMcp.length;
+  const active = scopedWorkers(c).filter((worker) => {
+    const s = workerState(worker);
+    return s !== "Idle" && s !== "Stopped" && s !== "Unknown";
+  }).length;
   const ciRed = c.e.ci?.status === "red";
   const net = networkDot(c.e.network);
   const running = (c.e.jobs ?? []).filter(jobLive).length;
@@ -283,8 +308,25 @@ export function SidebarRail({
           }
         : null,
     },
+    decisions: {
+      badge: waiting
+        ? {
+            text: String(waiting),
+            tone: "warn",
+            label: urgent
+              ? `${waiting} waiting on you, ${urgent} urgent`
+              : `${waiting} waiting on you`,
+          }
+        : null,
+    },
     network: { dot: net },
+    security: { dot: securityDot(c.e.security) },
   };
+  const expanded = Boolean(c.expanded);
+  const visible = visibleViews(expanded, c.view, waiting ? ["decisions"] : []);
+  const hidden = VIEWS.length - visible.length;
+  const signals = c.signals ?? [];
+  const suggested = !expanded && signals.length > 0;
 
   useEffect(() => {
     if (!open) return;
@@ -314,7 +356,9 @@ export function SidebarRail({
         icon={id}
         label={VIEWS[index][1]}
         active={c.view === id}
-        title={`${VIEWS[index][1]} (${index + 1})`}
+        title={
+          index < 9 ? `${VIEWS[index][1]} (${index + 1})` : VIEWS[index][1]
+        }
         onClick={() => go(id)}
         {...extra}
       />
@@ -350,54 +394,90 @@ export function SidebarRail({
                 target="_blank"
                 rel="noopener noreferrer"
               >
+                <BrandMark id="omnigent" size={14} className="inline-icon" />
                 Omnigent <span aria-hidden="true">↗</span>
               </a>
             )}
           {meta && (
             <span
               className="rail-rung"
-              title={meta.config_loaded ? `Rung ${meta.rung}` : "No manifest"}
+              title={
+                !meta.config_loaded
+                  ? "No fleet manifest loaded"
+                  : meta.rung === 1
+                    ? "Local laptop manifest"
+                    : meta.rung === 2
+                      ? "Station fleet manifest"
+                      : "Multi-host fleet manifest"
+              }
             >
-              {meta.config_loaded ? `R${meta.rung}` : "R–"}
+              {!meta.config_loaded
+                ? "No config"
+                : meta.rung === 1
+                  ? "Local"
+                  : meta.rung === 2
+                    ? "Station"
+                    : "Fleet"}
             </span>
           )}
         </div>
 
         <div className="rail-scroll">
-          {RAIL_SECTIONS.map((section) => (
-            <section
-              key={section.id}
-              className="rail-group"
-              aria-labelledby={`rail-g-${section.id}`}
+          {RAIL_SECTIONS.map((section) => {
+            const ids = section.views.filter((id) => visible.includes(id));
+            if (!ids.length) return null;
+            return (
+              <section
+                key={section.id}
+                className="rail-group"
+                aria-labelledby={`rail-g-${section.id}`}
+              >
+                <h2 id={`rail-g-${section.id}`} className="rail-label">
+                  {section.label}
+                </h2>
+                <nav className="rail-nav" aria-label={section.label}>
+                  {ids.map((id) => view(id, extras[id]))}
+                </nav>
+              </section>
+            );
+          })}
+          {c.toggleViews && (
+            <button
+              type="button"
+              className="rail-item rail-more"
+              aria-expanded={expanded}
+              title={
+                suggested
+                  ? `Suggested for this fleet: ${signals.join(" · ")}`
+                  : expanded
+                    ? "Return to Overview, Workers, Machines and Tracing"
+                    : "List every workspace"
+              }
+              onClick={c.toggleViews}
             >
-              <h2 id={`rail-g-${section.id}`} className="rail-label">
-                {section.label}
-              </h2>
-              <nav className="rail-nav" aria-label={section.label}>
-                {section.views.map((id) => view(id, extras[id]))}
-              </nav>
-            </section>
-          ))}
+              <Icon name="more" />
+              <span className="rail-text">
+                {expanded ? "Show fewer views" : "Show all views"}
+              </span>
+              {!expanded && hidden > 0 && (
+                <span
+                  className={`rail-count ${suggested ? "warn" : ""}`}
+                  aria-label={
+                    suggested
+                      ? `${hidden} more views, suggested for this fleet`
+                      : `${hidden} more views`
+                  }
+                >
+                  +{hidden}
+                </span>
+              )}
+            </button>
+          )}
         </div>
 
         <div className="rail-foot">
-          {(waiting > 0 || ciRed || running > 0 || recs.length > 0) && (
+          {(ciRed || running > 0 || recs.length > 0) && (
             <nav className="rail-nav" aria-label="Attention">
-              {waiting > 0 && (
-                <NavItem
-                  icon="waiting"
-                  label="Waiting"
-                  title="Open the decision queue"
-                  badge={{
-                    text: String(waiting),
-                    tone: "warn",
-                    label: urgent
-                      ? `${waiting} waiting on you, ${urgent} urgent`
-                      : `${waiting} waiting on you`,
-                  }}
-                  onClick={act(() => openWaiting(c))}
-                />
-              )}
               {ciRed && (
                 <NavItem
                   icon="ci"
@@ -470,7 +550,10 @@ export function SidebarRail({
                 disabled={!governor}
                 onClick={act(() => openGovernor(c))}
               >
-                <span>Governor</span>
+                <span>
+                  <DomainIcon name="cpu" className="inline-icon" />
+                  Governor
+                </span>
                 <b className={governor ? governorTones[governor.state] : ""}>
                   {governor
                     ? governor.state
@@ -487,7 +570,14 @@ export function SidebarRail({
                   title={provider.tip.join(" · ")}
                   onClick={act(() => openProvider(c, provider.id))}
                 >
-                  <span>{provider.label}</span>
+                  <span>
+                    <BrandMark
+                      id={provider.id}
+                      size={14}
+                      className="inline-icon"
+                    />
+                    {provider.label}
+                  </span>
                   <b className={provider.tone}>
                     {provider.percent != null
                       ? `${provider.row.stale || provider.status === "stale" ? "~" : ""}${provider.percent}%`
@@ -495,21 +585,29 @@ export function SidebarRail({
                   </b>
                 </button>
               ))}
-              <button
-                type="button"
-                className="rail-row"
-                onClick={() => go("flows")}
-              >
-                <span>Tracing</span>
-                <b className={tracingTone}>{tracingLabel}</b>
-              </button>
+              {c.e.tracing && (
+                <button
+                  type="button"
+                  className="rail-row"
+                  onClick={() => go("flows")}
+                >
+                  <span>
+                    <DomainIcon name="trace" className="inline-icon" />
+                    Tracing
+                  </span>
+                  <b className={tracingTone}>{tracingLabel}</b>
+                </button>
+              )}
               <button
                 type="button"
                 className="rail-row"
                 title="Console mode"
                 onClick={act(() => openMode(c))}
               >
-                <span>Mode</span>
+                <span>
+                  <DomainIcon name="lock" className="inline-icon" />
+                  Mode
+                </span>
                 <b className={modeTone}>{c.e.session ? mode : "Checking…"}</b>
               </button>
             </div>
@@ -524,14 +622,18 @@ export function SidebarRail({
 export function StopBanner() {
   const c = useConsole();
   const control = c.e.control ?? {};
+  const dispatch = dispatchState(c.e.control);
   const flags = [
-    control.paused && "paused",
-    control.block_new && "block-new",
-    control.revoke_l3 && "L3 revoked",
+    dispatch.status === "paused" &&
+      (control.paused === true || control.pause_dispatch === true
+        ? "dispatch paused"
+        : "new dispatch blocked"),
+    control.revoke_l3 === true && "Autonomous actions revoked",
   ].filter(Boolean);
   if (!flags.length) return null;
   return (
     <div className="stop-alert" role="alert">
+      <DomainIcon name="stop" className="inline-icon" />
       Stop active: {flags.join(" / ")}
     </div>
   );
@@ -550,6 +652,7 @@ export function TopBar({
 }) {
   const c = useConsole();
   const label = VIEWS.find(([id]) => id === c.view)?.[1] ?? "";
+  const mode = serverMode(c.e.session);
   return (
     <header className="topbar">
       <div className="topbar-left">
@@ -594,6 +697,12 @@ export function TopBar({
             {c.unavailable ? ` · ${c.unavailable} unavailable` : ""}
           </span>
         </span>
+        <span
+          className={`pill mode-pill topbar-mode ${mode.tone}`}
+          title={mode.detail}
+        >
+          {mode.label}
+        </span>
       </div>
       <div className="topbar-right">
         {c.e.factories.length > 0 && (
@@ -629,6 +738,7 @@ export function TopBar({
           disabled={busy}
           onClick={() => c.refresh(true)}
         >
+          <DomainIcon name="sync" />
           Refresh
         </button>
         <button

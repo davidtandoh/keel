@@ -9,18 +9,18 @@ changing frontend source; commit both source and production assets.
 ```text
 Fleet API ─► console/store ─► instrument strip + workspace bar
                   │
-                  ├─► six workspaces ─► stage engine (WebGL, canvas, SVG)
+                  ├─► nine workspaces ─► stage engine (WebGL, canvas, SVG)
                   ├─► inspector drawer ─► Plan / Confirm
-                  └─► Operator Dock ─► TerminalSurface ─► session backend
+                  └─► WorkerDock ─► TerminalSurface ─► session backend
 ```
 
 The evidence store feeds shared surfaces. Views load optional details
-through the bounded API client. **Workers → Fleet freshness** reads
+through the bounded API client. **Machines → Fleet freshness** reads
 `GET /api/fleet-freshness` on open and refresh. It shows recorded checks
 across all workers, independent of live roster filters. See the
 [export contract](../docs/specs/09-fleet-freshness.md) for limits.
 
-Studio reads existing API contracts. The dock opens in Watch Mode. Terminal
+Studio reads existing API contracts. The dock opens read-only. Terminal
 input requires local consent and a server `mode_change` grant. Disconnects
 revoke consent. Takeover and handback POSTs require the existing CSRF session.
 A backend without takeover support returns an error and keeps input locked.
@@ -36,6 +36,8 @@ endpoint. Continuous backend transcript/PTY production belongs to the session
 backend slice.
 
 ## Build and verify
+
+Set `KEEL_PW_PORT` to run Playwright and Vite on a different port (default 4173).
 
 1. Run `pnpm install`.
 2. Run `pnpm run typecheck` and `pnpm test -- --run`.
@@ -73,25 +75,63 @@ bundle size alone does not prove latency or memory targets.
 
 ## Console map
 
-| Part           | File                                      | Job                                                             |
-| -------------- | ----------------------------------------- | --------------------------------------------------------------- |
-| Evidence store | `src/console/store.tsx`                   | Loads every read-only source and shares it through `useConsole` |
-| View models    | `src/console/model.ts`                    | Pure functions from API payloads to drawable models             |
-| Inspectors     | `src/console/inspectors.tsx`              | Drawer content for hosts, providers, traces, jobs and plans     |
-| Stage engine   | `src/stage/stageEngine.ts`                | Typed port of the v4 stage: fleet floor and every mechanism     |
-| Shell          | `src/App.tsx`, `src/components/Strip.tsx` | Strip, workspace bar, drawer, palette, shortcuts                |
-| Workspaces     | `src/views/*.tsx`                         | Floor, Flows, Matrix, Method, Projects, Workers                 |
+| Part           | File                                      | Job                                                         |
+| -------------- | ----------------------------------------- | ----------------------------------------------------------- |
+| Evidence store | `src/console/store.tsx`                   | Loads the sources the open view needs; shares `useConsole`  |
+| View models    | `src/console/model.ts`                    | Pure functions from API payloads to drawable models         |
+| Inspectors     | `src/console/inspectors.tsx`              | Drawer content for hosts, providers, traces, jobs and plans |
+| Stage engine   | `src/stage/stageEngine.ts`                | Typed port of the v4 stage: fleet floor and every mechanism |
+| Shell          | `src/App.tsx`, `src/components/Strip.tsx` | Strip, workspace bar, drawer, palette, shortcuts            |
+| Workspaces     | `src/views/*.tsx`                         | Overview, Workers, Decisions and six secondary workspaces   |
 
 The stage engine builds nodes with `createElementNS`, Canvas and WebGL only.
 React mounts each mechanism through a ref and destroys it on unmount. One
 motion clock drives all animation; it stops for reduced motion and for a hidden
 page, and still paints one frame so data changes stay visible.
 
-Keys `1` to `6` open the workspaces, `R` refreshes, `⌘K` or `/` opens search,
+Keys `1` to `9` open the workspaces, and `#/<view>` links open one directly.
+`R` refreshes, `⌘K` or `/` opens search,
 and `Esc` closes the drawer. The console opens in the dark theme; the choice
 persists in local storage. `src/styles.css` imports the modules in cascade order:
-`tokens.css`, `base.css`, `chrome.css`, `stage.css`, `views.css`, then `motion.css`.
+`tokens.css`, `base.css`, `chrome.css`, `stage.css`, the modules in `styles/views/`,
+then `motion.css`. Keep the shared drawer and narrow-screen grids in
+`views/layout.css` after Network and before the Tracing story rules.
 Edit `tokens.css` for both themes, including the six-digit colours read by WebGL.
+
+The Floor opens as a flat map in `src/views/FloorMap.tsx`: one card per machine
+and one wire per connection. **3D** mounts the WebGL stage and **Map** destroys
+it. The choice persists in `keel.floor.view`. Both views share one **Layers**
+menu, which also serves as the colour key.
+
+`RunAction` in `src/components/RunAction.tsx` takes a label and a copyable
+command. Pass an `action` and optional `params` to open the plan drawer.
+Pass a `source` to refresh tracing, housekeeping, method, experiment,
+coordinator, advisor, project, account or fleet status evidence. For two
+sources, pass a pair. Studio reloads the cache after all checks succeed. For a
+selected item, pass `hasResult` to show **Updated.** only when both the refresh
+response and the displayed report contain the item.
+Pass `onOpen` to open a guided flow that ends in its own plan.
+The command stays under **Show command**.
 
 Every guarded action opens a dry-run plan first. Nothing runs before an
 explicit confirm, and the server decides whether writes are allowed.
+
+## Progressive disclosure and lazy sources
+
+The Day-0 rail lists Overview, Workers and Decisions. **Show all views**
+lists every workspace and persists the choice in `keel.views.all`. Without a
+stored choice, the full rail unlocks when loaded evidence shows more than one
+host, experiment receipts, factories, accounts or Method data. The open view
+always stays listed.
+
+`useResource(null)` fetches nothing and keeps the last settled data.
+`activeSources` in the store decides what loads: the core sources (shell,
+status, workers, decisions, control, auth session and jobs), the open
+view's sources, and the rail health sources when every view is listed. The
+first Overview mount makes eight requests.
+
+**Take control** records a takeover lease through the existing POST.
+**Hand back** releases it. The dialog's Task ID identifies the milestone.
+The server answers `terminal_transport: "cli_only"` with `write_enabled:
+false`, so Studio shows a copyable attach command and never claims a browser
+shell. A backend `resume_command` wins over the generated command.

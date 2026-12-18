@@ -154,7 +154,8 @@ def inspect(profile, alternates, declared):
     alternate = [name for name in alternates if name not in declared]
     drift = bool(config and not exists and alternate)
     pak = bool(profile.get('sync_pak', True) and exists and b'agent-kit' not in source)
-    trace = not profile.get('trace_export', True) or (b'otlp' in settings or b'trac' in settings or b'otel' in settings)
+    tracing_configured = bool(spec.get('tracing_configured', False))
+    trace = (not tracing_configured) or (not profile.get('trace_export', True)) or (b'otlp' in settings or b'trac' in settings or b'otel' in settings)
     auth, remaining_percent, windows = ('missing_profile', None, []) if config and not exists else quota(harness, config)
     if auth == 'keychain_locked':
         receipt = aqua_receipt(profile['id'])
@@ -191,6 +192,18 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=min(16,len(profiles))) as
 print(json.dumps(results, sort_keys=True))
 "#;
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AccountRemediation {
+    pub action_id: String,
+    pub label: String,
+    pub run_host: String,
+    pub interactive: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub action_params: serde_json::Value,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AccountWindow {
     pub label: String,
@@ -219,6 +232,32 @@ pub struct ProfileCheck {
     pub floor_untrusted: bool,
     pub needs_attention: bool,
     pub recovery_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<AccountRemediation>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RefreshOutcome {
+    pub host: String,
+    pub profile_id: String,
+    pub provider: String,
+    pub status: &'static str,
+    pub auth_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_percent: Option<u8>,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GuidedAuthInstruction {
+    pub host: String,
+    pub profile_id: String,
+    pub provider: String,
+    pub auth_state: String,
+    pub run_host: String,
+    pub interactive: bool,
+    pub steps: Vec<String>,
+    pub command_hint: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -288,10 +327,12 @@ pub fn collect(fleet: Option<&Fleet>) -> Report {
     let profiles = fleet
         .filter(|fleet| !fleet.agent_profiles.is_empty())
         .map_or(defaults.as_slice(), |fleet| fleet.agent_profiles.as_slice());
+    let tracing_configured = fleet.is_some_and(|fleet| fleet.topology.tracing.is_some());
     let specs = serde_json::json!({
         "profiles": profiles,
         "auto": fleet.is_none_or(|fleet| fleet.agent_profiles.is_empty()),
         "window_labels": WINDOW_LABELS,
+        "tracing_configured": tracing_configured,
     })
     .to_string();
     let hosts: Vec<_> = fleet.map_or_else(
@@ -340,7 +381,8 @@ pub fn collect(fleet: Option<&Fleet>) -> Report {
         if let Some(values) = result {
             for mut value in values {
                 value["host"] = serde_json::Value::String(host.clone());
-                if let Ok(check) = serde_json::from_value::<ProfileCheck>(value) {
+                if let Ok(mut check) = serde_json::from_value::<ProfileCheck>(value) {
+                    check.remediation = remediation_for_profile(&check);
                     all.push(check);
                 }
             }
@@ -359,7 +401,7 @@ pub fn collect(fleet: Option<&Fleet>) -> Report {
                     exists: false,
                     rules_md_count: 0,
                     instruction_bytes: 0,
-                    trace_aligned: false,
+                    trace_aligned: true,
                     alternate_dirs: Vec::new(),
                     path_drift: false,
                     pak_drifted: false,
@@ -369,6 +411,7 @@ pub fn collect(fleet: Option<&Fleet>) -> Report {
                     floor_untrusted: false,
                     needs_attention: true,
                     recovery_command: None,
+                    remediation: None,
                 });
             }
         }
@@ -395,5 +438,421 @@ pub fn collect(fleet: Option<&Fleet>) -> Report {
         summary,
         profiles: all,
         hosts: host_checks,
+    }
+}
+
+fn valid_profile_config_dir(config_dir: &str) -> bool {
+    config_dir.starts_with("~/")
+        && !config_dir.contains("..")
+        && !config_dir.bytes().any(|b| b.is_ascii_control())
+}
+
+fn env_prefix(provider: &str, config_dir: Option<&str>) -> String {
+    let Some(dir) = config_dir.filter(|d| !d.is_empty()) else {
+        return String::new();
+    };
+    match provider {
+        "claude" => format!("CLAUDE_CONFIG_DIR={dir} "),
+        "codex" => format!("CODEX_HOME={dir} "),
+        _ => String::new(),
+    }
+}
+
+fn refresh_command_hint(provider: &str, config_dir: Option<&str>) -> String {
+    let prefix = env_prefix(provider, config_dir);
+    format!("{prefix}quota-axi --provider {provider} --json")
+}
+
+fn guided_command_hint(provider: &str, auth_state: &str, config_dir: Option<&str>) -> String {
+    let prefix = env_prefix(provider, config_dir);
+    match auth_state {
+        "keychain_locked" => {
+            if provider == "claude" && config_dir.is_some() {
+                format!("{prefix}quota-axi --allow-keychain-prompt")
+            } else {
+                "quota-axi --allow-keychain-prompt".to_owned()
+            }
+        }
+        "missing_profile" => {
+            let dir = config_dir.unwrap_or(match provider {
+                "claude" => "~/.claude",
+                "codex" => "~/.codex",
+                _ => "~",
+            });
+            let login = if provider == "claude" {
+                "claude /login".to_owned()
+            } else {
+                format!("{provider} login")
+            };
+            format!("mkdir -p {dir} && {prefix}{login}")
+        }
+        _ => {
+            let login = if provider == "claude" {
+                "claude /login".to_owned()
+            } else {
+                format!("{provider} login")
+            };
+            format!("{prefix}{login}")
+        }
+    }
+}
+
+pub fn action_params_for_profile(profile: &ProfileCheck) -> serde_json::Value {
+    serde_json::json!({
+        "host": profile.host,
+        "profile_id": profile.id,
+        "provider": profile.harness,
+        "auth_state": profile.auth_state,
+        "config_dir": profile.config_dir,
+    })
+}
+
+pub fn remediation_for_profile(profile: &ProfileCheck) -> Option<AccountRemediation> {
+    let params = action_params_for_profile(profile);
+    match profile.auth_state.as_str() {
+        "refresh_required" | "token_refresh" | "expired_refreshable" | "stale" => {
+            Some(AccountRemediation {
+                action_id: "account.refresh_token".into(),
+                label: "Refresh quota token".into(),
+                run_host: profile.host.clone(),
+                interactive: false,
+                command_hint: Some(refresh_command_hint(
+                    &profile.harness,
+                    profile.config_dir.as_deref(),
+                )),
+                action_params: params,
+            })
+        }
+        "keychain_locked" => Some(AccountRemediation {
+            action_id: "account.guided_auth".into(),
+            label: "Unlock keychain and sign in".into(),
+            run_host: profile.host.clone(),
+            interactive: true,
+            command_hint: profile.recovery_command.clone().or_else(|| {
+                Some(guided_command_hint(
+                    &profile.harness,
+                    &profile.auth_state,
+                    profile.config_dir.as_deref(),
+                ))
+            }),
+            action_params: params,
+        }),
+        "sign_in_required" | "missing_profile" => Some(AccountRemediation {
+            action_id: "account.guided_auth".into(),
+            label: if profile.auth_state == "missing_profile" {
+                "Create profile and sign in".into()
+            } else {
+                "Sign in via provider CLI".into()
+            },
+            run_host: profile.host.clone(),
+            interactive: true,
+            command_hint: profile.recovery_command.clone().or_else(|| {
+                Some(guided_command_hint(
+                    &profile.harness,
+                    &profile.auth_state,
+                    profile.config_dir.as_deref(),
+                ))
+            }),
+            action_params: params,
+        }),
+        "signed_in" if profile.floor_untrusted => Some(AccountRemediation {
+            action_id: "account.refresh_token".into(),
+            label: "Refresh quota token".into(),
+            run_host: profile.host.clone(),
+            interactive: false,
+            command_hint: Some(refresh_command_hint(
+                &profile.harness,
+                profile.config_dir.as_deref(),
+            )),
+            action_params: params,
+        }),
+        "signed_in" if profile.path_drift || profile.pak_drifted => Some(AccountRemediation {
+            action_id: "fleet.sync_preview".into(),
+            label: "Preview fleet sync".into(),
+            run_host: profile.host.clone(),
+            interactive: false,
+            command_hint: profile.recovery_command.clone(),
+            action_params: params,
+        }),
+        _ => None,
+    }
+}
+
+const REFRESH_SCRIPT: &str = r#"
+import json, os, pathlib, selectors, subprocess, sys, time
+provider = sys.argv[1]
+config_dir = sys.argv[2]
+home = pathlib.Path(os.environ.get('KEEL_TEST_HOME') or os.environ['HOME'])
+env = os.environ.copy()
+if env.get('KEEL_TEST_HOME'):
+    env['XDG_CACHE_HOME'] = '/dev/null'
+env.pop('QUOTA_AXI_MAX_AGE', None)
+if config_dir and provider in ('claude', 'codex'):
+    key = 'CLAUDE_CONFIG_DIR' if provider == 'claude' else 'CODEX_HOME'
+    env[key] = str(home / config_dir[2:])
+try:
+    proc = subprocess.Popen(['quota-axi', '--provider', provider, '--json'],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, start_new_session=True)
+except OSError:
+    print(json.dumps({'auth_state': 'unavailable', 'remaining_percent': None}))
+    sys.exit(0)
+data = bytearray()
+deadline = time.monotonic() + 7
+sel = selectors.DefaultSelector()
+sel.register(proc.stdout, selectors.EVENT_READ)
+try:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not sel.select(remaining):
+            print(json.dumps({'auth_state': 'unavailable', 'remaining_percent': None}))
+            sys.exit(0)
+        chunk = os.read(proc.stdout.fileno(), min(8192, 65537 - len(data)))
+        if not chunk:
+            break
+        data.extend(chunk)
+        if len(data) > 65536:
+            print(json.dumps({'auth_state': 'unavailable', 'remaining_percent': None}))
+            sys.exit(0)
+    proc.wait(timeout=max(0.001, deadline - time.monotonic()))
+    report = json.loads(data)
+    rows = report.get('providers', []) if isinstance(report, dict) else []
+    for row in rows:
+        if not isinstance(row, dict) or row.get('provider') != provider:
+            continue
+        pct = None
+        for w in row.get('windows') or []:
+            if isinstance(w, dict) and w.get('shareOf') is None:
+                val = w.get('percentRemaining')
+                if val is None:
+                    used = w.get('percentUsed')
+                    if type(used) in (int, float) and 0 <= used <= 100:
+                        val = 100 - used
+                if type(val) in (int, float) and 0 <= val <= 100:
+                    iv = int(round(val))
+                    pct = iv if pct is None else min(pct, iv)
+        state = row.get('state') or {}
+        if not isinstance(state, dict):
+            state = {}
+        err = json.dumps(row, ensure_ascii=True)[:65536]
+        if any(m in err for m in ('keychain_access_denied', 'keychain_unreachable', 'keychain_prompt_required', 'keychain_access_required')):
+            print(json.dumps({'auth_state': 'keychain_locked', 'remaining_percent': pct}))
+            sys.exit(0)
+        if 'expired_refreshable' in err:
+            print(json.dumps({'auth_state': 'refresh_required', 'remaining_percent': pct}))
+            sys.exit(0)
+        if state.get('stale') is True or row.get('stale') is True:
+            print(json.dumps({'auth_state': 'stale', 'remaining_percent': pct}))
+            sys.exit(0)
+        status = state.get('status') or row.get('status')
+        if row.get('notSetUp') or status in ('auth_required', 'notSetUp', 'credentials_missing', 'expired'):
+            print(json.dumps({'auth_state': 'sign_in_required', 'remaining_percent': pct}))
+            sys.exit(0)
+        if status in ('fresh', 'ok'):
+            print(json.dumps({'auth_state': 'signed_in', 'remaining_percent': pct}))
+            sys.exit(0)
+    print(json.dumps({'auth_state': 'unavailable', 'remaining_percent': None}))
+except (OSError, ValueError, UnicodeDecodeError, subprocess.TimeoutExpired):
+    print(json.dumps({'auth_state': 'unavailable', 'remaining_percent': None}))
+finally:
+    sel.close()
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+"#;
+
+#[derive(Deserialize)]
+struct RefreshProbeOutput {
+    auth_state: String,
+    remaining_percent: Option<u8>,
+}
+
+/// Trigger a non-interactive, keychain-safe token/quota refresh for one profile without printing tokens.
+pub fn refresh_profile_token(
+    fleet: Option<&Fleet>,
+    host_id: &str,
+    provider: &str,
+    config_dir: Option<&str>,
+    profile_id: &str,
+) -> anyhow::Result<RefreshOutcome> {
+    let provider = crate::schema::quota_provider_id(provider)
+        .ok_or_else(|| anyhow::anyhow!("unsupported quota provider"))?;
+    if let Some(dir) = config_dir {
+        anyhow::ensure!(valid_profile_config_dir(dir), "invalid profile config_dir");
+    }
+    let target = match fleet {
+        Some(fleet) => {
+            let host = fleet
+                .hosts
+                .get(host_id)
+                .ok_or_else(|| anyhow::anyhow!("unknown host '{host_id}'"))?;
+            match &host.connection {
+                Connection::Local {} => Target::local(),
+                Connection::Ssh { identity } => Target::ssh(identity),
+            }
+        }
+        None => {
+            anyhow::ensure!(host_id == "local", "unknown host '{host_id}'");
+            Target::local()
+        }
+    };
+    let Some(bytes) = target
+        .shell(
+            "exec python3 -B -c \"$1\" \"$2\" \"$3\"",
+            &[REFRESH_SCRIPT, provider, config_dir.unwrap_or("")],
+            10,
+        )
+        .ok()
+    else {
+        return Ok(RefreshOutcome {
+            host: host_id.to_owned(),
+            profile_id: profile_id.to_owned(),
+            provider: provider.to_owned(),
+            status: "unavailable",
+            auth_state: "unavailable".into(),
+            remaining_percent: None,
+            detail: format!("Host {host_id} did not return a refresh probe result."),
+        });
+    };
+    let parsed: RefreshProbeOutput = serde_json::from_slice(&bytes).unwrap_or(RefreshProbeOutput {
+        auth_state: "unavailable".into(),
+        remaining_percent: None,
+    });
+    let auth_state = match parsed.auth_state.as_str() {
+        "signed_in" | "keychain_locked" | "refresh_required" | "stale" | "sign_in_required" => {
+            parsed.auth_state
+        }
+        _ => "unavailable".into(),
+    };
+    let status = match auth_state.as_str() {
+        "signed_in" => "refreshed",
+        "sign_in_required" | "keychain_locked" => "auth_required",
+        _ => "unavailable",
+    };
+    let detail = match auth_state.as_str() {
+        "signed_in" => "Profile quota and credentials refreshed.".into(),
+        "keychain_locked" => {
+            "Keychain is locked; run guided unlock in an interactive terminal.".into()
+        }
+        "sign_in_required" => {
+            "Interactive provider sign-in is required before token refresh can succeed.".into()
+        }
+        "refresh_required" | "stale" => {
+            "Token refresh did not yield fresh evidence; check provider CLI.".into()
+        }
+        _ => "Quota probe is currently unavailable.".into(),
+    };
+    Ok(RefreshOutcome {
+        host: host_id.to_owned(),
+        profile_id: profile_id.to_owned(),
+        provider: provider.to_owned(),
+        status,
+        auth_state,
+        remaining_percent: parsed.remaining_percent.filter(|pct| *pct <= 100),
+        detail,
+    })
+}
+
+/// Build non-destructive terminal sign-in or keychain-unlock instructions for an interactive profile.
+pub fn guided_auth_instructions(
+    host: &str,
+    profile_id: &str,
+    provider: &str,
+    auth_state: &str,
+    config_dir: Option<&str>,
+) -> anyhow::Result<GuidedAuthInstruction> {
+    let provider = crate::schema::quota_provider_id(provider)
+        .ok_or_else(|| anyhow::anyhow!("unsupported quota provider"))?;
+    if let Some(dir) = config_dir {
+        anyhow::ensure!(valid_profile_config_dir(dir), "invalid profile config_dir");
+    }
+    let command_hint = guided_command_hint(provider, auth_state, config_dir);
+    let steps = match auth_state {
+        "keychain_locked" => vec![
+            format!("Open an interactive terminal or Keychain Access on host {host}."),
+            format!("Run {command_hint} and approve Always Allow on the macOS Keychain prompt."),
+            "Refresh Accounts in Keel to confirm the profile returns to signed_in.".into(),
+        ],
+        "missing_profile" => vec![
+            format!("Open an interactive terminal on host {host}."),
+            format!("Run {command_hint} to create the declared directory and sign in."),
+            "Refresh Accounts in Keel to confirm the profile returns to signed_in.".into(),
+        ],
+        _ => vec![
+            format!("Open an interactive terminal on host {host}."),
+            format!("Run {command_hint} and complete the provider login flow."),
+            "Refresh Accounts in Keel to confirm the profile returns to signed_in.".into(),
+        ],
+    };
+    Ok(GuidedAuthInstruction {
+        host: host.to_owned(),
+        profile_id: profile_id.to_owned(),
+        provider: provider.to_owned(),
+        auth_state: auth_state.to_owned(),
+        run_host: host.to_owned(),
+        interactive: true,
+        steps,
+        command_hint,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guided_auth_and_remediation_metadata_separate_interactive_from_refresh() {
+        let locked = ProfileCheck {
+            host: "local".into(),
+            id: "work".into(),
+            harness: "claude".into(),
+            label: "Work".into(),
+            config_dir: Some("~/.claude-work".into()),
+            exists: true,
+            rules_md_count: 1,
+            instruction_bytes: 100,
+            trace_aligned: true,
+            alternate_dirs: Vec::new(),
+            path_drift: false,
+            pak_drifted: true,
+            auth_state: "keychain_locked".into(),
+            remaining_percent: None,
+            windows: Vec::new(),
+            floor_untrusted: false,
+            needs_attention: true,
+            recovery_command: Some(
+                "CLAUDE_CONFIG_DIR=~/.claude-work quota-axi --allow-keychain-prompt".into(),
+            ),
+            remediation: None,
+        };
+        let locked_rem = remediation_for_profile(&locked).unwrap();
+        assert_eq!(locked_rem.action_id, "account.guided_auth");
+        assert!(locked_rem.interactive);
+        assert_eq!(locked_rem.run_host, "local");
+
+        let mut refresh = locked;
+        refresh.auth_state = "refresh_required".into();
+        refresh.recovery_command = None;
+        let refresh_rem = remediation_for_profile(&refresh).unwrap();
+        assert_eq!(refresh_rem.action_id, "account.refresh_token");
+        assert!(!refresh_rem.interactive);
+
+        let guided = guided_auth_instructions(
+            "local",
+            "work",
+            "claude",
+            "keychain_locked",
+            Some("~/.claude-work"),
+        )
+        .unwrap();
+        assert!(guided.interactive);
+        assert!(
+            guided
+                .command_hint
+                .contains("quota-axi --allow-keychain-prompt")
+        );
+        assert!(!guided.steps.is_empty());
+
+        let unknown = refresh_profile_token(None, "missing-host", "claude", None, "work");
+        assert!(unknown.is_err());
     }
 }

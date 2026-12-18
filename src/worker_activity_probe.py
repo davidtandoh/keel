@@ -24,8 +24,12 @@ if TYPE_CHECKING:
     from workers_probe import (
         DEADLINE,
         HARD_DEADLINE,
+        capture,
         expire_probe,
         git_branch,
+        lifecycle_state,
+        lifecycle_evidence,
+        git_directory,
         process_directories,
         safe_label,
         sample_processes,
@@ -36,19 +40,62 @@ if TYPE_CHECKING:
 # bounded. A host with a large session history must still finish its process scan.
 MAX_ENTRIES = 4096
 MAX_FILES = 8
+MAX_EVENTS = 40
+MAX_DIFF_BYTES = 8192
+
+
+def _redact_common(value):
+    value = re.sub(r"-----BEGIN [^-\n]+-----.*?(?:-----END [^-\n]+-----|$)",
+                   "[REDACTED]", value, flags=re.S)
+    value = re.sub(r"(?i)(?:bearer|api-key|password=|token=)\s*[^\s]+", "[REDACTED]", value)
+    markers = "|".join(re.escape(x) for x in sys.argv[1].split())
+    return re.sub(r"(?i)(?:" + markers + r")[^\s]*", "[REDACTED]", value)
 
 
 def scrub(value, limit):
     if not isinstance(value, str):
         return ""
-    value = re.sub(r"-----BEGIN [^-\n]+-----.*?(?:-----END [^-\n]+-----|$)",
-                   "[REDACTED]", value, flags=re.S)
+    value = _redact_common(value)
     value = "".join(" " if c.isspace() else c for c in value
                     if c.isspace() or not unicodedata.category(c).startswith("C"))
-    value = re.sub(r"(?i)(?:bearer|api-key|password=|token=)\s*[^\s]+", "[REDACTED]", value)
-    markers = "|".join(re.escape(x) for x in sys.argv[1].split())
-    value = re.sub(r"(?i)(?:" + markers + r")[^\s]*", "[REDACTED]", value)
-    return value[:limit]
+    return _redact_common(value)[:limit]
+
+
+def scrub_multiline(value, limit):
+    if not isinstance(value, str):
+        return ""
+    value = _redact_common(value)
+    cleaned = "".join(
+        c if (c == "\n" or (c.isspace() and c != "\r") or not unicodedata.category(c).startswith("C"))
+        else (" " if c == "\r" else "")
+        for c in value
+    )
+    return _redact_common(cleaned)[:limit]
+
+
+def _extract_user_text(raw):
+    if isinstance(raw, list):
+        parts = []
+        for item in raw:
+            if isinstance(item, dict) and item.get("type") in ("text", "input_text"):
+                txt = item.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    parts.append(txt.strip())
+            elif isinstance(item, str) and item.strip():
+                parts.append(item.strip())
+        raw = "\n".join(parts)
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip()
+    if "<USER_REQUEST>" in text:
+        after = text.split("<USER_REQUEST>", 1)[1]
+        text = after.split("</USER_REQUEST>", 1)[0].strip()
+    if not text or any(
+        text.startswith(prefix)
+        for prefix in ("<SYSTEM_MESSAGE>", "<CONTEXT_SUMMARY>", "<local-command-", "<command-name>")
+    ):
+        return ""
+    return text
 
 
 def transcript_candidates(harness, cwd):
@@ -156,7 +203,7 @@ def event_rows(text, plain_log=False):
         except (ValueError, RecursionError):
             if plain_log and line.strip():
                 events.append(dict(timestamp=None, kind="output", label="Output", preview=scrub(line, 220)))
-                events = events[-16:]
+                events = events[-MAX_EVENTS:]
             continue
         if not isinstance(row, dict):
             continue
@@ -164,11 +211,18 @@ def event_rows(text, plain_log=False):
         if not isinstance(payload, dict):
             payload = row
         timestamp = row.get("timestamp", row.get("ts", row.get("created_at")))
+        if row.get("type") == "USER_INPUT":
+            user_txt = _extract_user_text(row.get("content") or row.get("text") or row.get("prompt"))
+            if user_txt:
+                events.append(dict(timestamp=scrub(timestamp, 48) or None, kind="user",
+                                   label="User", preview=scrub(user_txt, 600)))
+                events = events[-MAX_EVENTS:]
+            continue
         if row.get("type") == "PLANNER_RESPONSE":
             thinking = row.get("thinking")
             if isinstance(thinking, str) and thinking.strip():
                 events.append(dict(timestamp=scrub(timestamp, 48) or None, kind="thought",
-                                   label="Thinking", preview=scrub(thinking.strip(), 220)))
+                                   label="Thinking", preview=scrub(thinking.strip(), 400)))
             tcalls = row.get("tool_calls")
             if isinstance(tcalls, list):
                 for tc in tcalls[:16]:
@@ -193,11 +247,20 @@ def event_rows(text, plain_log=False):
             resp = row.get("response") or row.get("text")
             if isinstance(resp, str) and resp.strip():
                 events.append(dict(timestamp=scrub(timestamp, 48) or None, kind="output",
-                                   label="Response", preview=scrub(resp.strip(), 220)))
-            events = events[-16:]
+                                   label="Assistant", preview=scrub(resp.strip(), 600)))
+            events = events[-MAX_EVENTS:]
             continue
         content = payload.get("content")
         blocks = content if isinstance(content, list) else [payload]
+        if payload.get("role") == "user" and not any(
+            isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks
+        ):
+            user_txt = _extract_user_text(content if content is not None else payload.get("text"))
+            if user_txt:
+                events.append(dict(timestamp=scrub(timestamp, 48) or None, kind="user",
+                                   label="User", preview=scrub(user_txt, 600)))
+                events = events[-MAX_EVENTS:]
+            continue
         for block in blocks[:64]:
             if not isinstance(block, dict):
                 continue
@@ -205,9 +268,17 @@ def event_rows(text, plain_log=False):
             role = payload.get("role", payload.get("speaker", row.get("type")))
             if kind in (None, "assistant", "model") and role in ("assistant", "model"):
                 kind = "text"
+            if kind in (None, "user") and role == "user":
+                user_txt = _extract_user_text(block.get("text") or block.get("content") or block.get("message"))
+                if user_txt:
+                    events.append(dict(timestamp=scrub(timestamp, 48) or None, kind="user",
+                                       label="User", preview=scrub(user_txt, 600)))
+                    events = events[-MAX_EVENTS:]
+                continue
             if kind is None and isinstance(block.get("status"), str):
                 kind = "status"
             tool = block.get("name", block.get("tool_name"))
+            max_len = 220
             if kind in ("tool_use", "function_call", "tool_call") and isinstance(tool, str):
                 event_kind, label = "tool", tool
                 arguments = block.get("input", block.get("arguments", {}))
@@ -223,21 +294,35 @@ def event_rows(text, plain_log=False):
                               or arguments.get("Path") or arguments.get("path") or "")
                 preview = detail if isinstance(detail, str) else ""
             elif kind in ("thinking", "reasoning", "thought", "agent_reasoning"):
-                event_kind, label, preview = "thought", "Thinking", "Thinking"
+                event_kind, label = "thought", "Thinking"
+                summary = block.get("summary")
+                if isinstance(summary, list):
+                    summary = " ".join(s.get("text", "") for s in summary if isinstance(s, dict))
+                preview = (
+                    block.get("thinking")
+                    or block.get("text")
+                    or (summary if isinstance(summary, str) else "")
+                    or "Thinking"
+                )
+                max_len = 400
             elif kind in ("error", "failed"):
                 event_kind, label, preview = "error", "Error", block.get("message", block.get("text", "Error"))
             elif kind in ("status", "task_complete", "turn_aborted", "task_started"):
                 event_kind, label, preview = "status", "Status", block.get("text", block.get("status", "Waiting for user" if kind == "task_complete" else kind))
-            elif kind in ("text", "output_text", "agent_message", "function_call_output", "tool_result", "output", "message"):
-                if payload.get("role") == "user" and kind != "tool_result":
+            elif kind in ("function_call_output", "tool_result"):
+                event_kind, label = "output", "Tool result"
+                preview = block.get("text", block.get("output", block.get("content", block.get("message", "Tool result"))))
+            elif kind in ("text", "output_text", "agent_message", "output", "message"):
+                if payload.get("role") == "user":
                     continue
-                event_kind, label = "output", "Output"
+                event_kind, label = "output", "Assistant"
                 preview = block.get("text", block.get("output", block.get("content", block.get("message", "Output"))))
+                max_len = 600
             else:
                 continue
             events.append(dict(timestamp=scrub(timestamp, 48) or None, kind=event_kind,
-                               label=scrub(label, 48), preview=scrub(preview, 220)))
-            events = events[-16:]
+                               label=scrub(label, 48), preview=scrub(str(preview), max_len)))
+            events = events[-MAX_EVENTS:]
     return events
 
 
@@ -298,6 +383,37 @@ def current_activity(events):
     return scrub(action, 120), scrub(tool, 48) or None
 
 
+def worktree_diff(cwd):
+    if cwd is None or time.monotonic() >= DEADLINE:
+        return None
+    try:
+        if git_directory(cwd) is None:
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    raw = capture(
+        [
+            "git",
+            "-C",
+            str(cwd),
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "diff",
+            "--no-color",
+            "--patch",
+            "--stat",
+        ],
+        MAX_DIFF_BYTES,
+        0.4,
+    )
+    if not raw:
+        return None
+    cleaned = scrub_multiline(raw.decode("utf-8", "replace"), MAX_DIFF_BYTES).strip()
+    return cleaned or None
+
+
 def activity_main(pid):
     linux = sys.platform.startswith("linux")
     signal.signal(signal.SIGALRM, expire_probe)
@@ -307,17 +423,29 @@ def activity_main(pid):
     if worker is None:
         raise SystemExit(1)
     cwd = dict(process_directories([worker], linux)).get(pid)
-    events = find_activity(worker["harness"], cwd, 64 * 1024, [MAX_FILES])
+    events = find_activity(worker["harness"], cwd, 128 * 1024, [MAX_FILES])
+    lifecycle_evidence(worker, events)
     source = "transcript" if events else "process"
     action, _ = current_activity(events)
     state = "working" if worker["recently_active"] or worker["cpu_percent"] > 0.5 else "idle"
     if not events:
         action = "Running" if state == "working" else "Waiting"
         events = [dict(timestamp=None, kind="status", label="Process state", preview=action)]
-    result = dict(pid=pid, harness=worker["harness"], state=state, current_action=action,
+    diff_text = worktree_diff(cwd)
+    complete = cwd is not None and time.monotonic() < DEADLINE
+    result = dict(lifecycle=lifecycle_state(worker, complete), probe_complete=complete,
+                  project=safe_label(cwd.name) if cwd else None, pid=pid, harness=worker["harness"], state=state, current_action=action,
                   worktree=safe_label(cwd.name) if cwd else None,
                   branch=git_branch(cwd) if cwd else None, events=events, source=source)
+    if diff_text:
+        result["diff"] = diff_text
     output = json.dumps(result, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    if len(output.encode()) > 48 * 1024 and "diff" in result:
+        result.pop("diff", None)
+        output = json.dumps(result, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    if len(output.encode()) > 48 * 1024:
+        result["events"] = result["events"][-16:]
+        output = json.dumps(result, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     if len(output.encode()) > 48 * 1024:
         raise SystemExit(1)
     print(output)

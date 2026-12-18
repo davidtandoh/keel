@@ -202,6 +202,25 @@ fn read(path: &Path) -> Result<Vec<u8>, EnvelopeError> {
 
 // SHA-256 (FIPS 180-4). Process complete blocks in place and pad at most two.
 pub fn sha256(bytes: &[u8]) -> String {
+    sha256_words(bytes)
+        .map(|word| format!("{word:08x}"))
+        .concat()
+}
+
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut digest = [0; 32];
+    for (chunk, word) in digest
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(sha256_words(bytes))
+    {
+        *chunk = word.to_be_bytes();
+    }
+    digest
+}
+
+fn sha256_words(bytes: &[u8]) -> [u32; 8] {
     let mut state = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
@@ -218,7 +237,7 @@ pub fn sha256(bytes: &[u8]) -> String {
     for block in padded[..end].as_chunks::<64>().0 {
         compress(&mut state, block);
     }
-    state.map(|word| format!("{word:08x}")).concat()
+    state
 }
 
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {

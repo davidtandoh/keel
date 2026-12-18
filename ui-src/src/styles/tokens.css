@@ -1,22 +1,22 @@
-/* Keel v6 quiet control plane. Light is Apple / Claude warm stone with
-   blueprint ink. Dark is Codex / Claude flat charcoal with crisp graphite.
-   Surfaces are flat and separated by 1px hairlines, not drop shadows.
+/* Keel v6 quiet craft control plane. Light is warm stone (#f5f5f4) with
+   ink (#181d16). Dark is warm charcoal (#10120f) with crisp graphite.
+   Hairlines separate surfaces. Only machines and the active setup step lift.
    Colour is reserved for status, flow type, drift and anomalies. */
 
 :root {
-  --paper: #f5f3ee;
-  --rail: #efece5;
+  --paper: #f5f5f4;
+  --rail: #efefed;
   --card: #ffffff;
-  --raised: #f4f2ec;
-  --paper-2: #efece5;
-  --paper-3: #e7e3da;
-  --surface-top: #f4f2ec;
-  --ink: #191816;
-  --ink-soft: #575550;
-  --ink-muted: #6b6862;
-  --rule: #e4e1d8;
-  --hair: rgba(25, 24, 22, 0.08);
-  --hairline: rgba(25, 24, 22, 0.1);
+  --raised: #f7f7f6;
+  --paper-2: #efefed;
+  --paper-3: #e7e7e4;
+  --surface-top: #f7f7f6;
+  --ink: #181d16;
+  --ink-soft: #4e534b;
+  --ink-muted: #686d64;
+  --rule: rgba(24, 29, 22, 0.12);
+  --hair: rgba(24, 29, 22, 0.08);
+  --hairline: rgba(24, 29, 22, 0.12);
   --accent: #1f4e9c;
   --accent-tint: #e8eef8;
   --accent-warm: #c15f3c;
@@ -24,15 +24,15 @@
   --brass: #a8792e;
   --brass-hi: #c99a4a;
   --copper: #c15f3c;
-  --status-good: #1b7f4b;
-  --status-warn: #a66208;
+  --status-good: #157343;
+  --status-warn: #945600;
   --status-bad: #c4322b;
   --good-tint: #e6f4ec;
   --warn-tint: #f6ead7;
   --bad-tint: #fbe8e7;
-  --flow-trace: #1b7f4b;
+  --flow-trace: #157343;
   --flow-raw: #c15f3c;
-  --flow-ssh: #191816;
+  --flow-ssh: #181d16;
   --flow-control: #1f4e9c;
   --flow-egress: #6a4fa0;
   --layer-delivery: #1f4e9c;
@@ -46,31 +46,31 @@
   --layer-guardrails-tint: #f8ebe4;
   --layer-runtime-tint: #eeebe4;
   --face-top: #ffffff;
-  --face-left: #e9e6de;
-  --face-right: #d6d2c8;
+  --face-left: #e9e9e6;
+  --face-right: #d6d6d1;
   /* The 3D floor reads these as six-digit colours. */
-  --gl-paper: #f5f3ee;
-  --gl-grid: #d8d4c9;
-  --gl-plinth: #eeebe4;
-  --gl-steel: #e6e3db;
-  --gl-fin: #c9c5bb;
+  --gl-paper: #f5f5f4;
+  --gl-grid: #c9cac4;
+  --gl-plinth: #e3e4df;
+  --gl-steel: #d2d4cd;
+  --gl-fin: #aeb1a8;
   --gl-dial: #ffffff;
   --gl-brass: #b8893e;
   --gl-copper: #c15f3c;
-  --gl-ink: #191816;
+  --gl-ink: #181d16;
   --gl-edge: #3a4558;
   --gl-glass: #1f4e9c;
-  --gl-loop: #1b7f4b;
-  --gl-trace: #1f9157;
+  --gl-loop: #157343;
+  --gl-trace: #157343;
   --gl-raw: #c15f3c;
-  --gl-ssh: #191816;
+  --gl-ssh: #181d16;
   --gl-control: #1f4e9c;
   --gl-egress: #6a4fa0;
-  --gl-good: #1b7f4b;
-  --gl-warn: #b86e0c;
+  --gl-good: #157343;
+  --gl-warn: #945600;
   --gl-bad: #c4322b;
-  --gl-off: #b5b1a7;
-  --gl-muted: #7c7973;
+  --gl-off: #8f9389;
+  --gl-muted: #5a5f56;
   --gl-card: #ffffff;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
@@ -94,6 +94,13 @@
   --duration-smooth: 300ms;
   /* Flat surfaces. Shadow tokens that are composed into comma lists use a
      transparent zero shadow, because `none` is invalid inside a list. */
+  --lift: 0 1px 2px rgb(0 0 0 / 0.04), 0 6px 16px -10px rgb(0 0 0 / 0.12);
+  --card-lift-hover:
+    0 2px 6px rgb(24 29 22 / 0.06), 0 12px 26px -12px rgb(24 29 22 / 0.15),
+    inset 0 1px 0 rgb(255 255 255 / 0.85);
+  --modal-specular: inset 0 1px 0 rgb(255 255 255 / 0.9);
+  --glide-pill-bg: color-mix(in srgb, var(--accent) 12%, var(--card));
+  --glide-pill-border: color-mix(in srgb, var(--accent) 42%, var(--rule));
   --surface-sheen: none;
   --control-sheen: none;
   --card-specular: 0 0 #0000;
@@ -105,7 +112,7 @@
     0 0 0 1px rgba(25, 24, 22, 0.06), 0 12px 32px rgba(25, 24, 22, 0.1),
     0 2px 6px rgba(25, 24, 22, 0.05);
   --scrim: rgba(25, 24, 22, 0.28);
-  --terminal-paper: #111113;
+  --terminal-paper: #10120f;
   color-scheme: light;
   font: 87.5%/1.45 var(--sans);
   background: var(--paper);
@@ -116,35 +123,42 @@
 }
 
 :root[data-theme="dark"] {
-  --paper: #111113;
-  --rail: #141417;
-  --card: #18181b;
-  --raised: #1e1e22;
-  --paper-2: #18181b;
-  --paper-3: #222226;
-  --surface-top: #222226;
-  --ink: #eceae6;
-  --ink-soft: #a1a1aa;
-  --ink-muted: #989691;
-  --rule: rgba(255, 255, 255, 0.08);
-  --hair: rgba(255, 255, 255, 0.06);
-  --hairline: rgba(255, 255, 255, 0.09);
+  --lift: inset 0 1px 0 rgb(241 240 236 / 0.04);
+  --card-lift-hover:
+    0 4px 12px rgb(0 0 0 / 0.36), 0 16px 32px -12px rgb(0 0 0 / 0.56),
+    inset 0 1px 0 rgb(241 240 236 / 0.12);
+  --modal-specular: inset 0 1px 0 rgb(241 240 236 / 0.11);
+  --glide-pill-bg: color-mix(in srgb, var(--accent) 18%, var(--raised));
+  --glide-pill-border: color-mix(in srgb, var(--accent) 48%, var(--rule));
+  --paper: #10120f;
+  --rail: #131512;
+  --card: #181a17;
+  --raised: #1e201d;
+  --paper-2: #181a17;
+  --paper-3: #222520;
+  --surface-top: #222520;
+  --ink: #f1f0ec;
+  --ink-soft: #a8a9a3;
+  --ink-muted: #92948d;
+  --rule: rgba(241, 240, 236, 0.11);
+  --hair: rgba(241, 240, 236, 0.07);
+  --hairline: rgba(241, 240, 236, 0.11);
   --accent: #6ea0f5;
   --accent-tint: #1a2436;
   --accent-warm: #e0825f;
-  --on-accent: #111113;
+  --on-accent: #10120f;
   --brass: #d0a050;
   --brass-hi: #e6bd72;
   --copper: #e0825f;
   --status-good: #34c759;
-  --status-warn: #d99b26;
+  --status-warn: #e0a12b;
   --status-bad: #f05438;
   --good-tint: rgba(52, 199, 89, 0.14);
-  --warn-tint: rgba(217, 155, 38, 0.16);
+  --warn-tint: rgba(224, 161, 43, 0.16);
   --bad-tint: rgba(240, 84, 56, 0.16);
   --flow-trace: #34c759;
   --flow-raw: #e0825f;
-  --flow-ssh: #eceae6;
+  --flow-ssh: #f1f0ec;
   --flow-control: #6ea0f5;
   --flow-egress: #b59cf0;
   --layer-delivery: #6ea0f5;
@@ -156,37 +170,37 @@
   --layer-knowledge-tint: #241f33;
   --layer-visibility-tint: #14292a;
   --layer-guardrails-tint: #2e1f19;
-  --layer-runtime-tint: #232326;
-  --face-top: #2e2e33;
-  --face-left: #222226;
-  --face-right: #1a1a1d;
-  --gl-paper: #111113;
-  --gl-grid: #26262b;
-  --gl-plinth: #18181b;
-  --gl-steel: #2a2a2f;
-  --gl-fin: #3a3a40;
-  --gl-dial: #0c0c0e;
+  --layer-runtime-tint: #222520;
+  --face-top: #2c2f2a;
+  --face-left: #222520;
+  --face-right: #181a17;
+  --gl-paper: #10120f;
+  --gl-grid: #252823;
+  --gl-plinth: #181a17;
+  --gl-steel: #292c27;
+  --gl-fin: #3a3d37;
+  --gl-dial: #0c0e0b;
   --gl-brass: #d0a050;
   --gl-copper: #e0825f;
-  --gl-ink: #eceae6;
-  --gl-edge: #8a8a93;
+  --gl-ink: #f1f0ec;
+  --gl-edge: #8a8d85;
   --gl-glass: #6ea0f5;
   --gl-loop: #34c759;
   --gl-trace: #34c759;
   --gl-raw: #e0825f;
-  --gl-ssh: #eceae6;
+  --gl-ssh: #f1f0ec;
   --gl-control: #6ea0f5;
   --gl-egress: #b59cf0;
   --gl-good: #34c759;
-  --gl-warn: #d99b26;
+  --gl-warn: #e0a12b;
   --gl-bad: #f05438;
-  --gl-off: #3f3f46;
-  --gl-muted: #989691;
-  --gl-card: #18181b;
-  --raised-shadow: 0 0 0 1px rgba(255, 255, 255, 0.09);
+  --gl-off: #3f423c;
+  --gl-muted: #92948d;
+  --gl-card: #181a17;
+  --raised-shadow: 0 0 0 1px rgba(241, 240, 236, 0.1);
   --overlay-shadow:
-    0 0 0 1px rgba(255, 255, 255, 0.08), 0 16px 40px rgba(0, 0, 0, 0.5),
-    0 2px 6px rgba(0, 0, 0, 0.3);
+    0 0 0 1px rgba(241, 240, 236, 0.09), 0 16px 40px rgba(0, 0, 0, 0.52),
+    0 2px 6px rgba(0, 0, 0, 0.32);
   --scrim: rgba(0, 0, 0, 0.56);
   color-scheme: dark;
 }

@@ -49,6 +49,17 @@ impl Finding {
     }
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct FindingGroup {
+    pub count: usize,
+    pub estimated_reclaimable_bytes: u64,
+    pub sample_paths: Vec<String>,
+}
+
+const MAX_FALLBACK_BYTES: usize = 512 * 1024;
+const MAX_FALLBACK_FINDINGS: usize = 256;
+const PATH_SAMPLES_PER_KIND: usize = 8;
+
 #[derive(Default, Serialize)]
 pub struct Audit {
     pub estimated_reclaimable_bytes: u64,
@@ -56,6 +67,117 @@ pub struct Audit {
     pub errors: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tmpfs_coverage: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keel_installed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finding_groups: Option<BTreeMap<&'static str, FindingGroup>>,
+}
+
+/// Group inspection findings by kind matching the Studio `/api/inspect` schema.
+pub fn group_findings(findings: &[Finding]) -> BTreeMap<&'static str, FindingGroup> {
+    let mut groups = BTreeMap::<&'static str, FindingGroup>::new();
+    for finding in findings {
+        let group = groups.entry(finding.kind).or_default();
+        group.count += 1;
+        if let Some(bytes) = finding.estimated_reclaimable_bytes {
+            group.estimated_reclaimable_bytes =
+                group.estimated_reclaimable_bytes.saturating_add(bytes);
+        }
+        if group.sample_paths.len() < PATH_SAMPLES_PER_KIND {
+            group.sample_paths.push(finding.path.clone());
+        }
+    }
+    groups
+}
+
+/// Classify a host inspection failure into `"ssh_unreachable"`, `"keel_not_installed"`, or `"probe_failed"`.
+pub fn classify_unavailable_reason(
+    is_ssh: bool,
+    exit_code: Option<i32>,
+    detail: &str,
+) -> &'static str {
+    if !is_ssh {
+        return "probe_failed";
+    }
+    let folded = detail.to_ascii_lowercase();
+    if exit_code == Some(255)
+        || [
+            "ssh_unreachable",
+            "exit status: 255",
+            "status: 255",
+            "connection refused",
+            "connection timed out",
+            "operation timed out",
+            "could not resolve",
+            "no route to host",
+            "network is unreachable",
+            "permission denied",
+            "host key verification failed",
+            "connection closed",
+            "connection reset",
+            "broken pipe",
+            "banner exchange",
+        ]
+        .iter()
+        .any(|needle| folded.contains(needle))
+    {
+        return "ssh_unreachable";
+    }
+    if exit_code == Some(127)
+        || [
+            "keel_not_installed",
+            "keel: not found",
+            "keel: command not found",
+            "not found: keel",
+        ]
+        .iter()
+        .any(|needle| folded.contains(needle))
+    {
+        return "keel_not_installed";
+    }
+    "probe_failed"
+}
+
+const REMOTE_KEEL_CHECK: &str = r#"
+if command -v keel >/dev/null 2>&1 || [ -x "$HOME/.local/bin/keel" ] || [ -x /usr/local/bin/keel ] || [ -x /opt/homebrew/bin/keel ]; then
+  printf 'present\n'
+else
+  printf 'missing\n'
+fi
+"#;
+
+/// Check whether `keel` is installed on a target host without mutating it.
+pub fn remote_keel_installed(target: Target<'_>) -> Result<bool> {
+    if target.is_local() {
+        return Ok(true);
+    }
+    let (status, output) = target.shell_status(REMOTE_KEEL_CHECK, &[], 5)?;
+    if status.code() == Some(255) {
+        anyhow::bail!("ssh_unreachable: remote SSH exited with 255");
+    }
+    ensure!(
+        status.success(),
+        "probe_failed: remote keel check exited with {status}"
+    );
+    Ok(std::str::from_utf8(&output)?.trim() == "present")
+}
+
+/// Determine an actionable unavailability reason for a failed target probe.
+pub fn probe_unavailable_reason(target: Target<'_>, error: &anyhow::Error) -> &'static str {
+    let text = format!("{error:#}");
+    let classified = classify_unavailable_reason(!target.is_local(), None, &text);
+    if target.is_local() || classified != "probe_failed" {
+        return classified;
+    }
+    match remote_keel_installed(target) {
+        Ok(false) => "keel_not_installed",
+        Ok(true) => "probe_failed",
+        Err(check_err) => classify_unavailable_reason(true, None, &format!("{check_err:#}")),
+    }
 }
 
 pub fn audit(target: Target<'_>, check_spotlight: bool, detailed: bool) -> Result<Audit> {
@@ -66,7 +188,7 @@ pub fn audit(target: Target<'_>, check_spotlight: bool, detailed: bool) -> Resul
         "no-markers"
     };
     std::thread::scope(|scope| -> Result<()> {
-        let inventory = scope.spawn(|| inventory(target, &["sizes", marker_mode]));
+        let inventory = scope.spawn(|| inventory_with_keel_status(target, &["sizes", marker_mode]));
         let worktrees = scope.spawn(|| worktrees(target));
         let codex = scope.spawn(|| dead_codex_projects(target));
         let observation = scope.spawn(|| observation_generations(target));
@@ -79,9 +201,18 @@ pub fn audit(target: Target<'_>, check_spotlight: bool, detailed: bool) -> Resul
             ("observation generations", observation.join()),
         ];
 
-        audit.findings = inventory
+        let (findings, keel_installed) = inventory
             .map_err(|_| anyhow::anyhow!("inventory worker failed"))?
             .context("probe managed directories")?;
+        audit.findings = findings;
+        if target.is_local() {
+            audit.keel_installed = Some(true);
+        } else if let Some(installed) = keel_installed {
+            audit.keel_installed = Some(installed);
+            if !installed {
+                audit.unavailable_reason = Some("keel_not_installed");
+            }
+        }
         for (label, result) in additional {
             match result {
                 Ok(Ok(findings)) => audit.findings.extend(findings),
@@ -131,8 +262,41 @@ pub(crate) fn diagnostic_audit(target: Target<'_>, check_spotlight: bool) -> Res
     } else {
         "no-markers"
     };
+    let (inventory_findings, keel_installed) =
+        match inventory_with_keel_status(target, &["sizes", marker_mode]) {
+            Ok(res) => res,
+            Err(err) => {
+                if !target.is_local() {
+                    let reason = probe_unavailable_reason(target, &err);
+                    if reason == "ssh_unreachable" {
+                        return Err(err.context("ssh_unreachable"));
+                    }
+                    if let Ok(mut fallback) = ssh_python_fallback(target) {
+                        if reason == "keel_not_installed" {
+                            fallback.unavailable_reason = Some("keel_not_installed");
+                            fallback.keel_installed = Some(false);
+                        } else if reason == "probe_failed" {
+                            fallback.keel_installed = Some(true);
+                        }
+                        return Ok(fallback);
+                    }
+                    return Err(err.context(reason));
+                }
+                return Err(err);
+            }
+        };
     let mut audit = Audit {
-        findings: inventory(target, &["sizes", marker_mode])?,
+        findings: inventory_findings,
+        keel_installed: if target.is_local() {
+            Some(true)
+        } else {
+            keel_installed
+        },
+        unavailable_reason: if !target.is_local() && keel_installed == Some(false) {
+            Some("keel_not_installed")
+        } else {
+            None
+        },
         ..Audit::default()
     };
     for (label, probe) in [
@@ -169,14 +333,317 @@ pub(crate) fn diagnostic_audit(target: Target<'_>, check_spotlight: bool) -> Res
     Ok(audit)
 }
 
+const SSH_PYTHON_FALLBACK: &str = r#"
+import json, os, re, stat, tempfile, time
+from pathlib import Path
+
+DEADLINE = time.monotonic() + 4.0
+MAX_ENTRIES = 8192
+findings = []
+errors = []
+
+def dir_stats(root):
+    total_bytes = 0
+    file_count = 0
+    visited = 0
+    try:
+        st = root.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    dev = st.st_dev
+    stack = [root]
+    while stack and visited < MAX_ENTRIES and time.monotonic() < DEADLINE:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as entries:
+                for entry in entries:
+                    visited += 1
+                    if visited > MAX_ENTRIES or time.monotonic() >= DEADLINE:
+                        break
+                    try:
+                        est = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(est.st_mode) or est.st_dev != dev:
+                        continue
+                    if stat.S_ISDIR(est.st_mode):
+                        stack.append(Path(entry.path))
+                    elif stat.S_ISREG(est.st_mode):
+                        file_count += 1
+                        total_bytes += est.st_size
+        except OSError:
+            continue
+    return total_bytes, file_count
+
+def safe_dir(path):
+    try:
+        cur = path
+        home = Path.home()
+        if not cur.exists() or cur.is_symlink():
+            return False
+        if not stat.S_ISDIR(cur.lstat().st_mode):
+            return False
+        while cur != home and cur != cur.parent:
+            if cur.is_symlink():
+                return False
+            cur = cur.parent
+        return True
+    except OSError:
+        return False
+
+home = Path.home()
+
+# 1. Allowlisted cache and temp build directories (aligned with housekeep.rs logical sizes).
+npm_found = False
+for rel in (".npm/_cacache", ".npm/_npx", ".npm/_logs"):
+    candidate = home / rel
+    if safe_dir(candidate):
+        stats = dir_stats(candidate)
+        if stats is not None:
+            npm_found = True
+            findings.append({
+                "kind": "dev_cache",
+                "path": str(candidate),
+                "detail": "logical cache size, before any cleanup policy",
+                "estimated_reclaimable_bytes": stats[0],
+            })
+if not npm_found:
+    candidate = home / ".npm"
+    if safe_dir(candidate):
+        stats = dir_stats(candidate)
+        if stats is not None:
+            findings.append({
+                "kind": "dev_cache",
+                "path": str(candidate),
+                "detail": "logical cache size, before any cleanup policy",
+                "estimated_reclaimable_bytes": stats[0],
+            })
+for rel in (".cache/uv", ".cache/pnpm", "Library/Caches/pnpm"):
+    candidate = home / rel
+    if safe_dir(candidate):
+        stats = dir_stats(candidate)
+        if stats is not None:
+            findings.append({
+                "kind": "dev_cache",
+                "path": str(candidate),
+                "detail": "logical cache size, before any cleanup policy",
+                "estimated_reclaimable_bytes": stats[0],
+            })
+
+uid = os.getuid()
+tmp_root = Path(tempfile.gettempdir())
+try:
+    if tmp_root.is_dir() and not tmp_root.is_symlink():
+        with os.scandir(tmp_root) as entries:
+            for idx, entry in enumerate(entries):
+                if idx >= 64 or time.monotonic() >= DEADLINE:
+                    break
+                if not entry.name.startswith(("keel-build-", "cargo-target-", "uv-cache-")):
+                    continue
+                try:
+                    est = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(est.st_mode) and est.st_uid == uid:
+                    stats = dir_stats(Path(entry.path))
+                    if stats is not None:
+                        findings.append({
+                            "kind": "dev_cache",
+                            "path": entry.path,
+                            "detail": "allowlisted temporary build/cache directory",
+                            "estimated_reclaimable_bytes": stats[0],
+                        })
+except OSError:
+    pass
+
+# 2. ~/.codex/sessions and stale ~/.codex/config.toml project entries.
+codex_sessions = home / ".codex/sessions"
+if safe_dir(codex_sessions):
+    stats = dir_stats(codex_sessions)
+    if stats is not None and (stats[0] > 0 or stats[1] > 0):
+        findings.append({
+            "kind": "codex_sessions",
+            "path": str(codex_sessions),
+            "detail": f"Codex session store ({stats[1]} files, {stats[0]} bytes); protected from auto-cleanup",
+            "estimated_reclaimable_bytes": None,
+        })
+
+codex_cfg = home / ".codex/config.toml"
+try:
+    if codex_cfg.exists() and not codex_cfg.is_symlink() and stat.S_ISREG(codex_cfg.lstat().st_mode):
+        fd = os.open(codex_cfg, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(1024 * 1024 + 1)
+        if len(raw) <= 1024 * 1024:
+            text = raw.decode("utf-8", "replace")
+            for m in re.finditer(r'^\s*\[projects\.(?:"([^"]+)"|\'([^\']+)\')\]', text, re.M):
+                proj = m.group(1) or m.group(2)
+                if proj and proj.startswith("/") and ".." not in proj.split("/"):
+                    p = Path(proj)
+                    if not p.exists() and not p.is_symlink():
+                        findings.append({
+                            "kind": "dead_codex_project",
+                            "path": proj,
+                            "detail": "path in the Codex projects table no longer exists",
+                            "estimated_reclaimable_bytes": None,
+                        })
+except OSError:
+    pass
+
+# 3. ~/.treehouse and ~/.no-mistakes/worktrees worktree metadata check.
+for rel in (".treehouse", ".no-mistakes/worktrees"):
+    root = home / rel
+    if not safe_dir(root):
+        continue
+    try:
+        with os.scandir(root) as entries:
+            for idx, entry in enumerate(entries):
+                if idx >= 128 or time.monotonic() >= DEADLINE:
+                    break
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                wt = Path(entry.path)
+                dot_git = wt / ".git"
+                try:
+                    gst = dot_git.lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    continue
+                if stat.S_ISREG(gst.st_mode):
+                    try:
+                        fd = os.open(dot_git, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                        with os.fdopen(fd, "rb") as fh:
+                            ptr = fh.read(4096).decode("utf-8", "replace").strip()
+                        if ptr.startswith("gitdir: "):
+                            target = Path(ptr[8:].strip())
+                            if not target.is_absolute():
+                                target = (wt / target).resolve()
+                            if not target.exists():
+                                findings.append({
+                                    "kind": "prunable_git_worktree",
+                                    "path": str(wt),
+                                    "detail": "Git worktree metadata target is missing",
+                                    "estimated_reclaimable_bytes": None,
+                                })
+                        else:
+                            findings.append({
+                                "kind": "broken_git_worktree",
+                                "path": str(wt),
+                                "detail": "Git worktree .git pointer is invalid",
+                                "estimated_reclaimable_bytes": None,
+                            })
+                    except OSError:
+                        findings.append({
+                            "kind": "broken_git_worktree",
+                            "path": str(wt),
+                            "detail": "Git worktree metadata could not be read",
+                            "estimated_reclaimable_bytes": None,
+                        })
+    except OSError as exc:
+        errors.append(f"worktrees: {exc}")
+
+print(json.dumps({"findings": findings[:256], "errors": errors[:32]}))
+"#;
+
+#[derive(Deserialize)]
+struct FallbackPayload {
+    #[serde(default)]
+    findings: Vec<FallbackFinding>,
+    #[serde(default)]
+    errors: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct FallbackFinding {
+    kind: String,
+    path: String,
+    detail: String,
+    estimated_reclaimable_bytes: Option<u64>,
+}
+
+fn static_fallback_kind(kind: &str) -> Result<&'static str> {
+    match kind {
+        "dev_cache" => Ok("dev_cache"),
+        "codex_sessions" => Ok("codex_sessions"),
+        "dead_codex_project" => Ok("dead_codex_project"),
+        "prunable_git_worktree" => Ok("prunable_git_worktree"),
+        "broken_git_worktree" => Ok("broken_git_worktree"),
+        "stale_tmpfs_dir" => Ok("stale_tmpfs_dir"),
+        "inspection_unavailable" => Ok("inspection_unavailable"),
+        _ => anyhow::bail!("unsupported fallback finding kind: {kind}"),
+    }
+}
+
+/// Parse JSON output from the read-only Python SSH hygiene fallback probe.
+pub fn parse_ssh_python_fallback(raw_json: &[u8]) -> Result<Audit> {
+    ensure!(
+        raw_json.len() <= MAX_FALLBACK_BYTES,
+        "python fallback response exceeds limit"
+    );
+    let payload: FallbackPayload = serde_json::from_slice(raw_json)?;
+    ensure!(
+        payload.findings.len() <= MAX_FALLBACK_FINDINGS,
+        "python fallback finding count exceeds limit"
+    );
+    let mut audit = Audit::default();
+    for item in payload.findings {
+        let kind = static_fallback_kind(&item.kind)?;
+        let path = Path::new(&item.path);
+        ensure!(
+            absolute_without_traversal(path) && !item.path.contains('\0'),
+            "invalid fallback finding path"
+        );
+        let detail: String = item
+            .detail
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(240)
+            .collect();
+        audit.findings.push(Finding {
+            kind,
+            path: item.path,
+            detail,
+            estimated_reclaimable_bytes: item.estimated_reclaimable_bytes,
+        });
+    }
+    audit.errors = payload
+        .errors
+        .into_iter()
+        .take(32)
+        .map(|err| err.chars().filter(|c| !c.is_control()).take(200).collect())
+        .collect();
+    summarize(&mut audit);
+    audit.source = Some("ssh_python_fallback");
+    audit.finding_groups = Some(group_findings(&audit.findings));
+    Ok(audit)
+}
+
+/// Run the bounded read-only Python 3 inline hygiene probe over SSH when `keel` is missing remotely.
+pub fn ssh_python_fallback(target: Target<'_>) -> Result<Audit> {
+    let output = target.shell("exec python3 -IBS -c \"$1\"", &[SSH_PYTHON_FALLBACK], 15)?;
+    parse_ssh_python_fallback(&output)
+}
+
 pub fn spotlight(target: Target<'_>) -> Result<Vec<Finding>> {
     inventory(target, &["no-sizes", "markers"])
 }
 
 fn inventory(target: Target<'_>, args: &[&str]) -> Result<Vec<Finding>> {
+    let (findings, _) = inventory_with_keel_status(target, args)?;
+    Ok(findings)
+}
+
+fn inventory_with_keel_status(
+    target: Target<'_>,
+    args: &[&str],
+) -> Result<(Vec<Finding>, Option<bool>)> {
     let args: Vec<_> = args.iter().chain(SPOTLIGHT_DIRS).copied().collect();
     let bytes = target.shell(INVENTORY, &args, 35)?;
     let mut findings = Vec::new();
+    let mut keel_installed = None;
     let mut fields = null_fields(std::str::from_utf8(&bytes)?);
     while let Some(kind) = fields.next() {
         let path = fields
@@ -184,6 +651,10 @@ fn inventory(target: Target<'_>, args: &[&str]) -> Result<Vec<Finding>> {
             .context("incomplete inspection record")?
             .to_owned();
         let value = fields.next().context("incomplete inspection record")?;
+        if kind == "keel_installed" {
+            keel_installed = Some(value == "1");
+            continue;
+        }
         let finding = match kind {
             "metadata_never_index" => Finding::new(
                 MISSING_MARKER,
@@ -193,7 +664,7 @@ fn inventory(target: Target<'_>, args: &[&str]) -> Result<Vec<Finding>> {
             "cache" => Finding::sized(
                 "dev_cache",
                 path,
-                "allocated cache size, before any cleanup policy",
+                "logical cache size, before any cleanup policy",
                 value.parse()?,
             ),
             "linux_generation" => Finding::sized(
@@ -207,7 +678,7 @@ fn inventory(target: Target<'_>, args: &[&str]) -> Result<Vec<Finding>> {
         };
         findings.push(finding);
     }
-    Ok(findings)
+    Ok((findings, keel_installed))
 }
 
 pub const MISSING_MARKER: &str = "missing_metadata_never_index";
@@ -241,10 +712,36 @@ size() {
   fi
   record unavailable "$2" "allocated size could not be measured"
 }
+logical_size() {
+  if bytes=$(find "$2" -xdev ! -type l -type f -exec ls -ln {} + 2>/dev/null | awk '{sum += $5} END {printf "%.0f", sum + 0}'); then
+    record "$1" "$2" "$bytes"
+    return
+  fi
+  record unavailable "$2" "logical size could not be measured"
+}
 
-if [ "$sizes" != no-sizes ]; then
+if [ "$sizes" = sizes ]; then
+  if command -v keel >/dev/null 2>&1 || [ -x "$base/.local/bin/keel" ] || [ -x /usr/local/bin/keel ] || [ -x /opt/homebrew/bin/keel ]; then
+    record keel_installed "" "1"
+  else
+    record keel_installed "" "0"
+  fi
+  npm_found=0
+  for path in "$base/.npm/_cacache" "$base/.npm/_npx" "$base/.npm/_logs"; do
+    if managed_directory "$path"; then
+      logical_size cache "$path"
+      npm_found=1
+    fi
+  done
+  if [ "$npm_found" = 0 ] && managed_directory "$base/.npm"; then
+    logical_size cache "$base/.npm"
+  fi
+  for path in "$base/.cache/uv" "$base/.cache/pnpm" "$base/Library/Caches/pnpm"; do
+    if managed_directory "$path"; then logical_size cache "$path"; fi
+  done
+elif [ "$sizes" = cache-only ]; then
   for path in "$base/.npm" "$base/.cache/uv" "$base/.cache/pnpm"; do
-    if managed_directory "$path"; then size cache "$path"; fi
+    if managed_directory "$path"; then logical_size cache "$path"; fi
   done
 fi
 
@@ -1325,6 +1822,101 @@ mod tests {
         assert!(denied.is_empty());
         assert_eq!(coverage, "partial");
         drop(held);
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_reason_classifies_ssh_keel_and_probe_errors() {
+        assert_eq!(
+            classify_unavailable_reason(true, Some(255), ""),
+            "ssh_unreachable"
+        );
+        assert_eq!(
+            classify_unavailable_reason(true, None, "probe command exited with exit status: 255"),
+            "ssh_unreachable"
+        );
+        assert_eq!(
+            classify_unavailable_reason(true, Some(127), "sh: keel: command not found"),
+            "keel_not_installed"
+        );
+        assert_eq!(
+            classify_unavailable_reason(true, Some(1), "permission error inside audit"),
+            "probe_failed"
+        );
+        assert_eq!(
+            classify_unavailable_reason(false, Some(255), "exit status: 255"),
+            "probe_failed"
+        );
+    }
+
+    #[test]
+    fn python_fallback_parser_and_read_only_probe_match_inspect_schema() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("keel-inspect-py-{}", std::process::id()));
+        fs::create_dir_all(root.join(".npm"))?;
+        fs::write(root.join(".npm/pkg.tgz"), vec![b'a'; 2048])?;
+        fs::create_dir_all(root.join(".codex/sessions/2026/01"))?;
+        fs::write(root.join(".codex/sessions/2026/01/s1.jsonl"), "{}\n")?;
+        fs::write(
+            root.join(".codex/config.toml"),
+            format!(
+                "[projects.\"{}\"]\ntrust_level = 'trusted'\n",
+                root.join("missing-proj").display()
+            ),
+        )?;
+        let broken_wt = root.join(".treehouse/broken-wt");
+        fs::create_dir_all(&broken_wt)?;
+        fs::write(
+            broken_wt.join(".git"),
+            format!("gitdir: {}\n", root.join("missing-gitdir").display()),
+        )?;
+
+        let out = Command::new("python3")
+            .args(["-IBS", "-c", SSH_PYTHON_FALLBACK])
+            .env("HOME", &root)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed = parse_ssh_python_fallback(&out.stdout)?;
+        assert_eq!(parsed.source, Some("ssh_python_fallback"));
+        assert!(parsed.findings.iter().any(|f| f.kind == "dev_cache"));
+        assert!(parsed.findings.iter().any(|f| f.kind == "codex_sessions"));
+        assert!(
+            parsed
+                .findings
+                .iter()
+                .any(|f| f.kind == "dead_codex_project")
+        );
+        assert!(
+            parsed
+                .findings
+                .iter()
+                .any(|f| f.kind == "prunable_git_worktree")
+        );
+        let groups = parsed
+            .finding_groups
+            .as_ref()
+            .context("missing finding_groups")?;
+        assert!(groups.contains_key("dev_cache"));
+        assert!(groups.contains_key("codex_sessions"));
+        assert!(groups.contains_key("prunable_git_worktree"));
+
+        // Reject traversal paths and unknown finding kinds.
+        assert!(
+            parse_ssh_python_fallback(
+                br#"{"findings":[{"kind":"dev_cache","path":"/tmp/../etc","detail":"bad"}]}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_ssh_python_fallback(
+                br#"{"findings":[{"kind":"unknown_kind","path":"/tmp/ok","detail":"bad"}]}"#
+            )
+            .is_err()
+        );
         fs::remove_dir_all(&root)?;
         Ok(())
     }

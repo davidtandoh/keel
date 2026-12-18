@@ -1,5 +1,7 @@
 # 11 · Compare hosted embeddings on synthetic advisor cases
 
+Status — Implemented
+
 The owner approved this bounded hosted experiment on 2026-12-13.
 ADR-0012 isolates it
 from runtime behavior and the offline [spec 10](10-advisor-retrieval.md).

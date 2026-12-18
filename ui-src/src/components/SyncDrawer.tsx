@@ -55,7 +55,7 @@ export function SyncDrawer({
         <Dialog.Overlay className="overlay" />
         <Dialog.Content className="modal sync-modal">
           <p className="eyebrow">Guarded action</p>
-          <Dialog.Title>Fleet sync · Plan → Confirm</Dialog.Title>
+          <Dialog.Title>Fleet sync</Dialog.Title>
           <Dialog.Description className="hint">
             Preview declared drift. Review the exact command and affected paths
             before applying.
@@ -72,7 +72,7 @@ export function SyncDrawer({
             <>
               <h3>{label(plan.summary)}</h3>
               <pre className="log">{label(plan.command_preview)}</pre>
-              <p>Blast radius: {label(plan.blast_radius)}</p>
+              <p>What this can touch: {label(plan.blast_radius)}</p>
               <pre className="log">
                 {JSON.stringify(plan.affected_paths, null, 2)}
               </pre>
@@ -82,7 +82,7 @@ export function SyncDrawer({
                 disabled={busy}
                 onClick={() => void run(true)}
               >
-                Confirm this plan
+                Sync fleet
               </button>
             </>
           )}

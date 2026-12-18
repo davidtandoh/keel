@@ -159,9 +159,15 @@ fn local_packet_is_ranked_bounded_and_read_only() {
     }
     fixture.note("records", "DEC-2020-101", "decision", "active");
     fixture.note("records", "LES-2020-101", "lesson", "active");
-    fixture.write("traces.jsonl", &format!(
+    let mut trace_lines = format!(
         "{{\"timestamp\":\"2020-01-01T00:00:00Z\",\"skill\":\"review\",\"friction_count\":3,\"notes\":[\"{PRIVATE_TEXT} {PRIVATE_TOKEN}\"]}}\n"
-    ));
+    );
+    for index in 0..20 {
+        trace_lines.push_str(&format!(
+            "{{\"timestamp\":\"2020-01-01T00:00:00Z\",\"skill\":\"dormant-{index:02}\",\"friction_count\":0}}\n"
+        ));
+    }
+    fixture.write("traces.jsonl", &trace_lines);
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

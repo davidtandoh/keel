@@ -1,6 +1,9 @@
 # Keel Adoption & Pluggable Adapter Guide
 
-Start on one laptop. Add a station when you need a second machine or a different worker interface. Add Linux workers or more stations at Rung 3.
+Keel provides fleet oversight across Projects, Workers, Method, Tracing, Security, and System Health. Machine readiness (`keel governor`) supplies the load-bearing proof under load: new work must fit the available resources.
+
+
+Start on one laptop. Add a station when you need a second machine or a different worker interface. Add Linux workers or more stations at worker-node setup.
 
 ## What changes when you switch adapters?
 
@@ -23,9 +26,9 @@ keel adapter render --config fleet.yaml --json
 
 ---
 
-## Rung 1 — Zero Extra Infrastructure (Single Host)
+## Single-host setup — Zero Extra Infrastructure (Single Host)
 
-Use Rung 1 on one macOS or Linux workstation. No SSH, database, daemon, or collector is required.
+Use single-host setup on one macOS or Linux workstation. No SSH, database, daemon, or collector is required.
 
 1. **Generate a calibrated manifest** (or run `keel ui` directly with no manifest for local-only diagnostics):
 
@@ -71,20 +74,20 @@ Use Rung 1 on one macOS or Linux workstation. No SSH, database, daemon, or colle
 
 ---
 
-## Rung 2 — Multi-Host SSH Fleet & Optional Telemetry
+## Multi-host setup — Multi-Host SSH Fleet & Optional Telemetry
 
-Rung 2 supports one station and an optional laptop. Start from the Rung 1 laptop to add a remote station, or use the [single-station example](profiles/mac-mini-station.yaml).
+Multi-host setup supports one station and an optional laptop. Start from the single-host setup laptop to add a remote station, or use the [single-station example](profiles/mac-mini-station.yaml).
 
 ### 1. Add a remote station
 
-For a station on Tailscale, replace `work-station` with its network name and `worker` with its non-root account. Preview the SSH setup and manifest change together. Use `host onboard` to raise the laptop manifest to Rung 2. The simpler `host add` command preserves the current rung.
+For a station on Tailscale, replace `work-station` with its network name and `worker` with its non-root account. Preview the SSH setup and manifest change together. Use `host onboard` to raise the laptop manifest to multi-host setup. The simpler `host add` command preserves the current `rung` value.
 
 ```sh
 keel host onboard --config "$HOME/.config/keel/fleet.yaml" \
   --id station --profile station --user worker --host work-station --dry-run --json
 ```
 
-Review the plan. Replace `--dry-run` with `--apply` to save the manifest. The SSH setup steps remain manual. Onboarding a `linux-worker` or a second station promotes the fleet to Rung 3. See the [VPS](profiles/ubuntu-vps.yaml) and [Kubernetes worker](profiles/k8s-worker.yaml) examples.
+Review the plan. Replace `--dry-run` with `--apply` to save the manifest. The SSH setup steps remain manual. Onboarding a `linux-worker` or a second station promotes the fleet to worker-node setup. See the [VPS](profiles/ubuntu-vps.yaml) and [Kubernetes worker](profiles/k8s-worker.yaml) examples.
 
 After you verify the SSH host key and set up noninteractive authentication, check the connection.
 
@@ -132,11 +135,11 @@ If you use the standalone `keel-adapters` OTLP noise-filter & redactor recipe, p
 
 ---
 
-## Adapter recipes for Rungs 2 and 3
+## Adapter recipes for multi-host and worker-node setups
 
 ### Switch the worker interface from Terminal to T3 Code
 
-Rung 1 uses the default `terminal` interface. To select `t3code`, `herdr` or `omnigent`, use Rung 2 with exactly one `station` or use Rung 3.
+Single-host setup uses the default `terminal` interface. To select `t3code`, `herdr` or `omnigent`, use multi-host setup with exactly one `station` or use worker-node setup.
 
 1. Save the following example as a separate `fleet.yaml`. It uses one local station. If adapting the Quick Start laptop file, set `rung` at the top level and change `hosts.local.profile` to `station`. Keep your existing resource limits. If you already added a remote station, leave the laptop profile intact and change only the `glass` setting.
 
@@ -199,7 +202,7 @@ previews:
 
 # External coordinator front door: read-only Keel MCP, no direct shell or Tier-2 authority
 front_door:
-  adapter: grok-bot
+  adapter: external-relay
   enabled: false
 ```
 

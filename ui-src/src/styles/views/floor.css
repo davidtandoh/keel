@@ -1,0 +1,464 @@
+/* Floor: a flat machine map by default, with the 3D stage behind a switch. */
+.view-floor {
+  background: var(--paper);
+}
+/* The shared 0.84rem falls just short of 12px. */
+.view-floor :is(.hint, .floor-tools button) {
+  font-size: 0.86rem;
+}
+.view-floor .hud-top {
+  align-items: center;
+  z-index: 2;
+}
+.floor-verdict {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.35rem 0.75rem 0.35rem 0.6rem;
+  background: var(--card);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-panel);
+  font-size: 1rem;
+}
+.floor-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+.floor-switch {
+  display: flex;
+}
+.floor-switch button:first-child {
+  border-radius: var(--r-control) 0 0 var(--r-control);
+}
+.floor-switch button:last-child {
+  margin-left: -1px;
+  border-radius: 0 var(--r-control) var(--r-control) 0;
+}
+.floor-switch button:active:not(:disabled) {
+  transform: none;
+}
+
+/* Layers menu. Each row names a layer and shows its line colour. */
+.floor-layers {
+  position: relative;
+}
+.floor-layers > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.floor-menu {
+  position: absolute;
+  inset: calc(100% + 0.4rem) 0 auto auto;
+  width: 18.5rem;
+  max-width: calc(100vw - 2rem);
+  padding: 0.35rem;
+  background: var(--card);
+  border-radius: var(--r-panel);
+  box-shadow: var(--overlay-shadow);
+}
+.floor-menu label {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.45rem 0.55rem;
+  border-radius: var(--r-field);
+  font-weight: 500;
+  cursor: pointer;
+}
+.floor-menu label .hint {
+  display: block;
+  font-weight: 400;
+}
+.floor-menu input {
+  width: 1rem;
+  height: 1rem;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.floor-menu .floor-menu-view {
+  margin-top: 0.35rem;
+  border-top: 1px solid var(--hair);
+  border-radius: 0 0 var(--r-field) var(--r-field);
+}
+.floor-keys {
+  display: grid;
+  gap: 0.25rem;
+}
+.key {
+  width: 1.4rem;
+  border-top: 3px solid var(--flow-ssh);
+}
+.key-control {
+  border-color: var(--flow-control);
+}
+.key-trace {
+  border-color: var(--flow-trace);
+}
+.key-egress {
+  border-color: var(--flow-egress);
+}
+.key-boundary {
+  border-top: 2px dashed var(--accent);
+}
+
+/* Machine map. The dotted sheet scrolls when a fleet outgrows the screen. */
+.fm {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  background: radial-gradient(var(--rule) 1px, transparent 1px) 0 0 / 22px 22px;
+}
+.fm-empty {
+  position: absolute;
+  inset: 45% 0 auto;
+  text-align: center;
+}
+.fm-sheet {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3rem;
+  min-height: 100%;
+  padding: 5rem 2rem 8rem;
+}
+.fm-sheet ul {
+  padding: 0;
+  list-style: none;
+}
+.fm-wires {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.fm-net {
+  display: grid;
+  gap: 8.5rem;
+  padding: 2.25rem 2.5rem;
+  border: 1.5px dashed transparent;
+  border-radius: 20px;
+}
+.fm-net.is-on {
+  border-color: color-mix(in srgb, var(--accent) 65%, transparent);
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
+}
+.fm-net-label {
+  position: absolute;
+  margin: -1.75rem 0 0 -1.5rem;
+  color: var(--accent);
+  font-size: 0.86rem;
+  font-weight: 500;
+}
+.fm-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6rem 2.5rem;
+}
+/* Cards sit above the wires, and the card in hand above its neighbours. */
+.fm-node,
+.fm-grow {
+  position: relative;
+}
+.fm-node {
+  display: grid;
+  width: 14rem;
+}
+.fm-node:is(:hover, :focus-within, .is-selected) {
+  z-index: 1;
+}
+.fm-card {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 0.75rem;
+  padding: 0.8rem 0.9rem;
+  border-color: color-mix(in srgb, var(--ink) 22%, transparent);
+  border-radius: var(--r-panel);
+  box-shadow: var(--lift);
+  text-align: left;
+}
+.fm-card.warn {
+  border-color: var(--status-warn);
+}
+.fm-card.bad {
+  border-color: var(--status-bad);
+}
+/* The card keeps its own ink. The status word carries the tone. */
+.fm-card,
+.fm-card[aria-pressed="true"] {
+  background: var(--card);
+  color: var(--ink);
+}
+.fm-card[aria-pressed="true"] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent);
+}
+.fm-glyph {
+  grid-row: 1 / 3;
+  display: grid;
+  place-items: center;
+  width: 2.4rem;
+  height: 2.4rem;
+  border-radius: var(--r-control);
+  background: var(--paper-3);
+  color: var(--ink-soft);
+}
+.fm-name {
+  grid-column: 2;
+  overflow: hidden;
+  font-size: 1rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fm-status {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  color: var(--ink-muted);
+  font-size: 0.93rem;
+}
+.fm-status.good {
+  color: var(--status-good);
+}
+.fm-status.warn {
+  color: var(--status-warn);
+}
+.fm-status.bad {
+  color: var(--status-bad);
+}
+.fm-count {
+  grid-area: 1 / 3 / 3 / 4;
+  min-width: 1.5rem;
+  padding: 0.1rem 0.4rem;
+  border-radius: var(--r-pill);
+  background: var(--warn-tint);
+  color: var(--status-warn);
+  font-size: 0.86rem;
+  text-align: center;
+}
+
+/* Secondary facts appear for the card in hand and never move the layout. */
+.fm-more {
+  position: absolute;
+  inset: calc(100% + 0.4rem) 0 auto;
+  display: grid;
+  gap: 0.15rem;
+  padding: 0.6rem 0.9rem;
+  background: var(--card);
+  border-radius: var(--r-control);
+  box-shadow: var(--overlay-shadow);
+  color: var(--ink-soft);
+  font-size: 0.86rem;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-4px);
+  pointer-events: none;
+  transition:
+    opacity var(--press) var(--ease-out),
+    transform var(--press) var(--ease-out);
+}
+.fm-more .warn {
+  color: var(--status-warn);
+}
+.fm-more .bad {
+  color: var(--status-bad);
+}
+.fm-node:is(:hover, .is-selected) .fm-more,
+.fm-card:focus-visible + .fm-more {
+  opacity: 1;
+  visibility: visible;
+  transform: none;
+}
+
+/* Connections. The wide transparent stroke is the pointer target. */
+.fm-wire {
+  color: var(--flow-ssh);
+  cursor: pointer;
+  outline: 0;
+}
+.fm-wire.control {
+  color: var(--flow-control);
+}
+.fm-wire.trace {
+  color: var(--flow-trace);
+}
+.fm-wire.is-held {
+  color: var(--status-warn);
+}
+.fm-wire path {
+  fill: none;
+}
+.fm-hit {
+  stroke: transparent;
+  stroke-width: 16px;
+  pointer-events: stroke;
+}
+.fm-line {
+  stroke: currentColor;
+  stroke-width: 1.75px;
+  stroke-linecap: round;
+}
+.fm-wire.is-down {
+  color: var(--ink-muted);
+}
+.fm-wire:is(.is-held, .is-down) .fm-line {
+  stroke-dasharray: 5 6;
+}
+.fm-wire text {
+  fill: currentColor;
+  stroke: var(--paper);
+  stroke-width: 6px;
+  paint-order: stroke;
+  font: 600 13px var(--sans);
+  text-anchor: middle;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--press) var(--ease-out);
+}
+.fm-wire:is(:hover, :focus-visible, .is-held) text {
+  opacity: 1;
+}
+.fm-wire:is(:hover, :focus-visible) .fm-line {
+  stroke-width: 3.5px;
+}
+
+/* Day 0: the empty place where the next machine goes. */
+.fm-grow {
+  display: grid;
+  justify-items: center;
+  gap: 0.75rem;
+  max-width: 24rem;
+  text-align: center;
+}
+.fm-grow::before {
+  height: 6rem;
+  margin: -5.25rem 0 -0.75rem;
+  border-left: 2px dashed var(--ink-muted);
+  content: "";
+}
+.fm-add {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  width: 14rem;
+  min-height: 4rem;
+  border: 1.5px dashed var(--ink-muted);
+  border-radius: var(--r-panel);
+  font-size: 1rem;
+}
+.fm-providers {
+  position: relative;
+  gap: 0.5rem;
+}
+.fm-providers button {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.floor-done {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+/* 3D stage furniture. */
+.view-floor .hud-bottom {
+  justify-content: center;
+}
+.floor-fly {
+  justify-content: center;
+  max-width: 60%;
+  padding: 0.25rem;
+  background: var(--card);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-panel);
+}
+.floor-fly button {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.86rem;
+}
+.reading {
+  position: absolute;
+  z-index: 1;
+  inset: auto auto 0.6rem 0.75rem;
+  max-width: min(34rem, 80%);
+  background: var(--card);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-control);
+  font-size: 0.86rem;
+}
+.reading summary {
+  padding: 0.25rem 0.65rem;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+.reading[open] {
+  max-height: 60%;
+  overflow: auto;
+}
+.reading ul {
+  padding: 0.2rem 0.8rem 0.6rem 1.6rem;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .fm-card:not([aria-pressed="true"]):hover {
+    border-color: var(--accent);
+    background: var(--card);
+  }
+  .floor-menu label:hover {
+    background: var(--raised);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fm-more,
+  .fm-wire text {
+    transform: none;
+    transition: none;
+  }
+}
+@media (max-width: 900px) {
+  .view-floor {
+    position: relative;
+    height: calc(100dvh - 3rem);
+    min-height: 26rem;
+  }
+  .floor-menu {
+    inset-inline: 0 auto;
+  }
+  .fm-sheet {
+    padding: 7rem 1rem 5rem;
+  }
+  .fm-net {
+    padding: 2.25rem 1rem;
+  }
+  .floor-fly {
+    max-width: 100%;
+    margin-bottom: 2.4rem;
+  }
+}
+
+/* Quiet facts on a machine card: its system, then its agents. Agents with a
+   running worker use full ink. */
+.fm-marks {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin-top: 0.35rem;
+}
+.fm-marks > .brand-mark + .mark-row {
+  padding-inline-start: 0.4rem;
+  border-inline-start: 1px solid var(--rule);
+}

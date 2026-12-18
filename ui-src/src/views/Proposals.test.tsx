@@ -1,5 +1,7 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import type { ReactElement } from "react";
+import { cleanup, render as draw, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { ConsoleProvider, type Console } from "../console/store";
 import { Proposals } from "./Proposals";
 
 vi.hoisted(() =>
@@ -13,6 +15,9 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
+
+const render = (view: ReactElement) =>
+  draw(<ConsoleProvider value={{ e: {} } as Console}>{view}</ConsoleProvider>);
 
 const empty = {
   checked_at: 10,

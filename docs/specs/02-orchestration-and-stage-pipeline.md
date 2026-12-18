@@ -1,6 +1,6 @@
 # Spec 02: Composable Orchestration Patterns and Declarative AI-DLC Pipelines
 
-- **Status:** Draft — Ready for Review
+- **Status:** Implemented
 - **Date:** 2026-12-05
 - **Decision records:** ADR-0007 (extends ADR-0005)
 - **Terms:** `Task envelope`, `Orchestration pattern`, `Stage pipeline`

@@ -725,6 +725,7 @@ const PALETTE = [
 const LAYERS: LayerName[] = ["boundaries", "ssh", "trace", "quota", "alerts"];
 const PAD = [14, 10];
 const PIPE_Y = 1.15;
+const LABEL_REACH = 44;
 
 interface FloorState {
   gl: WebGL2RenderingContext | null;
@@ -756,6 +757,8 @@ interface FloorState {
   bounds: number[];
   centre: Vec;
   extent: Vec[];
+  /** Corners of the provider shelf, framed only while its layer is on. */
+  shelf: Vec[];
   pal: Record<string, Vec>;
   css: Record<string, string>;
   dark: boolean;
@@ -808,6 +811,7 @@ export function createFloorStage(
     bounds: [-10, 10, -10, 10],
     centre: [0, 1, 0],
     extent: [],
+    shelf: [],
     pal: {},
     css: {},
     dark: false,
@@ -1064,8 +1068,11 @@ export function createFloorStage(
     const view = () => state.view;
     const host = state.id;
     const ghost = () => (view().offline ? 0.3 : 1);
+    // Green means healthy only, so a warning outranks a plain "online".
+    const mood = () =>
+      view().tone === "good" ? view().outline || "good" : view().tone;
     const lamp = () =>
-      view().offline ? "off" : view().tone === "pending" ? "off" : view().tone;
+      view().offline || view().tone === "pending" ? "off" : mood();
     const solid = (
       shape: Mesh,
       x: number,
@@ -1212,6 +1219,8 @@ export function createFloorStage(
         host,
         at: P(x, 1.3, 0.8),
         text: () => view().gauges?.[name]?.text ?? "",
+        urgent: () =>
+          ["warn", "bad"].includes(view().gauges?.[name]?.tone ?? ""),
         dx: [-70, -40, 0][index],
         dy: [-40, -75, -105][index],
       });
@@ -1530,7 +1539,7 @@ export function createFloorStage(
       at: P(0, 0, PAD[1] / 2 + 1.1),
       title: () => view().title,
       lines: () => view().plate,
-      dot: () => view().tone,
+      dot: mood,
       badge: () => view().badge,
     });
     S.picks.push({
@@ -1603,6 +1612,8 @@ export function createFloorStage(
     S.labels.push({
       kind: "plate",
       small: true,
+      id: entry.kind,
+      urgent: () => ["warn", "bad"].includes(entry.view.tone),
       layer: entry.layer,
       at: [x, 4.3, z],
       title: () => entry.view.title,
@@ -1676,6 +1687,7 @@ export function createFloorStage(
     ];
     const [left, right, far, near] = S.bounds;
     S.centre = [(left + right) / 2, 1, (far + near) / 2];
+    S.shelf = [];
     // The camera frames these points, which hug the drawn shapes.
     S.extent = [0, 4.2].flatMap((y) => [
       [-halfWidth, y, back],
@@ -1721,7 +1733,6 @@ export function createFloorStage(
       layer: "boundaries",
       at: [-halfWidth + 0.6, 0, front + 0.9],
       text: () => model.words.tailnet,
-      align: "left",
     });
 
     const manifolds = new Map<string, ManifoldState>();
@@ -1745,7 +1756,7 @@ export function createFloorStage(
     // External API edge: provider fuel tubes outside the bulkhead.
     if (providers.length || model.github) {
       const length = edgeRows * 2.2 + 1.6;
-      S.extent.push(
+      S.shelf.push(
         ...[0, 3.4].flatMap((y) =>
           [-1, 1].map((side) => [outside + 4.2, y, side * (length / 2 + 1.2)]),
         ),
@@ -1777,7 +1788,6 @@ export function createFloorStage(
         layer: "boundaries",
         at: [outside - 4, 0, length / 2 + 2.1],
         text: () => model.words.external,
-        align: "left",
       });
       const seat = (index: number) => [
         outside - 1.3 + Math.floor(index / 5) * 2.6,
@@ -2200,7 +2210,7 @@ export function createFloorStage(
       gl.uniform3fv(u.uColor, pal[value(entry.edge) ?? "edge"]);
       gl.uniform1f(
         u.uAlpha,
-        entry.dash ? 0.48 : Math.min(1, entry.a) * (S.dark ? 0.26 : 0.22),
+        entry.dash ? 0.48 : Math.min(1, entry.a) * (S.dark ? 0.26 : 0.5),
       );
       gl.uniform1f(u.uDash, entry.dash ?? 0);
       gl.bindVertexArray(entry.mesh.lineVao);
@@ -2359,8 +2369,11 @@ export function createFloorStage(
         // Short canvases retain host and alert labels. Zones remain in Text view.
         if (S.w < 600) continue;
         c.font = `650 12px ${MONO}`;
-        c.textAlign = label.align;
-        text(c, label.text().toUpperCase(), x, y, css.muted);
+        c.textAlign = "left";
+        const words = label.text().toUpperCase();
+        // A zone label slides along its wall instead of leaving the stage.
+        const left = Math.min(S.w - c.measureText(words).width - 12, x);
+        text(c, words, Math.max(12, left), y, css.muted);
       } else if (label.kind === "plate") {
         if (bay && label.host && label.host !== bay) continue;
         c.textAlign = "center";
@@ -2387,10 +2400,13 @@ export function createFloorStage(
         c.font = `12px ${MONO}`;
         // A host plate stays tight at rest, so it never crosses a pipe. Its
         // subtitles appear on hover, on selection and inside the engine bay.
-        const open =
-          !label.host ||
-          [bay, S.hover?.host, S.selected?.host].includes(label.host);
-        let drop = 13;
+        const open = label.host
+          ? [bay, S.hover?.host, S.selected?.host].includes(label.host)
+          : label.urgent() ||
+            [S.hover, S.selected].some(
+              (pick) => pick?.kind === "manifold" && pick.id === label.id,
+            );
+        let drop = 17;
         const badge = label.badge?.();
         if (badge) {
           const width = c.measureText(badge[0]).width + 10;
@@ -2410,7 +2426,7 @@ export function createFloorStage(
             c,
             words,
             x,
-            y + drop + index * 12.5,
+            y + drop + index * 14,
             tone ? toneInk(tone) : css.muted,
           );
         });
@@ -2418,7 +2434,7 @@ export function createFloorStage(
           x - half,
           y - 12,
           x + half,
-          y + drop - 9 + lines.length * 12.5,
+          y + drop - 9 + lines.length * 14,
         ]);
       } else if (label.kind === "beacon") {
         const beat = t ? (t * 0.9 + Math.abs(label.at[0]) * 0.07) % 1 : 0.4;
@@ -2449,7 +2465,18 @@ export function createFloorStage(
         leaders.push({ label, x, y, title: label.title(), words, tone });
       } else if (label.host === bay) {
         const words = label.text();
-        if (words)
+        if (!words) continue;
+        // Inside a bay, a quiet part is a dot. Its name appears when the
+        // pointer comes close, the host is selected, or it needs attention.
+        const near =
+          S.pointer &&
+          Math.hypot(S.pointer[0] - x, S.pointer[1] - y) < LABEL_REACH;
+        if (!near && S.selected?.host !== bay && !label.urgent?.()) {
+          c.fillStyle = css.muted;
+          c.beginPath();
+          c.arc(x, y, 2.5, 0, TAU);
+          c.fill();
+        } else
           leaders.push({
             label,
             x,
@@ -2463,7 +2490,7 @@ export function createFloorStage(
       const { label, x, y } = entry;
       c.font = "700 12px system-ui, sans-serif";
       const indent = entry.title ? c.measureText(entry.title).width + 7 : 0;
-      c.font = `${entry.title ? 10 : 10.5}px ${MONO}`;
+      c.font = `12px ${MONO}`;
       const width = indent + c.measureText(entry.words).width;
       // A label near the edge slides back inside the stage.
       const left = Math.max(
@@ -2473,7 +2500,7 @@ export function createFloorStage(
           label.dx < 0 ? x + label.dx - 4 - width : x + label.dx + 4,
         ),
       );
-      const depth = entry.stamp ? 30 : 13;
+      const depth = entry.stamp ? 32 : 15;
       let ly = y + label.dy;
       const clash = () =>
         taken.some(
@@ -2511,15 +2538,15 @@ export function createFloorStage(
       }
       text(c, entry.words, left, ly + 3.5, css.ink);
       if (entry.stamp) {
-        c.font = `750 9.5px ${MONO}`;
+        c.font = `750 12px ${MONO}`;
         const stampWidth = c.measureText(entry.stamp).width + 10;
         c.fillStyle = css.paper;
-        c.fillRect(left, ly + 8, stampWidth, 15);
+        c.fillRect(left, ly + 8, stampWidth, 17);
         c.strokeStyle = css.trace;
         c.lineWidth = 1.2;
-        c.strokeRect(left, ly + 8, stampWidth, 15);
+        c.strokeRect(left, ly + 8, stampWidth, 17);
         c.fillStyle = css.trace;
-        c.fillText(entry.stamp, left + 5, ly + 19);
+        c.fillText(entry.stamp, left + 5, ly + 21);
       }
     }
     if (S.selected) reticle(c, S.selected, css.control, 1.6);
@@ -2675,9 +2702,11 @@ export function createFloorStage(
     return { span, tx: target[0], ty: target[1], tz: target[2] };
   }
 
+  const framed = () => (S.layers.quota ? [...S.extent, ...S.shelf] : S.extent);
+
   function fit() {
     S.free = false;
-    Object.assign(cam.goal, frameOn(S.extent));
+    Object.assign(cam.goal, frameOn(framed()));
     wake();
   }
 
@@ -2800,7 +2829,7 @@ export function createFloorStage(
       "wheel",
       (event) => {
         event.preventDefault();
-        const limit = frameOn(S.extent).span * 1.6;
+        const limit = frameOn(framed()).span * 1.6;
         cam.goal.span = Math.min(
           limit,
           Math.max(4.5, cam.goal.span * Math.exp(event.deltaY * 0.0014)),
@@ -2847,7 +2876,7 @@ export function createFloorStage(
       resize();
       if (S.model && !S.framed && S.w > 1) {
         S.framed = true;
-        Object.assign(cam, frameOn(S.extent));
+        Object.assign(cam, frameOn(framed()));
         cam.span *= 1.5;
         focus(S.focus, false);
       } else if (S.model && !S.free) {
@@ -2884,7 +2913,7 @@ export function createFloorStage(
       if (S.focus && !S.hosts.has(S.focus)) S.focus = null;
       if (S.w > 1) {
         if (!S.framed) {
-          Object.assign(cam, frameOn(S.extent));
+          Object.assign(cam, frameOn(framed()));
           cam.span *= 1.5;
         }
         S.framed = true;
@@ -2933,7 +2962,10 @@ export function createFloorStage(
       if (active) wake();
     },
     setLayer(name: LayerName, on: boolean) {
+      if (S.layers[name] === on) return;
       S.layers[name] = on;
+      // The provider shelf changes what a whole-fleet view has to show.
+      if (name === "quota" && S.model && !S.focus && !S.free) fit();
       if (S.hover && !shown(S.hover)) S.hover = null;
       wake();
     },
@@ -3302,18 +3334,30 @@ export function governorDial() {
   };
 }
 
-// End-to-end trace conduit. Each hop is a node, and packets ride the pipes
-// between hops that are both healthy.
+/**
+ * The mark inside a 16-unit status ring, by tone. An unknown or empty tone
+ * draws a dashed ring: not set up, or not checked.
+ */
+export const HEALTH_MARKS: Record<string, string> = {
+  good: "M-3 0.2L-1 2.3L3.1 -2.1",
+  warn: "M0 -3.3V0.8M0 3.2V3.3",
+  bad: "M-2.3 -2.3L2.3 2.3M2.3 -2.3L-2.3 2.3",
+};
+
+// End-to-end trace conduit: a service canvas. Each part is a card with one
+// health ring, and packets ride the links between parts that are working.
 export interface ConduitNode {
   id: string;
   title: string;
+  /** One plain status word or two. */
   sub: string;
+  /** The technical name, shown in the tooltip. */
+  term?: string;
+  caption?: string;
   tone?: string;
   live: boolean;
-  glyph?: string;
-  redacts?: boolean;
-  stamp?: string;
-  badges?: Line[];
+  /** Not set up, and the pipeline works without it. */
+  optional?: boolean;
 }
 export interface ConduitModel {
   sources: ConduitNode[];
@@ -3324,197 +3368,159 @@ export function conduitDiagram(
   { sources, hops, branches }: ConduitModel,
   onPick: (id: string) => void,
 ): Mechanism {
-  const root = svg("svg", {
-    class: "dia conduit",
-    viewBox: "0 0 1000 250",
-    role: "group",
-    "aria-label": "Trace pipeline",
-  });
+  const WIDTH = 640;
+  const CARD = 114;
+  const all = [...sources, ...hops, ...branches];
+  // With nothing set up the canvas is a map of the pipeline. Otherwise the
+  // missing optional parts move to a tray, out of the working path.
+  const started = all.some((entry) => entry.tone);
+  const used = (entry: ConduitNode) => !started || !entry.optional;
+  const agents = sources.some(used) ? sources.filter(used) : sources;
+  const steps = hops.filter(used);
+  const ends = branches.filter(used);
+  const tray = all.filter(
+    (entry) => ![...agents, ...steps, ...ends].includes(entry),
+  );
+
   const pipes = svg("g");
   const nodes = svg("g");
   const beads = svg("g", { "aria-hidden": "true" });
-  const runs: { path: SVGPathElement; raw: boolean; length: number }[] = [];
-  const pipe = (d: string, live: boolean, raw: boolean) => {
+  const runs: { path: SVGPathElement; length: number }[] = [];
+  const pipe = (from: number[], to: number[], live: boolean) => {
+    const bend = (from[0] + to[0]) / 2;
     const path = svg("path", {
-      d,
-      class: `duct ${live ? "" : "is-still"} ${raw ? "raw" : ""}`,
+      d: `M${from.map(fix).join(" ")}C${fix(bend)} ${fix(from[1])} ${fix(bend)} ${fix(to[1])} ${to.map(fix).join(" ")}`,
+      class: `duct ${live ? "" : "is-still"}`,
     }) as SVGPathElement;
-    pipes.append(svg("path", { d, class: "duct-case" }), path);
-    if (live) runs.push({ path, raw, length: 0 });
+    pipes.append(path);
+    if (live) runs.push({ path, length: 0 });
   };
-  const node = (
+  const ring = (tone = "", x = 0, y = 0) => {
+    const mark = svg("g", {
+      class: "health",
+      transform: `translate(${x} ${y})`,
+    });
+    mark.append(svg("circle", { r: 6.2 }));
+    if (HEALTH_MARKS[tone]) mark.append(svg("path", { d: HEALTH_MARKS[tone] }));
+    return mark;
+  };
+  const card = (
     entry: ConduitNode,
     x: number,
     y: number,
-    glyph: SVGElement[],
+    width: number,
+    height: number,
   ) => {
-    const group = hotspot(
+    const group: SVGElement = hotspot(
       `${entry.title}. ${entry.sub}`,
-      () => onPick(entry.id),
-      `hop ${entry.tone ?? ""}`,
+      () => {
+        onPick(entry.id);
+        // The inspector narrows the canvas; keep the picked part in view.
+        requestAnimationFrame(() =>
+          group.scrollIntoView?.({ block: "nearest", inline: "center" }),
+        );
+      },
+      `hop ${entry.tone || "off"}`,
     );
-    group.setAttribute("transform", `translate(${x} ${y})`);
+    const tooltip = group.querySelector("title");
+    if (tooltip && entry.term)
+      tooltip.textContent = `${entry.title}: ${entry.sub}\n${entry.term}`;
+    group.setAttribute("transform", `translate(${fix(x)} ${fix(y)})`);
+    group.append(svg("rect", { width, height, rx: 8, class: "slab" }));
+    nodes.append(group);
+    return group;
+  };
+  const part = (entry: ConduitNode, x: number, mid: number, height: number) => {
+    const group = card(entry, x, mid - height / 2, CARD, height);
     group.append(
-      ...glyph,
-      svg(
-        "text",
-        { y: -34, class: "node-title", "text-anchor": "middle" },
-        entry.title,
-      ),
-      svg(
-        "text",
-        { y: 44, class: "node-caption", "text-anchor": "middle" },
-        entry.sub,
-      ),
+      svg("text", { x: 10, y: 18, class: "node-title" }, entry.title),
+      ring(entry.tone, 16, 32),
+      svg("text", { x: 27, y: 36.5, class: "node-status" }, entry.sub),
     );
-    (entry.badges ?? []).forEach(([words, tone], index) => {
+    if (entry.caption && height > 50)
       group.append(
-        svg(
-          "text",
-          {
-            y: 58 + index * 13,
-            class: `node-status ${tone}`,
-            "text-anchor": "middle",
-          },
-          words,
-        ),
+        svg("text", { x: 10, y: 55, class: "node-caption" }, entry.caption),
       );
-    });
-    nodes.append(group);
   };
-  sources.forEach((entry, index) => {
-    const y = 118 + (index - (sources.length - 1) / 2) * 62;
-    pipe(`M132 ${y}C200 ${y} 200 118 262 118`, entry.live, true);
-    const group = hotspot(
-      `${entry.title}. ${entry.sub}`,
-      () => onPick(entry.id),
-      `hop source ${entry.tone ?? ""}`,
-    );
-    group.setAttribute("transform", `translate(72 ${y})`);
-    group.append(
-      svg("rect", {
-        x: -60,
-        y: -19,
-        width: 120,
-        height: 38,
-        rx: 4,
-        class: "slab",
-      }),
-      svg("path", { d: "M-60 -8H-66M-60 0H-66M-60 8H-66", class: "ink" }),
-      svg(
-        "text",
-        { y: -3, class: "node-title", "text-anchor": "middle" },
-        entry.title,
-      ),
-      svg(
-        "text",
-        {
-          y: 11,
-          class: `node-status ${entry.tone ?? ""}`,
-          "text-anchor": "middle",
-        },
-        entry.sub,
-      ),
-    );
-    nodes.append(group);
+
+  const SOURCE = { height: 46, step: 54 };
+  const STEP = { height: 66, step: 84 };
+  const height = Math.max(
+    (agents.length - 1) * SOURCE.step + SOURCE.height,
+    (ends.length - 1) * STEP.step + STEP.height,
+  );
+  const mid = height / 2;
+  const column = (index: number) =>
+    (index * (WIDTH - CARD)) / (steps.length + 1);
+  const spread = (index: number, count: number, step: number) =>
+    mid + (index - (count - 1) / 2) * step;
+
+  agents.forEach((entry, index) => {
+    const y = spread(index, agents.length, SOURCE.step);
+    pipe([CARD, y], [column(1), mid], entry.live);
+    part(entry, 0, y, SOURCE.height);
   });
-  const glyphs: Record<string, SVGElement[]> = {
-    // Filter valve: a bow-tie body with a mesh screen in the throat.
-    valve: [
-      svg("path", {
-        d: "M-26 -20L0 0L-26 20ZM26 -20L0 0L26 20Z",
-        class: "slab",
-      }),
-      svg("circle", { r: 13, class: "slab screen" }),
-      svg("path", {
-        d: "M-9 -9L9 9M-12 0L0 12M0 -12L12 0M-9 9L9 -9",
-        class: "ink mesh",
-      }),
-    ],
-    manifold: [
-      svg("path", {
-        d: `M${ring(6, 26)
-          .map((point) => point.map(fix).join(" "))
-          .join("L")}Z`,
-        class: "slab",
-      }),
-      svg("circle", { r: 12, class: "glow-ring" }),
-      svg("circle", { cx: -26, r: 4, class: "port" }),
-      svg("circle", { cx: 26, r: 4, class: "port" }),
-    ],
-    collector: [
-      svg("rect", {
-        x: -34,
-        y: -22,
-        width: 68,
-        height: 44,
-        rx: 22,
-        class: "slab",
-      }),
-      svg("path", { d: "M-12 -22V22M12 -22V22", class: "ink" }),
-    ],
-    store: [
-      svg("path", { d: "M-24 -14V14A24 8 0 0 0 24 14V-14", class: "slab" }),
-      svg("ellipse", { cy: -14, rx: 24, ry: 8, class: "slab" }),
-      svg("path", {
-        d: "M-24 -2A24 8 0 0 0 24 -2M-24 8A24 8 0 0 0 24 8",
-        class: "ink",
-      }),
-    ],
-    screen: [
-      svg("rect", {
-        x: -28,
-        y: -20,
-        width: 56,
-        height: 36,
-        rx: 3,
-        class: "slab",
-      }),
-      svg("path", {
-        d: "M-10 22H10M0 16V22M-18 6L-8 -6L2 2L16 -10",
-        class: "ink",
-      }),
-    ],
-  };
-  const xs = [300, 480, 660];
-  hops.forEach((entry, index) => {
+  steps.forEach((entry, index) => {
     if (index)
-      pipe(
-        `M${xs[index - 1] + 34} 118H${xs[index] - 34}`,
-        entry.live,
-        !hops[0].redacts,
-      );
-    node(entry, xs[index], 118, glyphs[entry.glyph ?? "collector"]);
-    if (entry.stamp)
-      nodes.append(
-        svg(
-          "text",
-          { x: xs[index], y: 62, class: "stamp", "text-anchor": "middle" },
-          entry.stamp,
-        ),
-      );
+      pipe([column(index) + CARD, mid], [column(index + 1), mid], entry.live);
+    part(entry, column(index + 1), mid, STEP.height);
   });
-  branches.forEach((entry, index) => {
-    const y = index ? 186 : 58;
-    pipe(`M694 118C770 118 760 ${y} 826 ${y}`, entry.live, !hops[0].redacts);
-    node(entry, 866, y, glyphs[entry.glyph ?? "store"]);
+  ends.forEach((entry, index) => {
+    const y = spread(index, ends.length, STEP.step);
+    const x = column(steps.length + 1);
+    pipe([column(steps.length) + CARD, mid], [x, y], entry.live);
+    part(entry, x, y, STEP.height);
   });
-  for (let bead = 0; bead < runs.length * 3; bead += 1)
-    beads.append(svg("circle", { r: 3.4, class: "bead" }));
+
+  // The tray: one dashed group of small chips, wrapped to the canvas width.
+  let bottom = height;
+  if (tray.length) {
+    const label = "Optional, not set up";
+    const top = height + 14;
+    let x = 146;
+    let y = top + 7;
+    const frame = svg("rect", { y: top, width: WIDTH, rx: 8, class: "tray" });
+    pipes.append(
+      frame,
+      svg("text", { x: 12, y: top + 24, class: "node-caption" }, label),
+    );
+    tray.forEach((entry) => {
+      const width = Math.ceil(entry.title.length * 7.2) + 38;
+      if (x + width > WIDTH - 8) {
+        x = 146;
+        y += 32;
+      }
+      card(entry, x, y, width, 26).append(
+        ring("", 14, 13),
+        svg("text", { x: 26, y: 17.5, class: "node-title" }, entry.title),
+      );
+      x += width + 8;
+    });
+    bottom = y + 33;
+    frame.setAttribute("height", String(bottom - top));
+  }
+
+  const root = svg("svg", {
+    class: "dia conduit",
+    viewBox: `-2 -2 ${WIDTH + 4} ${fix(bottom + 4)}`,
+    role: "group",
+    "aria-label": "Trace pipeline",
+  });
+  for (let bead = 0; bead < runs.length * 2; bead += 1)
+    beads.append(svg("circle", { r: 2, class: "bead" }));
   root.append(pipes, beads, nodes);
   const place = (t: number) => {
     runs.forEach((run, index) => {
       run.length ||= run.path.getTotalLength();
       // A detached or hidden path has no length to travel along yet.
       if (!run.length) return;
-      for (let bead = 0; bead < 3; bead += 1) {
-        const dot = beads.children[index * 3 + bead];
+      for (let bead = 0; bead < 2; bead += 1) {
+        const dot = beads.children[index * 2 + bead];
         const at = run.path.getPointAtLength(
-          (t * 46 + (bead * run.length) / 3) % run.length,
+          (t * 16 + (bead * run.length) / 2) % run.length,
         );
         dot.setAttribute("cx", String(fix(at.x)));
         dot.setAttribute("cy", String(fix(at.y)));
-        dot.setAttribute("class", `bead ${run.raw ? "raw" : ""}`);
       }
     });
   };
@@ -3533,8 +3539,9 @@ export function fanDiagram<R extends FanRow>(
   core: { lines: number } | null | undefined,
   rows: R[],
   onPick: (row: R | null) => void,
+  options?: { optionalCore?: boolean },
 ): Mechanism {
-  const height = Math.max(rows.length, 2) * 46 + 14;
+  const height = Math.max(rows.length, 2) * 52 + 16;
   const mid = height / 2;
   const root = svg("svg", {
     class: "dia fan",
@@ -3543,7 +3550,7 @@ export function fanDiagram<R extends FanRow>(
     "aria-label": `core.md projects to ${rows.length} harnesses`,
   });
   rows.forEach((row, index) => {
-    const y = 30 + index * 46;
+    const y = 34 + index * 52;
     const name = harnessNames[row.harness] ?? row.harness;
     const status = projectionLabels[row.sync_status] ?? row.sync_status;
     const group = hotspot(
@@ -3552,32 +3559,32 @@ export function fanDiagram<R extends FanRow>(
       `fan-edge is-${row.sync_status}`,
     );
     group.append(
-      svg("path", { d: `M150 ${mid}L404 ${y - 9}V${y + 9}Z`, class: "beam" }),
-      svg("path", { d: `M150 ${mid}C280 ${mid} 270 ${y} 404 ${y}` }),
+      svg("path", { d: `M150 ${mid}L378 ${y - 9}V${y + 9}Z`, class: "beam" }),
+      svg("path", { d: `M150 ${mid}C268 ${mid} 260 ${y} 378 ${y}` }),
       svg("rect", {
-        x: 408,
-        y: y - 17,
-        width: 146,
-        height: 34,
-        rx: 4,
+        x: 382,
+        y: y - 20,
+        width: 172,
+        height: 40,
+        rx: 5,
         class: "slab",
       }),
       svg(
         "text",
         {
-          x: 420,
-          y: y - 2,
+          x: 394,
+          y: y - 3,
           class: "node-title",
           ...(name.length > 12
-            ? { textLength: 88, lengthAdjust: "spacingAndGlyphs" }
+            ? { textLength: 100, lengthAdjust: "spacingAndGlyphs" }
             : {}),
         },
         name,
       ),
-      svg("text", { x: 420, y: y + 11, class: "node-status" }, status),
+      svg("text", { x: 394, y: y + 13, class: "node-status" }, status),
       svg(
         "text",
-        { x: 546, y: y + 4, class: "node-caption end" },
+        { x: 544, y: y + 4, class: "node-caption end" },
         `${row.present ? row.lines : "–"} ln`,
       ),
     );
@@ -3609,7 +3616,11 @@ export function fanDiagram<R extends FanRow>(
     svg(
       "text",
       { x: 70, y: mid + 13, "text-anchor": "middle", class: "node-caption" },
-      core ? `${core.lines} ln` : "not set",
+      core
+        ? `${core.lines} ln`
+        : options?.optionalCore
+          ? "optional"
+          : "not set",
     ),
   );
   root.append(source);
@@ -3636,7 +3647,7 @@ export function conveyorDiagram(
 ): Mechanism {
   const root = svg("svg", {
     class: "dia conveyor",
-    viewBox: "0 0 1000 214",
+    viewBox: "0 0 1000 226",
     role: "group",
     "aria-label": `Hook conveyor: ${stages.map(({ name }) => name).join(", then ")}`,
   });
@@ -3685,7 +3696,7 @@ export function conveyorDiagram(
     group.append(
       svg(
         "text",
-        { x, y: 16, "text-anchor": "middle", class: "node-title" },
+        { x, y: 20, "text-anchor": "middle", class: "node-title" },
         stage.name,
       ),
       svg("circle", { cx: x, cy: 96, r: 4.5, class: "station" }),
@@ -3707,12 +3718,12 @@ export function conveyorDiagram(
         bar,
         svg(
           "text",
-          { x, y: 178, "text-anchor": "middle", class: "gate-label" },
+          { x, y: 184, "text-anchor": "middle", class: "gate-label" },
           stage.guardWords,
         ),
         svg(
           "text",
-          { x, y: 192, "text-anchor": "middle", class: "node-caption" },
+          { x, y: 206, "text-anchor": "middle", class: "node-caption" },
           stage.guardNote,
         ),
       );
@@ -3744,7 +3755,7 @@ export function conveyorDiagram(
       group.append(
         svg(
           "text",
-          { x, y: 178, "text-anchor": "middle", class: "node-caption" },
+          { x, y: 184, "text-anchor": "middle", class: "node-caption" },
           stage.emptyWords,
         ),
       );
@@ -3832,7 +3843,7 @@ export function escapementDiagram(
     class: "dia escapement",
     viewBox: `0 0 1000 ${height}`,
     role: "group",
-    "aria-label": "Schedule firing timeline",
+    "aria-label": "Scheduled jobs timeline",
   });
   const x = (at: number) => fix(150 + at * 836);
   const axis = svg("g", { class: "axis" });

@@ -1,9 +1,9 @@
 # 22 · Simplify Keel vocabulary for first-time readers
 
-Status — Approved — Step 1 and Step 2 implemented under ADR-0023. Step 1
-(plain-language Studio, README, and `--help` copy) and Step 2 (thin CLI
-aliases `cleanup`, `inbox`, `skill-review` and Day-0 start-here help grouping)
-are shipped.
+Status — Implemented
+
+Steps 1 and 2 shipped under ADR-0023. See the [current command names and
+aliases](../cli-reference.md). Step 3 remains optional and deferred.
 
 ## Problem
 
@@ -27,6 +27,63 @@ first-session surfaces without needless schema churn.
 - Renaming the product (`Keel`) or third-party tools (`tmux`, `herdr`, …).
 - Rewriting historical ADR titles or merged PR subjects.
 - Shipping the rename in the same change as this specification.
+
+## First invocation
+
+Bare `keel` displays a local dashboard and exits 0 even under pressure.
+Use `keel run` for [enforced admission](20-host-housekeeping-and-yellow-admission.md#local-launch-contract).
+The default build lists nine commands in `--help`, in order.
+
+`init`, `status`, `run`, `workers`, `cleanup`, `decisions`, `ui`, `doctor`, `stop`.
+
+Builds without Studio omit `ui`. Use `keel help-all` for the full public
+catalog. All public commands retain individual help.
+
+An explicit `--config` wins. To opt in to a default policy, install a
+user-owned regular file at exactly one location.
+
+- For nonempty `XDG_CONFIG_HOME`, check only `$XDG_CONFIG_HOME/keel/fleet.yaml`.
+  Reject relative paths and parent traversal. Never fall back to HOME.
+- For unset or empty `XDG_CONFIG_HOME`, check only `~/.config/keel/fleet.yaml`.
+
+ADR-0002 prohibits home scanning. Never search other directories or load
+`./fleet.yaml` implicitly. Reject symlinks, unsafe ownership and writable
+paths that let other users replace the policy. Apply the same selection to
+Studio, `mcp`, `watch`, `inspect`, `network` and `accounts`. If discovery,
+ownership checks or parsing fail, bare `keel` and local `workers reap` warn
+on stderr, recommend `keel doctor` and continue locally. An explicit bad
+path remains an error. See the [CLI tests](../../tests/cli_day0_ux.rs).
+
+Manifest serialization also uses neutral identifiers (`coordinator_checkout`,
+`external-relay`, `coordinator-inbox`) with `serde(alias)` acceptance for
+legacy spellings (`firstmate_checkout`, `grok-bot`, `firstmate-inbox`). See
+ADR-0023.
+
+## First-session command contract
+
+- Bare `keel` recommends `keel init --write` when no config exists.
+  `keel init` previews YAML. The user writer and `--output FILE --apply`
+  print a confirmation and next command. Use `--json` for the full receipt.
+- `keel status` shows the configured host state and labels optional tools.
+  `keel doctor` reports invalid config in a failed `fleet_config` check,
+  continues local checks without using rejected peers and exits nonzero.
+  `keel decisions` prints each item's severity, ID, title, reason and available hint.
+- `keel stop --resume` is a visible alias of `--clear`. Both reset all
+  emergency flags. Active stops and exit 125 explain how to resume.
+- Studio enables controls on loopback. Use `--read-only` to disable them.
+  Watch starts read-only. **Reserve CLI control** reserves a lease for one
+  operator. The lease alone does not enable browser input. Piped startup
+  keeps the address on stdout and explains the mode on stderr.
+- Bash, Zsh and Fish completions follow public commands and visible aliases.
+  Stop completing Keel options at `--`. Keep terminal styling out of pipes
+  and serialized output. Honor `NO_COLOR`.
+
+[Day-0 checks](../../tests/cli_day0_ux.rs) cover help, recovery, output and
+completions. [Admission checks](../../tests/admission_enforcement.rs) cover
+the worker census and Studio report reuse. A launch always reads fresh pressure.
+Only a zero Yellow worker limit permits admission to omit the worker count.
+A fresh full Studio status can supply pressure evidence for the same manifest
+for 15 seconds. Preserve coverage and bypass reuse on explicit refresh.
 
 ## Inventory
 

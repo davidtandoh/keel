@@ -60,17 +60,16 @@ impl Drop for Workspace {
 }
 
 #[test]
-fn help_lists_every_v1_command() {
+fn help_all_lists_every_v1_command() {
     let output = Command::new(env!("CARGO_BIN_EXE_keel"))
-        .arg("--help")
+        .arg("help-all")
         .output()
         .unwrap();
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
-    let commands = help.split_once("Commands:\n").unwrap().1;
-    let commands = commands.split_once("\nOptions:").unwrap().0;
-    let names: Vec<_> = commands
+    let names: Vec<_> = help
         .lines()
+        .filter(|line| line.starts_with("  "))
         .filter_map(|line| line.split_whitespace().next())
         .collect();
     for command in [

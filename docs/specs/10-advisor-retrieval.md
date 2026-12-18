@@ -1,5 +1,7 @@
 # 10 · Evaluate knowledge base retrieval for the advisor
 
+Status — Implemented
+
 The owner requested experiments on 2026-12-13. This specification covers
 offline retrieval only. ADR-0011
 defines the boundary. [Spec 02](02-orchestration-and-stage-pipeline.md)

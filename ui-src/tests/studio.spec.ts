@@ -1,15 +1,24 @@
 import { test, expect, type Page } from "@playwright/test";
-// Workspaces open with the number keys 1 to 6.
+// Workspaces open with the number keys 1 to 9.
 const WORKSPACES = [
-  "Floor",
-  "Flows",
-  "Matrix",
-  "Method",
-  "Projects",
-  "Workers",
+  { id: "overview", label: "Overview" },
+  { id: "floor", label: "Floor" },
+  { id: "machines", label: "Machines" },
+  { id: "network", label: "Network" },
+  { id: "workers", label: "Workers" },
+  { id: "flows", label: "Tracing" },
+  { id: "method", label: "Method" },
+  { id: "projects", label: "Projects" },
+  { id: "decisions", label: "Decisions" },
 ];
-const show = (page: Page, name: string) =>
-  page.keyboard.press(String(WORKSPACES.indexOf(name) + 1));
+const show = async (page: Page, name: string) => {
+  // Studio writes the workspace fragment when its keyboard effects mount.
+  await page.waitForURL((url) => url.hash.startsWith("#/"));
+  const index = WORKSPACES.findIndex(
+    (w) => w.id === name.toLowerCase() || w.label === name,
+  );
+  return page.keyboard.press(String(index + 1));
+};
 const workers = [
   {
     host: "node-1",
@@ -113,7 +122,7 @@ const evidence: Record<string, unknown> = {
         },
       })),
     },
-    governor: { state: "GREEN" },
+    governor: { state: "GREEN", allow_background_spawns: true, reasons: [] },
     tool_matrix: {
       git: {
         hosts: {
@@ -213,6 +222,19 @@ const evidence: Record<string, unknown> = {
     ),
     playbooks: [{ name: "Testing", description: "Verify observable outcomes" }],
   },
+  control: { paused: false, block_new: false, revoke_l3: false },
+  decisions: { items: [], generated_utc: "2026-05-01T12:34:56Z" },
+  "auth/session": { interactive: false, mode: "read_only" },
+  jobs: { jobs: [] },
+  advise: { recommendations: [] },
+  "front-door": { enabled: false },
+  accounts: {
+    summary: { signed_in: 0, total_checks: 0, needs_attention: 0 },
+    profiles: [],
+    hosts: [],
+  },
+  coordinators: { hosts: [] },
+  network: { hosts: [] },
   factories: { factories: [] },
   loops: {
     milestones: [
@@ -250,7 +272,7 @@ test.beforeEach(async ({ page }) => {
   });
 });
 for (const theme of ["dark", "light"])
-  test(`${theme} shell draws the strip and six workspaces`, async ({
+  test(`${theme} shell draws the rail and all nine workspaces`, async ({
     page,
   }) => {
     const errors: string[] = [];
@@ -261,14 +283,21 @@ for (const theme of ["dark", "light"])
     );
     await page.goto("/");
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
-    const strip = page.getByRole("group", { name: "Live instruments" });
-    await expect(strip.getByRole("link", { name: "Keel" })).toBeVisible();
-    await expect(strip.getByText("GREEN")).toBeVisible();
-    await expect(strip.getByText("Rung 3")).toBeVisible();
-    const bar = page.getByRole("navigation", { name: "Workspaces" });
-    for (const [index, name] of WORKSPACES.entries()) {
-      await bar.getByRole("button", { name: `${index + 1} ${name}` }).click();
-      await expect(page.locator(`#${name.toLowerCase()}`)).toBeVisible();
+    const rail = page.getByRole("complementary", { name: "Keel navigation" });
+    await expect(rail.getByRole("link", { name: "Keel" })).toBeVisible();
+    await expect(rail.locator("summary .rail-state")).toHaveText("GREEN");
+    await expect(rail.getByText("Fleet")).toBeVisible();
+    for (const workspace of WORKSPACES) {
+      await rail.getByRole("button", { name: workspace.label }).click();
+      await expect(page.locator(`#${workspace.id}`)).toBeVisible();
+      if (workspace.id === "decisions") {
+        await expect(
+          page.getByRole("heading", { name: "Nothing needs you" }),
+        ).toBeVisible();
+        await expect(
+          page.getByText("Approvals and sign-ins will appear here."),
+        ).toBeVisible();
+      }
       expect(
         await page.evaluate(() => ({
           x: document.documentElement.scrollWidth - innerWidth,
@@ -278,6 +307,119 @@ for (const theme of ["dark", "light"])
     }
     expect(errors).toEqual([]);
   });
+test("Day-0 single-host shell starts with four core views and discloses all on demand", async ({
+  page,
+}) => {
+  await page.route("**/api/shell", (route) =>
+    route.fulfill({
+      json: {
+        ...(evidence.shell as object),
+        hosts: ["node-1"],
+        hosts_meta: {
+          "node-1": (evidence.shell as { hosts_meta: Record<string, unknown> })
+            .hosts_meta["node-1"],
+        },
+      },
+    }),
+  );
+  await page.goto("/");
+  const rail = page.getByRole("complementary", { name: "Keel navigation" });
+  await expect(rail.getByRole("button", { name: "Overview" })).toBeVisible();
+  await expect(rail.getByRole("button", { name: "Workers" })).toBeVisible();
+  await expect(rail.getByRole("button", { name: "Machines" })).toBeVisible();
+  await expect(rail.getByRole("button", { name: "Tracing" })).toBeVisible();
+  await expect(rail.getByRole("button", { name: "Decisions" })).toHaveCount(0);
+  await expect(rail.getByRole("button", { name: "Method" })).toHaveCount(0);
+  const overview = page.getByRole("region", { name: "Overview" });
+  await expect(overview.getByRole("heading", { level: 1 })).toHaveText(
+    "All clear",
+  );
+  await expect(overview.getByText("Nothing waiting")).toBeVisible();
+  await expect(
+    overview.getByRole("button", { name: /Open Floor|Network|Quota/ }),
+  ).toHaveCount(0);
+  const card = overview.locator(".ov-host");
+  expect(
+    await card.evaluate((el) => el.clientWidth / el.parentElement!.clientWidth),
+  ).toBeGreaterThan(0.98);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect(card).toHaveCSS("transition-duration", "0s");
+  const toggle = rail.getByRole("button", { name: /Show all views/ });
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await toggle.click();
+  await expect(
+    rail.getByRole("button", { name: "Show fewer views" }),
+  ).toHaveAttribute("aria-expanded", "true");
+  await expect(rail.getByRole("button", { name: "Decisions" })).toBeVisible();
+  await expect(rail.getByRole("button", { name: "Method" })).toBeVisible();
+});
+test("a failed source cannot leave a green verdict after refresh", async ({
+  page,
+}) => {
+  await page.goto("/");
+  const heading = page.locator("#overview h1");
+  await expect(heading).toHaveText("All clear");
+  await page.route("**/api/jobs**", (route) =>
+    route.fulfill({ status: 503, json: { error: "unavailable" } }),
+  );
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(heading).toHaveText("Some checks are unavailable");
+  await expect(page.locator("#overview .primary")).toHaveText("View details");
+  await page.getByRole("button", { name: "View details" }).click();
+  await expect(page.locator("#drawer")).toContainText(
+    "1 data source unavailable",
+  );
+  await page.unroute("**/api/jobs**");
+  await page.getByRole("button", { name: "Refresh checks" }).click();
+  await expect(heading).toHaveText("All clear");
+});
+test("single machine setup stays focused and fits a narrow screen", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/api/shell", (route) =>
+    route.fulfill({
+      json: {
+        ...(evidence.shell as object),
+        meta: { config_loaded: false },
+        hosts: ["node-1"],
+        topology: {},
+        hosts_meta: {
+          "node-1": (evidence.shell as { hosts_meta: Record<string, unknown> })
+            .hosts_meta["node-1"],
+        },
+      },
+    }),
+  );
+  await page.route("**/api/workers", (route) =>
+    route.fulfill({ json: { workers: [] } }),
+  );
+  await page.goto("/");
+  const overview = page.locator("#overview");
+  await expect(overview.getByRole("heading", { level: 1 })).toHaveText(
+    "Let's set up this machine",
+  );
+  await expect(overview.getByRole("listitem")).toHaveCount(3);
+  const step = overview.locator('[aria-current="step"]');
+  const title = await step.locator("strong").boundingBox();
+  const hint = await step.locator("p.hint").boundingBox();
+  expect(hint!.x).toBe(title!.x);
+  expect(hint!.width).toBe(title!.width);
+  await expect(overview.locator("code")).toHaveText("keel init --write");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await overview.getByRole("button", { name: "Hide setup" }).click();
+  await expect(
+    overview.getByRole("region", { name: "Control summary" }),
+  ).toBeVisible();
+  await overview.getByRole("button", { name: "Setup", exact: true }).click();
+  await overview.getByText("Show command").click();
+  await expect(
+    overview.getByRole("button", { name: "Copy keel init --write" }),
+  ).toBeVisible();
+  expect(
+    await overview.evaluate((el) => el.scrollWidth <= el.clientWidth),
+  ).toBe(true);
+});
 test("the console opens in Obsidian Dark by default", async ({ page }) => {
   await page.goto("/");
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
@@ -285,21 +427,23 @@ test("the console opens in Obsidian Dark by default", async ({ page }) => {
 test("keyboard palette, split dock and persisted theme", async ({ page }) => {
   await page.goto("/");
   await show(page, "Workers");
-  await page.getByRole("button", { name: "Pin", exact: true }).nth(0).click();
-  await page.getByRole("button", { name: "Pin", exact: true }).nth(1).click();
-  await expect(page.getByText("2-Pane Split Watch")).toBeVisible();
-  await expect(page.getByText("Watch Mode · read only")).toHaveCount(2);
+  const watch = page.getByRole("button", { name: "Watch", exact: true });
+  await watch.first().click();
+  await watch.first().click();
+  const dock = page.getByRole("complementary", { name: "Watching 2 agents" });
+  await expect(dock).toBeVisible();
+  await expect(dock.getByText("Watching", { exact: true })).toHaveCount(2);
   await page.getByRole("button", { name: "Toggle theme" }).click();
   await page.reload();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
-  await expect(page.getByText("2-Pane Split Watch")).toBeVisible();
+  await expect(dock).toBeVisible();
   await page.keyboard.press("Control+k");
   await page
     .getByRole("combobox", { name: "Search commands" })
     .fill("projects");
   await page.keyboard.press("Enter");
   await expect(
-    page.getByRole("heading", { name: "Workshop bench", exact: true }),
+    page.getByRole("heading", { name: "Projects", exact: true }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Minimize", exact: true }).click();
   await expect(
@@ -323,7 +467,10 @@ test("terminal renders under strict CSP with input locked", async ({
   });
   await page.goto("/");
   await show(page, "Workers");
-  await page.getByRole("button", { name: "Pin", exact: true }).first().click();
+  await page
+    .getByRole("button", { name: "Watch", exact: true })
+    .first()
+    .click();
   await page.getByRole("tab", { name: "Terminal", exact: true }).click();
   await expect(page.locator(".xterm-rows")).toContainText(
     "Watch terminal ready",
@@ -334,55 +481,107 @@ test("terminal renders under strict CSP with input locked", async ({
   ).toEqual([]);
 });
 
-test("takeover needs confirmation and handback relocks input", async ({
+test("CLI reservation requires milestone + confirmation on loop workers and release returns to Watch Mode", async ({
   page,
 }) => {
-  const input: (string | Buffer)[] = [];
+  await page.route("**/api/workers", (route) =>
+    route.fulfill({
+      json: {
+        workers: workers.map((w, idx) =>
+          idx === 0 ? { ...w, has_loop_lease: true } : w,
+        ),
+      },
+    }),
+  );
   await page.route("**/api/auth/session", (route) =>
-    route.fulfill({ json: { interactive: true, csrf_token: "fixture-token" } }),
+    route.fulfill({
+      json: {
+        interactive: true,
+        mode: "local_interactive",
+        csrf_token: "fixture-token",
+      },
+    }),
   );
   await page.route("**/api/workers/*/takeover", (route) =>
-    route.fulfill({ json: { write_enabled: true } }),
+    route.fulfill({
+      json: {
+        write_enabled: false,
+        terminal_transport: "cli_only",
+        mode: "takeover",
+        milestone: "m1-feature",
+        receipt: {},
+      },
+    }),
   );
   await page.route("**/api/workers/*/handback", (route) =>
-    route.fulfill({ json: { write_enabled: false } }),
+    route.fulfill({
+      json: {
+        write_enabled: false,
+        mode: "watch",
+        milestone: "m1-feature",
+        receipt: {},
+      },
+    }),
   );
-  await page.routeWebSocket("**/api/workers/*/terminal", (socket) => {
-    socket.send(JSON.stringify({ type: "mode_change", write_enabled: true }));
-    socket.onMessage((message) => {
-      if (typeof message !== "string") input.push(message);
-    });
-  });
   await page.goto("/");
   await show(page, "Workers");
-  await page
-    .getByRole("button", { name: "Take Over…", exact: true })
-    .first()
-    .click();
-  await expect(page.getByRole("dialog")).toBeVisible();
+  const roster = page
+    .getByRole("table")
+    .filter({ has: page.getByRole("columnheader", { name: "Agent" }) });
+  await expect(roster.getByRole("columnheader")).toHaveText([
+    "Status",
+    "Agent",
+    "Doing now",
+    "Age",
+    "Action",
+  ]);
   await expect(
-    page.getByRole("button", { name: "Confirm Take Over" }),
+    roster.getByRole("button", { name: "Take control" }),
+  ).toHaveCount(0);
+  await roster
+    .getByRole("button", { name: /Codex · node-1 · feature\/sample/ })
+    .click();
+  const drawer = page.locator("#drawer");
+  await expect(drawer.getByText("PID 41", { exact: true })).toBeVisible();
+  await drawer.getByRole("button", { name: "Take control" }).click();
+  const dialog = page.getByRole("dialog", { name: "Take control?" });
+  await expect(dialog).toBeVisible();
+  await expect(
+    dialog.getByRole("button", { name: "Take control" }),
   ).toBeDisabled();
-  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   await page.getByRole("tab", { name: "Terminal", exact: true }).click();
   const keyboard = page.locator(".xterm-helper-textarea");
   await expect(keyboard).toHaveAttribute("readonly", "");
-  await page.getByRole("button", { name: "Take Over", exact: true }).click();
-  await page.getByLabel("Operator reason").fill("Inspect blocked command");
-  await page.getByRole("button", { name: "Confirm Take Over" }).click();
-  await expect(page.locator(".mode-line")).toContainText("Human Driving");
-  await expect(keyboard).not.toHaveAttribute("readonly", "");
-  await keyboard.press("x");
-  await expect.poll(() => input.length).toBe(1);
-  await page.getByRole("button", { name: "Hand Back to Agent" }).click();
+  await page
+    .getByRole("complementary", { name: "Watching 1 agent" })
+    .getByRole("button", { name: "Take control" })
+    .click();
+  await expect(dialog.getByText("Add a task ID to continue.")).toBeVisible();
+  await dialog.getByLabel("Task ID").fill("m1-feature");
+  await dialog
+    .getByLabel("Why are you taking over?")
+    .fill("Inspect blocked command");
+  await dialog.getByRole("button", { name: "Take control" }).click();
+  const dock = page.getByRole("complementary", {
+    name: /^Watching \d+ agents?$/,
+  });
+  await expect(dock.locator(".mode-line")).toContainText("You're in control");
+  await expect(dock.locator(".mode-line button")).toHaveCount(1);
+  await expect(
+    dock.getByRole("button", { name: "Watch", exact: true }),
+  ).toHaveCount(0);
   await expect(keyboard).toHaveAttribute("readonly", "");
+  await expect(dock.getByRole("note", { name: "CLI attach" })).toBeVisible();
+  await dock.getByRole("button", { name: "Hand back" }).click();
+  await expect(dock.locator(".mode-line")).toContainText("Watching");
 });
 
 test("mechanisms respond to the keyboard and open inspectors", async ({
   page,
 }) => {
   await page.goto("/");
-  await show(page, "Matrix");
+  await show(page, "Machines");
   await expect(
     page.getByRole("group", { name: "Factory stack with five layers" }),
   ).toBeVisible();
@@ -390,9 +589,7 @@ test("mechanisms respond to the keyboard and open inspectors", async ({
   await expect(
     page.getByRole("button", { name: "Explode stack" }),
   ).toBeVisible();
-  await page
-    .getByRole("button", { name: /Sync Fleet \(Plan → Confirm\)/ })
-    .click();
+  await page.getByRole("button", { name: "Sync fleet", exact: true }).click();
   await expect(page.getByRole("dialog", { name: /Fleet sync/ })).toBeVisible();
   await page.keyboard.press("Escape");
   await show(page, "Method");
@@ -435,10 +632,47 @@ test("low CPU activity remains Working and filters by host", async ({
   await expect(page.locator("#workers tbody tr")).toHaveCount(1);
   await expect(page.locator("#workers tbody")).toContainText("Working");
   await page.getByRole("button", { name: "node-2", exact: true }).click();
-  await expect(page.locator("#workers tbody")).toContainText(
-    "No active workers matching current filter",
-  );
+  await expect(page.locator("#workers table")).toHaveCount(0);
+  await expect(
+    page.getByText("No active workers matching current filter"),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Working only" }).click();
+  await expect(page.locator("#workers tbody tr")).toHaveCount(1);
 });
+for (const demo of [false, true]) {
+  test(`Pop out keeps the selected ${demo ? "demo" : "live"} worker on reload`, async ({
+    page,
+    context,
+  }) => {
+    const shell = evidence.shell as { meta: object };
+    const snapshot = { ...shell, meta: { ...shell.meta, demo } };
+    await page.route("**/api/shell", (route) =>
+      route.fulfill({ json: snapshot }),
+    );
+    await context.route("**/api/**", (route) => {
+      const key = new URL(route.request().url()).pathname.slice(5);
+      return route.fulfill({
+        json: key === "shell" ? snapshot : (evidence[key] ?? {}),
+      });
+    });
+    await page.goto("/#/workers");
+    await page
+      .getByRole("row", { name: /node-2/ })
+      .getByRole("button", { name: "Watch", exact: true })
+      .click();
+    const opened = page.waitForEvent("popup");
+    await page.getByRole("button", { name: "Pop out" }).click();
+    const popup = await opened;
+    const dock = popup.getByRole("complementary", { name: "Watching 1 agent" });
+    await expect(popup).toHaveURL(/\/#dock(?:\/\d+)?$/);
+    await expect(dock).toContainText("node-2 / 42");
+    await popup.waitForLoadState("networkidle");
+    await popup.reload({ waitUntil: "networkidle" });
+    await expect(dock).toContainText("node-2 / 42");
+    await expect(popup.getByRole("main")).toBeHidden();
+    await popup.close();
+  });
+}
 test("four pinned panes persist through tab navigation", async ({ page }) => {
   await page.route("**/api/workers", (route) =>
     route.fulfill({
@@ -454,7 +688,10 @@ test("four pinned panes persist through tab navigation", async ({ page }) => {
   await page.goto("/");
   await show(page, "Workers");
   for (let i = 0; i < 4; i++)
-    await page.getByRole("button", { name: "Pin", exact: true }).nth(i).click();
+    await page
+      .getByRole("button", { name: "Watch", exact: true })
+      .first()
+      .click();
   await expect(page.locator(".worker-pane")).toHaveCount(4);
   await show(page, "Method");
   await expect(page.locator(".worker-pane")).toHaveCount(4);
@@ -466,8 +703,8 @@ test("narrow screens keep diagrams inside local scrollers", async ({
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/");
-  for (const name of WORKSPACES) {
-    await show(page, name);
+  for (const workspace of WORKSPACES) {
+    await show(page, workspace.id);
     expect(
       await page.evaluate(
         () => document.documentElement.scrollWidth <= innerWidth,
@@ -547,20 +784,22 @@ test("configured control plane opens separately and a paused milestone leads to 
   await expect(link).toHaveAttribute("target", "_blank");
   await page.getByRole("button", { name: /sample.*paused/i }).click();
   await expect(page.locator("#workers")).toBeVisible();
-  await expect(page.locator("#drawer")).toContainText("Build · parallel");
+  await expect(page.locator("#drawer")).toContainText("Build");
 });
-test("compact instruments leave space for the floor and keep secondary controls reachable", async ({
+test("compact mobile shell keeps Overview visible and controls reachable", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/");
-  await expect(page.getByRole("link", { name: /Omnigent/ })).toHaveCount(0);
-  await expect(page.locator("#floor")).toBeVisible();
-  expect((await page.locator("#floor").boundingBox())!.y).toBeLessThan(270);
-  await page.getByRole("button", { name: "Instruments" }).click();
-  await expect(page.getByText("Provider quota", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "Instruments" }).click();
-  await page.getByRole("button", { name: "Tools", exact: true }).click();
+  await expect(page.locator("#overview")).toBeVisible();
+  const navToggle = page.getByRole("button", { name: "Toggle navigation" });
+  await expect(navToggle).toHaveAttribute("aria-expanded", "false");
+  await navToggle.click();
+  await expect(navToggle).toHaveAttribute("aria-expanded", "true");
+  const rail = page.getByRole("complementary", { name: "Keel navigation" });
+  await rail.getByText("Health", { exact: true }).click();
+  await expect(rail.getByRole("button", { name: /Governor/ })).toBeVisible();
+  await page.keyboard.press("Escape");
   await expect(
     page.getByRole("button", { name: "Toggle theme" }),
   ).toBeVisible();
@@ -592,7 +831,9 @@ test("Method separates zero observed uses from missing telemetry", async ({
   await expect(unused.getByRole("button", { name: "unknown" })).toHaveCount(0);
   await expect(unused.getByRole("button", { name: "archive" })).toHaveCount(0);
   await unused.getByRole("button", { name: "standby" }).click();
-  await page.getByText("Does this skill help this model?").click();
+  await page
+    .getByRole("button", { name: "Does this skill help this model?" })
+    .click();
   await expect(page.getByText(/Missing model or activation/)).toBeVisible();
 });
 
@@ -642,7 +883,7 @@ test("Method shows measured benefit separately from session latency", async ({
 
 test.describe("Fleet freshness", () => {
   test.use({ hasTouch: true });
-  test("Workers opens fleet freshness on demand and returns to live workers", async ({
+  test("Machines opens fleet freshness on demand and returns to Machines", async ({
     page,
   }) => {
     const expected = "F".repeat(64);
@@ -675,6 +916,10 @@ test.describe("Fleet freshness", () => {
     });
     await page.goto("/");
     await show(page, "Workers");
+    await expect(
+      page.getByRole("button", { name: "Fleet freshness" }),
+    ).toHaveCount(0);
+    await show(page, "Machines");
     await page.getByRole("button", { name: "Fleet freshness" }).click();
     await expect(page.getByText("team/core")).toBeVisible();
     await expect(page.getByText("p95 45 ms")).toBeVisible();
@@ -702,10 +947,8 @@ test.describe("Fleet freshness", () => {
     await expect(
       page.getByText(/Could not load the local export/),
     ).toBeVisible();
-    await page.getByRole("button", { name: /Live workers/ }).click();
-    await expect(
-      page.getByRole("heading", { name: "Live workers" }),
-    ).toBeVisible();
+    await page.getByRole("button", { name: "← Machines" }).click();
+    await expect(page.getByRole("heading", { name: "Machines" })).toBeVisible();
     await page.getByRole("button", { name: "Fleet freshness" }).click();
     await expect(
       page.getByText(/Could not load the local export/),
@@ -746,11 +989,597 @@ test("Method separates approval, transfer problems and snapshot freshness", asyn
   );
   await page.goto("/");
   await show(page, "Method");
-  await page.getByRole("button", { name: /PAK proposals · stale/ }).click();
+  await page.getByRole("button", { name: /Method proposals · stale/ }).click();
   await expect(page.getByText("Conflicting copies")).toBeVisible();
-  const inspector = page.getByRole("complementary", { name: "PAK proposals" });
+  const inspector = page.getByRole("complementary", {
+    name: "Method proposals",
+  });
   await expect(inspector.getByText("In sync", { exact: true })).toBeVisible();
   await expect(page.getByText(/Partial scan/)).toBeVisible();
   await expect(page.getByText(/over a day old/)).toBeVisible();
-  await expect(page.getByRole("button", { name: /^Approve/ })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /^Approve\b/ })).toHaveCount(0);
+});
+
+test("Add Machine wizard discovers peers, pins unknown host key, and confirms host.onboard", async ({
+  page,
+}) => {
+  let confirmed = false;
+  await page.route("**/api/auth/session", (route) =>
+    route.fulfill({
+      json: {
+        interactive: true,
+        mode: "local_interactive",
+        csrf_token: "pw-csrf",
+      },
+    }),
+  );
+  await page.route("**/api/hosts/discover", (route) =>
+    route.fulfill({
+      json: {
+        tailscale_available: true,
+        ssh_config_checked: true,
+        notes: [],
+        candidates: [
+          {
+            id: "node-3",
+            label: "node-3",
+            source: "tailscale",
+            host: "node-3.tailnet.ts.net",
+            ip: "100.64.0.13",
+            os: "linux",
+            online: true,
+            supported: true,
+            in_fleet: confirmed,
+            suggested_profile: "linux-worker",
+            suggested_user: "tester",
+            suggested_identity: "tester@node-3.tailnet.ts.net",
+          },
+        ],
+      },
+    }),
+  );
+  await page.route("**/api/hosts/probe", (route) =>
+    route.fulfill({
+      json: {
+        probe: {
+          status: "unknown_host_key",
+          summary: "Host key not pinned",
+          host_key: {
+            host: "node-3.tailnet.ts.net",
+            fingerprint: "SHA256:playwrightMockKeyFingerprint",
+            key_line: "node-3.tailnet.ts.net ssh-ed25519 AAAA",
+            verify_command: "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub",
+          },
+          diagnostic: "",
+        },
+        id: "node-3",
+        profile: "linux-worker",
+        identity: "tester@node-3.tailnet.ts.net",
+        host: "node-3.tailnet.ts.net",
+        config_path: "/home/tester/.config/keel/fleet.yaml",
+        yaml_preview: "schema_version: '2'\nrung: 3\n",
+        already_in_fleet: false,
+      },
+    }),
+  );
+  await page.route("**/api/actions/plan", (route) =>
+    route.fulfill({
+      json: {
+        plan_id: "plan-node-3",
+        action_id: "host.onboard",
+        summary: "Onboard host into fleet manifest",
+        command_preview:
+          "keel host add --id node-3 --profile linux-worker --apply",
+        affected_paths: [
+          "/home/tester/.config/keel/fleet.yaml",
+          "/home/tester/.config/keel/known_hosts",
+        ],
+        expires_utc: "2026-12-15T19:00:00Z",
+      },
+    }),
+  );
+  await page.route("**/api/actions/confirm", (route) => {
+    confirmed = true;
+    return route.fulfill({
+      json: {
+        receipt_id: "rcpt-node-3",
+        plan_id: "plan-node-3",
+        action_id: "host.onboard",
+        status: "succeeded",
+        summary: "Onboard host into fleet manifest",
+        output_preview: "Added node-3 to /home/tester/.config/keel/fleet.yaml",
+        created_utc: "2026-12-15T18:00:00Z",
+      },
+    });
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "Add machine" }).first().click();
+  const modal = page.getByRole("dialog", { name: "Add machine" });
+  await expect(modal.getByText("node-3")).toBeVisible();
+  await modal.getByRole("button", { name: "Test & preview" }).click();
+  await expect(
+    modal.getByText("SHA256:playwrightMockKeyFingerprint"),
+  ).toBeVisible();
+  await modal.getByRole("checkbox").check();
+  await modal.getByRole("button", { name: "Review & add machine" }).click();
+  await modal.getByRole("button", { name: "Confirm & add machine" }).click();
+  await expect(modal.getByText(/Added node-3/)).toBeVisible();
+  expect(confirmed).toBe(true);
+});
+
+test("Decisions 1-click remediation plans and confirms housekeep.safe_reclaim", async ({
+  page,
+}) => {
+  let confirmed = false;
+  await page.route("**/api/auth/session", (route) =>
+    route.fulfill({
+      json: {
+        interactive: true,
+        mode: "local_interactive",
+        csrf_token: "pw-csrf",
+      },
+    }),
+  );
+  await page.route("**/api/decisions", (route) =>
+    route.fulfill({
+      json: {
+        generated_utc: "2026-12-15T12:00:00Z",
+        account_evidence: "available",
+        coordinator_evidence: "available",
+        items: [
+          {
+            id: "host_swap:node-1",
+            source: "keel_job",
+            severity: "warning",
+            host: "node-1",
+            title: "node-1: 3.8 GiB cold swap",
+            why: "Run `keel housekeep` on `node-1` to reclaim caches.",
+            action_id: "housekeep.safe_reclaim",
+            action_params: { host: "node-1" },
+            command_hint: "keel housekeep --host node-1 --tier safe --apply",
+          },
+        ],
+      },
+    }),
+  );
+  await page.route("**/api/actions/plan", (route) =>
+    route.fulfill({
+      json: {
+        plan_id: "plan-hk-node-1",
+        action_id: "housekeep.safe_reclaim",
+        summary: "Reclaim Tier 1 caches on node-1",
+        command_preview: "keel housekeep --host node-1 --tier safe --apply",
+        blast_radius: "Tier 1 regenerable caches only",
+        affected_paths: ["~/.cache/uv"],
+        expires_utc: "2026-12-15T20:00:00Z",
+        requires_confirm: true,
+        preview: { total_estimated_reclaimable_bytes: 1048576 },
+      },
+    }),
+  );
+  await page.route("**/api/actions/confirm", (route) => {
+    confirmed = true;
+    return route.fulfill({
+      json: {
+        receipt_id: "rcpt-hk-1",
+        plan_id: "plan-hk-node-1",
+        action_id: "housekeep.safe_reclaim",
+        status: "succeeded",
+        summary: "Reclaimed 1.0 MiB",
+        output_preview: "Reclaimed ~/.cache/uv",
+        created_utc: "2026-12-15T19:00:00Z",
+      },
+    });
+  });
+
+  await page.goto("/");
+  await show(page, "Decisions");
+  await expect(
+    page.getByText("Run keel housekeep on node-1 to reclaim caches."),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Delete reclaimable files" }).click();
+  const drawer = page.locator("#drawer");
+  await expect(drawer).toContainText("Reclaim Tier 1 caches on node-1");
+  await drawer
+    .getByRole("button", { name: "Delete reclaimable files" })
+    .click();
+  await expect(drawer).toContainText("Reclaimed 1.0 MiB");
+  expect(confirmed).toBe(true);
+});
+
+test("Watch auto-expands minimized dock, renders rich activity cards, and supports glass handoff", async ({
+  page,
+}) => {
+  await page.route("**/api/workers", (route) =>
+    route.fulfill({
+      json: {
+        workers: [
+          {
+            ...workers[0],
+            glass_kind: "rex",
+            glass_url: "https://rex.example.org/session/41",
+            has_loop_lease: false,
+          },
+        ],
+      },
+    }),
+  );
+  await page.route("**/api/workers/activity**", (route) =>
+    route.fulfill({
+      json: {
+        events: [
+          {
+            kind: "user",
+            timestamp: "12:00",
+            label: "User",
+            preview: "Check build failures",
+          },
+          {
+            kind: "thought",
+            timestamp: "12:01",
+            label: "Thinking",
+            preview: "Inspecting logs",
+          },
+          {
+            kind: "output",
+            timestamp: "12:02",
+            label: "Assistant",
+            preview: "All checks now pass.",
+          },
+          {
+            kind: "tool",
+            timestamp: "12:03",
+            label: "Bash",
+            preview: "cargo test",
+          },
+        ],
+      },
+    }),
+  );
+
+  await page.goto("/");
+  await show(page, "Workers");
+  await expect(page.getByRole("link", { name: "Open in Rex" })).toBeVisible();
+  await page
+    .getByRole("button", { name: "Watch", exact: true })
+    .first()
+    .click();
+
+  const dock = page.getByRole("complementary", { name: "Watching 1 agent" });
+  await expect(dock).toContainText("Live Watch Dock · Watching 1 agent");
+  await expect(dock).toContainText("Check build failures");
+  await expect(dock).toContainText("All checks now pass.");
+
+  await dock.getByRole("button", { name: "Minimize", exact: true }).click();
+  await expect(
+    dock.getByRole("button", { name: "Restore dock" }),
+  ).toBeVisible();
+
+  // Watching toggles the pin off. Activate the row to reopen its pane.
+  await page.getByRole("row", { name: /Watching/ }).press("Enter");
+  await expect(dock.getByRole("button", { name: "Minimize" })).toBeVisible();
+
+  await dock.getByRole("button", { name: "Conversation", exact: true }).click();
+  await expect(dock).not.toContainText("cargo test");
+  await expect(dock).toContainText("Check build failures");
+});
+
+test("Setup Hub modal configures tracing and Method kit via Plan -> Confirm", async ({
+  page,
+}) => {
+  let applied = false;
+  await page.route("**/api/auth/session", (route) =>
+    route.fulfill({
+      json: {
+        interactive: true,
+        mode: "local_interactive",
+        csrf_token: "pw-csrf",
+      },
+    }),
+  );
+  await page.route("**/api/tracing", (route) =>
+    route.fulfill({ json: { status: "unconfigured" } }),
+  );
+  await page.route("**/api/setup/state", (route) =>
+    route.fulfill({
+      json: {
+        config_path: "/home/tester/.config/keel/fleet.yaml",
+        config_exists: true,
+        config_digest: "digest123",
+        rung: 2,
+        hosts: [{ id: "node-1", profile: "laptop", connection_kind: "local" }],
+        tracing: {
+          configured: false,
+          export_from: [],
+          availability: {
+            collectors_on_path: ["otelcol"],
+            harness_hints: [
+              { agent: "antigravity", config_present: true, configured: false },
+            ],
+            default_loopback_endpoint: "http://127.0.0.1:4318",
+          },
+        },
+        schedules: { count: 0, presets_configured: [], items: [] },
+        method: {
+          configured: false,
+          skill_roots: [],
+          detected_kits: [
+            {
+              path: "~/workspace/starter-kit",
+              label: "starter-kit",
+              has_core_md: true,
+              has_skills_dir: true,
+              skill_count: 8,
+            },
+          ],
+        },
+      },
+    }),
+  );
+  await page.route("**/api/actions/plan", (route) =>
+    route.fulfill({
+      json: {
+        plan_id: "plan-setup-tracing",
+        action_id: "setup.tracing",
+        summary: "Configure OTLP tracing on node-1",
+        command_preview: "keel tracing setup --primary node-1 --apply",
+        affected_paths: ["/home/tester/.config/keel/fleet.yaml"],
+        expires_utc: "2026-12-15T20:00:00Z",
+        requires_confirm: true,
+        preview: {
+          rendered_yaml: "topology:\n  tracing:\n    primary_host: node-1\n",
+          agent_previews: [],
+        },
+      },
+    }),
+  );
+  await page.route("**/api/actions/confirm", (route) => {
+    applied = true;
+    return route.fulfill({
+      json: {
+        receipt_id: "rcpt-setup-1",
+        plan_id: "plan-setup-tracing",
+        action_id: "setup.tracing",
+        status: "succeeded",
+        summary: "Tracing configured on node-1",
+        output_preview: "Saved fleet.yaml",
+        created_utc: "2026-12-15T19:00:00Z",
+      },
+    });
+  });
+
+  await page.goto("/");
+  await show(page, "Tracing");
+  await page
+    .getByRole("button", { name: "Set up tracing", exact: true })
+    .click();
+  const modal = page.getByRole("dialog", { name: "Configure Keel Studio" });
+  await expect(modal).toBeVisible();
+  await modal.getByRole("button", { name: "Preview Tracing Plan" }).click();
+  await expect(modal).toContainText("Configure OTLP tracing on node-1");
+  await modal.getByRole("button", { name: "Confirm & Apply" }).click();
+  await expect(modal).toContainText("Tracing configured on node-1");
+  expect(applied).toBe(true);
+});
+
+test("Pressure Recovery drawer shows swap holders and plans host.tune_resources", async ({
+  page,
+}) => {
+  let tuned = false;
+  await page.route("**/api/auth/session", (route) =>
+    route.fulfill({
+      json: {
+        interactive: true,
+        mode: "local_interactive",
+        csrf_token: "pw-csrf",
+      },
+    }),
+  );
+  await page.route("**/api/status", (route) =>
+    route.fulfill({
+      json: {
+        status: {
+          hosts: [
+            {
+              id: "node-1",
+              data: {
+                os: "Linux",
+                metrics: {
+                  ram_total_bytes: 32 * 1024 ** 3,
+                  ram_used_bytes: 16 * 1024 ** 3,
+                  swap_used_bytes: 4 * 1024 ** 3,
+                  free_disk_bytes: 120 * 1024 ** 3,
+                  swap_attribution: {
+                    cause: "cold_swap",
+                    top_processes: [
+                      {
+                        pid: 4444,
+                        command: "node language-server",
+                        bytes: 2 * 1024 ** 3,
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            { id: "node-2", error: "ssh unreachable" },
+          ],
+        },
+        governor: {
+          state: "RED",
+          allow_background_spawns: false,
+          reasons: ["Swap RED"],
+        },
+        tool_matrix: {},
+      },
+    }),
+  );
+  await page.route("**/api/housekeep**", (route) =>
+    route.fulfill({
+      json: {
+        hosts: [
+          {
+            host_id: "node-1",
+            status: "ok",
+            report: {
+              estimated_reclaimable_bytes: 1024 ** 3,
+              pressure_cause: "cold_swap",
+              candidates: [],
+            },
+          },
+        ],
+      },
+    }),
+  );
+  await page.route("**/api/actions/plan", (route) =>
+    route.fulfill({
+      json: {
+        plan_id: "plan-tune-1",
+        action_id: "host.tune_resources",
+        summary: "Set cold_swap_ceiling_mb=4608 for node-1",
+        command_preview: "keel housekeep --tune node-1",
+        blast_radius: "Updates fleet.yaml resource policy",
+        affected_paths: ["/home/tester/.config/keel/fleet.yaml"],
+        expires_utc: "2026-12-15T20:00:00Z",
+        requires_confirm: true,
+        preview: { rendered_yaml: "cold_swap_ceiling_mb: 4608\n" },
+      },
+    }),
+  );
+  await page.route("**/api/actions/confirm", (route) => {
+    tuned = true;
+    return route.fulfill({
+      json: {
+        receipt_id: "rcpt-tune-1",
+        plan_id: "plan-tune-1",
+        action_id: "host.tune_resources",
+        status: "succeeded",
+        summary: "Updated threshold for node-1",
+        output_preview: "Updated fleet.yaml",
+        created_utc: "2026-12-15T19:00:00Z",
+      },
+    });
+  });
+
+  await page.goto("/");
+  await expect(page.getByText("1 can't take work · 1 offline")).toBeVisible();
+  await page
+    .getByRole("button", { name: "Free up memory", exact: true })
+    .click();
+  const drawer = page.locator("#drawer");
+  await expect(drawer).toContainText("PID 4444 · node language-server");
+  await drawer
+    .getByRole("button", { name: "Save pressure thresholds" })
+    .click();
+  await expect(drawer).toContainText(
+    "Set cold_swap_ceiling_mb=4608 for node-1",
+  );
+  await drawer
+    .getByRole("button", { name: "Save pressure thresholds" })
+    .click();
+  await expect(drawer).toContainText("Updated threshold for node-1");
+  expect(tuned).toBe(true);
+});
+
+test("Tracing keeps steps legible with every drawer", async ({ page }) => {
+  await page.route("**/api/traces", (route) =>
+    route.fulfill({
+      json: {
+        status: "ok",
+        traces: [
+          {
+            trace_id: "sample",
+            summary_title: "Sample trace",
+            duration_ms: 9200,
+          },
+        ],
+      },
+    }),
+  );
+  await page.route("**/api/traces/sample", (route) =>
+    route.fulfill({
+      json: {
+        status: "ok",
+        headline: "Sample trace",
+        steps: [
+          "User prompt",
+          "Review changes",
+          "a_very_long_unbroken_tool_label_that_must_not_wrap",
+        ].map((label, index) => ({
+          step_id: String(index),
+          kind: "tool",
+          label,
+          duration_ms: 4600,
+          pct_of_total: 50,
+          status: "ok",
+        })),
+      },
+    }),
+  );
+  await page.route("**/api/sessions", (route) =>
+    route.fulfill({
+      json: {
+        recent: [
+          {
+            session_id: "sample",
+            harness: "codex",
+            turn_count: 2,
+            preview: "Sample session",
+          },
+        ],
+      },
+    }),
+  );
+  await page.route("**/api/decisions", (route) =>
+    route.fulfill({
+      json: {
+        items: [
+          {
+            id: "review",
+            source: "keel_job",
+            severity: "warning",
+            title: "Review sample",
+            why: "Review needed",
+            action_id: "housekeep.safe_reclaim",
+          },
+        ],
+      },
+    }),
+  );
+  await page.goto("/#/tracing");
+  await page.getByRole("button", { name: /Sample trace/ }).click();
+  const labels = page.locator(".trace-story .trace-step-name > span");
+  await expect(labels.first()).toBeVisible();
+  for (const width of [1920, 1440, 1301, 1300, 1101, 1100, 901, 900]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const drawer of ["collector", "session", "waiting"]) {
+      if (drawer === "collector")
+        await page.getByRole("button", { name: /^Trace collector\./ }).click();
+      else if (drawer === "session") {
+        await page.keyboard.press("/");
+        await page.getByRole("option", { name: /Codex session/ }).click();
+      } else {
+        await page.keyboard.press("/");
+        await page
+          .getByRole("dialog")
+          .getByText("Review sample", { exact: true })
+          .click();
+      }
+      await expect(page.locator(".drawer.is-open")).toBeVisible();
+      await expect
+        .poll(
+          async () => (await page.locator(".trace-story").boundingBox())!.width,
+          { message: `${width}px with ${drawer}` },
+        )
+        .toBeGreaterThanOrEqual(288);
+      for (const label of await labels.all()) {
+        const box = await label.boundingBox();
+        expect(box!.height).toBeLessThan(30);
+        expect(box!.width).toBeGreaterThan(40);
+      }
+      await page.keyboard.press("Escape");
+      await expect(page.locator(".drawer.is-open")).toHaveCount(0);
+    }
+  }
 });

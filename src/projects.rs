@@ -424,20 +424,20 @@ fn audit(root: &Path, name: &str, cache_root: &Path) -> Value {
     }
     project
 }
-pub fn discover(workspace: Option<&Path>) -> Result<Value> {
-    let root = if let Some(path) = workspace {
-        path.to_owned()
-    } else {
-        crate::sessions::home()?.join("workspace")
+fn is_scratch_worktree_dir(name: &str) -> bool {
+    name == "keel-workers" || name == ".treehouse" || name.starts_with("wt-")
+}
+
+pub(crate) fn workspace_repo_roots(workspace: &Path) -> Vec<(String, PathBuf)> {
+    if !exists_dir(workspace) {
+        return Vec::new();
+    }
+    let Ok(entries) = bounded_entries(workspace, 64) else {
+        return Vec::new();
     };
-    ensure!(
-        exists_dir(&root),
-        "workspace directory unavailable or symlinked"
-    );
-    let cache = root.join(".keel/projects");
-    let mut projects = Vec::new();
-    for entry in bounded_entries(&root, 64)? {
-        if projects.len() >= 64 {
+    let mut repos = Vec::new();
+    for entry in entries {
+        if repos.len() >= 64 {
             break;
         }
         let Ok(kind) = entry.file_type() else {
@@ -453,8 +453,11 @@ pub fn discover(workspace: Option<&Path>) -> Result<Value> {
         let Some(name) = entry.file_name().into_string().ok() else {
             continue;
         };
+        if is_scratch_worktree_dir(&name) {
+            continue;
+        }
         if exists_dir(&path.join(".git")) {
-            projects.push(audit(&path, &name, &cache));
+            repos.push((name, path));
             continue;
         }
         if exists_file(&path.join(".git")) || name.starts_with('.') {
@@ -462,7 +465,7 @@ pub fn discover(workspace: Option<&Path>) -> Result<Value> {
         }
         if let Ok(nested) = bounded_entries(&path, 32) {
             for child in nested {
-                if projects.len() >= 64 {
+                if repos.len() >= 64 {
                     break;
                 }
                 let Ok(child_kind) = child.file_type() else {
@@ -472,16 +475,37 @@ pub fn discover(workspace: Option<&Path>) -> Result<Value> {
                     continue;
                 }
                 let child_path = child.path();
-                if !exists_dir(&child_path) || !exists_dir(&child_path.join(".git")) {
-                    continue;
-                }
                 let Some(child_name) = child.file_name().into_string().ok() else {
                     continue;
                 };
-                projects.push(audit(&child_path, &format!("{name}/{child_name}"), &cache));
+                if is_scratch_worktree_dir(&child_name) {
+                    continue;
+                }
+                if !exists_dir(&child_path) || !exists_dir(&child_path.join(".git")) {
+                    continue;
+                }
+                repos.push((format!("{name}/{child_name}"), child_path));
             }
         }
     }
+    repos
+}
+
+pub fn discover(workspace: Option<&Path>) -> Result<Value> {
+    let root = if let Some(path) = workspace {
+        path.to_owned()
+    } else {
+        crate::sessions::home()?.join("workspace")
+    };
+    ensure!(
+        exists_dir(&root),
+        "workspace directory unavailable or symlinked"
+    );
+    let cache = root.join(".keel/projects");
+    let projects: Vec<_> = workspace_repo_roots(&root)
+        .into_iter()
+        .map(|(name, path)| audit(&path, &name, &cache))
+        .collect();
     let hubs = projects
         .iter()
         .filter(|p| p["kind"] == "context_hub")

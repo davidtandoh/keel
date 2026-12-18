@@ -4,22 +4,35 @@ import { plural, words } from "../format";
 import { harnessName, projectionLabels } from "../vocab";
 import { grouped, type Api } from "../console/model";
 import { useConsole, type Console } from "../console/store";
+import { BrandMark } from "../components/BrandMark";
+import { ChipGroup } from "../components/ChipGroup";
+import { DomainIcon } from "../components/icons";
 import {
   Banner,
   Bullets,
-  Command,
   GaugeRow,
-  HintNode,
+  HarnessNames,
+  InfoTip,
   Mount,
   Pill,
   Tags,
   Values,
 } from "../components/kit";
+import { RunAction } from "../components/RunAction";
 import { conveyorDiagram, fanDiagram } from "../stage/stageEngine";
 import { Impact, TrialList } from "./Impact";
-import { ExperimentsSheet, ProposalsHousekeepSheet } from "./MethodEvidence";
+import {
+  CommandDetails,
+  DIGEST_ONLY_HINT,
+  ExperimentsSheet,
+  ProposalsHousekeepSheet,
+  RetroLedgerSheet,
+  tierLabel,
+  traceResolvable,
+} from "./MethodEvidence";
+import { MethodHealth } from "./MethodHealth";
 import { Proposals, queueLabel } from "./Proposals";
-import { BloatRow } from "./Flows";
+import { BloatRow, MethodMemory, openBloatGuidance } from "./MethodMemory";
 
 // The backend reports hooks at these stages, in firing order.
 const STAGES = [
@@ -33,6 +46,7 @@ const healthStates: Record<string, [string, string]> = {
   active: ["Active", "good"],
   review_needed: ["Review Needed", "warn"],
   dormant: ["Dormant", ""],
+  not_seen_in_sample: ["Not seen in sample", ""],
   unobserved: ["Unobserved", ""],
   unused: ["Unused", ""],
 };
@@ -41,19 +55,22 @@ const SHELVES: [string, string, string[]][] = [
   ["Active", "good", ["active"]],
   ["Review Needed", "warn", ["review_needed"]],
   ["Dormant", "", ["dormant"]],
+  ["Not seen in sample", "", ["not_seen_in_sample"]],
   ["Unused", "", ["unused"]],
   ["Unobserved", "", ["unobserved"]],
 ];
 const reviewAdvice: Record<string, string> = {
   review_needed:
-    "Review backpass flags and recent friction before changing this skill.",
+    "Review retro flags and recent friction before changing this skill.",
   active: "Continue observing recent invocations and friction.",
   dormant:
     "Check coverage across hosts and harnesses before considering removal.",
+  not_seen_in_sample:
+    "Not observed within the sampled telemetry window. Broaden host/session sampling before retiring.",
   unused:
     "No invocation in the sampled history. Check other hosts and rare workflows before retiring a skill.",
   unobserved:
-    "Collect local history or backpass receipts before assessing this skill.",
+    "Collect local history or retro receipts before assessing this skill.",
 };
 const AGENTS_BUDGET_BYTES = 12288;
 
@@ -72,7 +89,7 @@ function Outline({ outline, label }: { outline?: Api; label: string }) {
       {headings.length ? (
         <Bullets items={headings} />
       ) : (
-        <p className="hint">No level-two headings.</p>
+        <span className="hint">No level-two headings.</span>
       )}
     </>
   );
@@ -85,9 +102,9 @@ function openProjection(c: Console, row: Api | null) {
       return (
         <>
           {!core && (
-            <p className="hint">
+            <span className="hint">
               Set method.path in fleet.yaml to compare projections.
-            </p>
+            </span>
           )}
           <Outline outline={core} label="Shared source" />
           {invariants && (
@@ -100,11 +117,14 @@ function openProjection(c: Console, row: Api | null) {
               ]}
             />
           )}
-          <p className="hint">
-            {plural(rules.length, "path-scoped rule")} project alongside the
-            core.
-          </p>
-          <Command text="keel method --json" />
+          <span className="hint">
+            {plural(rules.length, "path-scoped rule")} alongside core.
+          </span>
+          <RunAction
+            label="Check again"
+            source="method"
+            command="keel method --json"
+          />
         </>
       );
     });
@@ -134,8 +154,11 @@ function openProjection(c: Console, row: Api | null) {
         />
         {row.present && <Outline outline={row} label="Installed outline" />}
         <Outline outline={row.source} label="Template" />
-        <h3>Check from the CLI</h3>
-        <Command text="keel method --json" />
+        <RunAction
+          label="Check again"
+          source="method"
+          command="keel method --json"
+        />
       </>
     ),
   );
@@ -149,7 +172,7 @@ function openRules(c: Console) {
         {rules.map((rule) => (
           <article key={rule.name} className="card">
             <h4>{rule.name}</h4>
-            {rule.summary && <p className="hint">{rule.summary}</p>}
+            {rule.summary && <span className="hint">{rule.summary}</span>}
             <Values
               rows={[
                 [
@@ -158,7 +181,11 @@ function openRules(c: Console) {
                 ],
                 [
                   "Harnesses",
-                  (rule.harnesses ?? []).map(harnessName).join(", ") || "—",
+                  rule.harnesses?.length ? (
+                    <HarnessNames ids={rule.harnesses} />
+                  ) : (
+                    "—"
+                  ),
                 ],
               ]}
             />
@@ -166,7 +193,7 @@ function openRules(c: Console) {
         ))}
       </>
     ) : (
-      <p className="hint">No path-scoped rules found.</p>
+      <span className="hint">No path-scoped rules found.</span>
     ),
   );
 }
@@ -179,7 +206,8 @@ function openHooks(c: Console, stage: string) {
       const hooks: Api[] = (c.e.method?.hooks ?? []).filter(
         (hook: Api) => hook.stage === stage,
       );
-      if (!hooks.length) return <p className="hint">No hooks at this stage.</p>;
+      if (!hooks.length)
+        return <span className="hint">No hooks at this stage.</span>;
       return (
         <>
           {hooks.map((hook) => {
@@ -194,11 +222,14 @@ function openHooks(c: Console, stage: string) {
                   </Pill>
                 </Tags>
                 <h4>{hook.name}</h4>
-                <p className="hint">
+                <span className="hint">
                   Wired for{" "}
-                  {(hook.wired_harnesses ?? []).map(harnessName).join(", ") ||
-                    "no harness"}
-                </p>
+                  {hook.wired_harnesses?.length ? (
+                    <HarnessNames ids={hook.wired_harnesses} />
+                  ) : (
+                    "no harness"
+                  )}
+                </span>
               </article>
             );
           })}
@@ -208,22 +239,129 @@ function openHooks(c: Console, stage: string) {
   );
 }
 
-function openSkill(c: Console, skill: Api) {
+/** Jump to Tracing with one trace selected; older consoles just switch view. */
+function inspectTrace(c: Console, traceId: string) {
+  if (c.openTrace) c.openTrace(traceId);
+  else c.show("flows");
+}
+
+function SkillAttribution({ c, name }: { c: Console; name: string }) {
+  const rows: Api[] = Array.isArray(c.e.retro?.skill_attributions)
+    ? c.e.retro.skill_attributions
+    : [];
+  const hit = rows.find((row) => row.skill === name);
+  if (!hit) return null;
+  const traces: string[] = Array.isArray(hit.attributed_trace_ids)
+    ? hit.attributed_trace_ids.map(String)
+    : [];
+  // Prefer explicit resolvable IDs from the row, then the retro payload.
+  const resolvable = Array.isArray(hit.resolvable_trace_ids)
+    ? hit.resolvable_trace_ids
+    : c.e.retro?.resolvable_trace_ids;
+  const digestOnly = traces.some((id) => !traceResolvable(id, resolvable));
+  const tools: string[] = Array.isArray(hit.top_loop_tools)
+    ? hit.top_loop_tools.map(String)
+    : [];
+  const ratio = Number(hit.friction_ratio);
+  return (
+    <section aria-label="Attributed traces">
+      <div className="subhead-row">
+        <h3>Attributed traces &amp; loop tools</h3>
+        <InfoTip
+          label="Skill attribution"
+          text="Traces where this skill was active and the agent looped or failed. Friction ratio compares its loop rate to the skill cohort."
+        />
+      </div>
+      <div className="chip-groups">
+        {Number.isFinite(ratio) && (
+          <div className="chip-group" role="group" aria-label="Metric">
+            <span className="chip-group-label">Metric</span>
+            <Tags>
+              <Pill tone={ratio > 1 ? "warn" : ""}>
+                {ratio.toFixed(1)}× cohort
+              </Pill>
+            </Tags>
+          </div>
+        )}
+        {hit.remediation_tier && (
+          <div className="chip-group" role="group" aria-label="Tier">
+            <span className="chip-group-label">Tier</span>
+            <Tags>
+              <Pill
+                tone={hit.remediation_tier === "code_guard" ? "bad" : "warn"}
+              >
+                {tierLabel(hit.remediation_tier)}
+              </Pill>
+            </Tags>
+          </div>
+        )}
+        {tools.length > 0 && (
+          <div className="chip-group" role="group" aria-label="Loop tools">
+            <span className="chip-group-label">Loop tools</span>
+            <Tags>
+              {tools.map((tool) => (
+                <Pill key={tool}>{tool}</Pill>
+              ))}
+            </Tags>
+          </div>
+        )}
+      </div>
+      {traces.length > 0 ? (
+        <div className="chips">
+          {traces.slice(0, 8).map((id) => {
+            const short = id.length > 14 ? `${id.slice(0, 12)}…` : id;
+            return traceResolvable(id, resolvable) ? (
+              <button
+                key={id}
+                type="button"
+                className="mono"
+                aria-label={`Inspect ${id} in Tracing`}
+                onClick={() => inspectTrace(c, id)}
+              >
+                {short} · Inspect in Tracing
+              </button>
+            ) : (
+              <span key={id} className="mono pill" title={DIGEST_ONLY_HINT}>
+                {short} · digest only
+              </span>
+            );
+          })}
+          {digestOnly && <span className="hint">{DIGEST_ONLY_HINT}</span>}
+        </div>
+      ) : (
+        <span className="hint">No attributed traces in the sample.</span>
+      )}
+    </section>
+  );
+}
+
+function openSkill(c: Console, skill: Api, isPartial = false) {
   const list = (items: string[] = []) =>
     items.length ? items.join(", ") : "—";
-  c.open("Skill", skill.name, () => (
+  const effectiveStatus =
+    typeof skill.coverage_status === "string" && skill.coverage_status
+      ? skill.coverage_status
+      : skill.health_status === "dormant" && skill.invocations_total === 0
+        ? isPartial
+          ? "not_seen_in_sample"
+          : "unused"
+        : skill.health_status;
+  c.open("Skill", skill.name, (current) => (
     <>
       <Tags>
-        <Pill tone={(healthStates[skill.health_status] ?? ["", ""])[1]}>
-          {(healthStates[skill.health_status] ?? [skill.health_status])[0]}
+        <Pill tone={(healthStates[effectiveStatus] ?? ["", ""])[1]}>
+          {(healthStates[effectiveStatus] ?? [effectiveStatus])[0]}
         </Pill>
+        {skill.scope && <Pill>Scope · {skill.scope}</Pill>}
+        {skill.origin && <Pill>Origin · {skill.origin}</Pill>}
+        {skill.project && <Pill>Project · {skill.project}</Pill>}
         {(skill.review_flags ?? []).map((flag: string) => (
           <Pill key={flag} tone="warn">
             {words(flag)}
           </Pill>
         ))}
       </Tags>
-      {skill.description && <p>{skill.description}</p>}
+      {skill.description && <span className="hint">{skill.description}</span>}
       <Values
         rows={[
           [
@@ -235,45 +373,36 @@ function openSkill(c: Console, skill: Api) {
             "Friction count",
             Number(skill.friction_count ?? 0).toLocaleString(),
           ],
+          ["Scope", skill.scope],
+          ["Origin", skill.origin],
+          ["Project", skill.project],
           [
             "Observed harnesses",
-            list((skill.harnesses ?? []).map(harnessName)),
+            skill.harnesses?.length ? (
+              <HarnessNames ids={skill.harnesses} />
+            ) : (
+              "—"
+            ),
           ],
           ["Catalog sources", list(skill.sources)],
           ["Trigger phrases", list(skill.triggers)],
         ]}
       />
       <h3>Review recommendation</h3>
-      <p className="hint">{reviewAdvice[skill.health_status]}</p>
-      <h3>Marginal benefit</h3>
+      <span className="hint">{reviewAdvice[effectiveStatus]}</span>
+      <SkillAttribution c={current} name={skill.name} />
+      <div className="subhead-row">
+        <h3>Marginal benefit</h3>
+        <InfoTip
+          label="Does this skill help this model?"
+          text="Invocation counts show usage only. Replay the same task 3× with and without this skill under fixed model, permissions, and checks. Missing model or activation evidence is inconclusive."
+        />
+      </div>
       <TrialList
-        trials={c.e.method?.impact?.trials?.filter(
+        trials={current.e.method?.impact?.trials?.filter(
           (t: Api) => t.kind === "skill" && t.component === skill.name,
         )}
       />
-      <details>
-        <summary>Does this skill help this model?</summary>
-        <p>
-          Invocation counts show usage. To measure benefit, replay the same task
-          with and without this skill in isolated sessions. Keep permissions and
-          required checks fixed.
-        </p>
-        <ol>
-          <li>
-            Record the actual model, effort, skill version and whether it
-            loaded.
-          </li>
-          <li>Run each variant three times on the same starting files.</li>
-          <li>
-            Score the results blind against the same acceptance checks. Compare
-            failures, corrections, elapsed time and tokens.
-          </li>
-        </ol>
-        <p>
-          Missing model or activation evidence makes the comparison
-          inconclusive.
-        </p>
-      </details>
     </>
   ));
 }
@@ -284,8 +413,15 @@ function openCatalog(c: Console, label: string, items: Api[]) {
       <>
         {items.map((item, index) => (
           <article key={index} className="card">
-            <h4>{item.name ?? item.title}</h4>
-            {item.description && <p className="hint">{item.description}</p>}
+            <h4>
+              {label === "Harness profiles" && item.name && (
+                <BrandMark id={String(item.name)} className="inline-icon" />
+              )}
+              {item.name ?? item.title}
+            </h4>
+            {item.description && (
+              <span className="hint">{item.description}</span>
+            )}
             {item.approve_command && (
               <>
                 <Tags>
@@ -293,17 +429,25 @@ function openCatalog(c: Console, label: string, items: Api[]) {
                     {item.id} · {item.kind}
                   </Pill>
                 </Tags>
-                <Command text={item.approve_command} />
+                <span className="hint">
+                  Ask an agent to approve it, or run the command yourself.
+                </span>
+                <CommandDetails text={item.approve_command} />
               </>
             )}
           </article>
         ))}
       </>
     ) : (
-      <p className="hint">No entries found.</p>
+      <span className="hint">No entries found.</span>
     ),
   );
 }
+
+/** One line in place of a diagram that has nothing to draw. */
+const DiagramEmpty = ({ children }: { children: ReactNode }) => (
+  <p className="hint diagram-empty">{children}</p>
+);
 
 function Conveyor({ c, method }: { c: Console; method: Api }) {
   const [filter, setFilter] = useState("all");
@@ -330,22 +474,30 @@ function Conveyor({ c, method }: { c: Console; method: Api }) {
   return (
     <article className="sheet" aria-labelledby="conveyor-title">
       <header className="sheet-head">
-        <h2 id="conveyor-title">Hook gate conveyor</h2>
+        <span className="title-with-tip">
+          <DomainIcon name="hook" size={16} />
+          <h2 id="conveyor-title">Hook gate conveyor</h2>
+          <InfoTip
+            label="Hook gate conveyor"
+            text="Lifecycle hooks per stage. Guards block on exit 2; advisors annotate only."
+          />
+        </span>
         <div className="chips" role="group" aria-label="Filter hooks">
-          {[
-            ["all", "All"],
-            ["guard", "Guards"],
-            ["advisor", "Advisors"],
-          ].map(([value, label]) => (
-            <button
-              key={value}
-              type="button"
-              aria-pressed={filter === value}
-              onClick={() => setFilter(value)}
-            >
-              {label}
-            </button>
-          ))}
+          {hooks.length > 0 &&
+            [
+              ["all", "All"],
+              ["guard", "Guards"],
+              ["advisor", "Advisors"],
+            ].map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={filter === value}
+                onClick={() => setFilter(value)}
+              >
+                {label}
+              </button>
+            ))}
           <button
             type="button"
             disabled={!unmapped}
@@ -360,10 +512,10 @@ function Conveyor({ c, method }: { c: Console; method: Api }) {
               onClick={() =>
                 c.open("Hook gate conveyor", "Skill routing", () => (
                   <>
-                    <p className="hint">
+                    <span className="hint">
                       {plural(triggers, "trigger entry")} route prompts to
                       skills.
-                    </p>
+                    </span>
                     <Tags>
                       {mapped.map((name) => (
                         <Pill key={name}>{name}</Pill>
@@ -378,39 +530,115 @@ function Conveyor({ c, method }: { c: Console; method: Api }) {
           }
         </div>
       </header>
-      <Mount
-        build={() => conveyorDiagram(stages, (stage) => openHooks(c, stage))}
-        deps={[JSON.stringify(stages)]}
-      />
+      {hooks.length > 0 ? (
+        <Mount
+          build={() => conveyorDiagram(stages, (stage) => openHooks(c, stage))}
+          deps={[JSON.stringify(stages)]}
+        />
+      ) : (
+        <DiagramEmpty>
+          No hooks yet. Hooks check an agent's work at each step and can stop a
+          risky one.
+        </DiagramEmpty>
+      )}
     </article>
   );
 }
 
-function Skills({ c, method }: { c: Console; method: Api }) {
+const SHELF_COLLAPSE_LIMIT = 20;
+
+function Skills({
+  c,
+  method,
+  pakConfigured,
+}: {
+  c: Console;
+  method: Api;
+  pakConfigured: boolean;
+}) {
   const [query, setQuery] = useState("");
+  const [scopeFilter, setScopeFilter] = useState("all");
+  const [originFilter, setOriginFilter] = useState("all");
+  const [expandedShelves, setExpandedShelves] = useState<
+    Record<string, boolean>
+  >({});
   const needle = query.trim().toLowerCase();
-  // Legacy inventories report a sampled zero as dormant.
-  const all: Api[] = (method.skills ?? []).map((skill: Api) =>
-    skill.health_status === "dormant" && skill.invocations_total === 0
-      ? { ...skill, health_status: "unused" }
-      : skill,
+  const coverage = method.telemetry_coverage;
+  const isPartial = Boolean(coverage?.is_partial);
+  const all: Api[] = (method.skills ?? []).map((skill: Api) => {
+    const resolved =
+      typeof skill.coverage_status === "string" && skill.coverage_status
+        ? skill.coverage_status
+        : skill.health_status === "dormant" && skill.invocations_total === 0
+          ? isPartial
+            ? "not_seen_in_sample"
+            : "unused"
+          : skill.health_status;
+    return { ...skill, coverage_status: resolved };
+  });
+  const scopes = [
+    ...new Set(
+      all
+        .map((s) => s.scope)
+        .filter((v): v is string => typeof v === "string" && Boolean(v)),
+    ),
+  ];
+  const origins = [
+    ...new Set(
+      all
+        .map((s) => s.origin)
+        .filter((v): v is string => typeof v === "string" && Boolean(v)),
+    ),
+  ];
+  const visible = all.filter(
+    (skill) =>
+      (scopeFilter === "all" || skill.scope === scopeFilter) &&
+      (originFilter === "all" || skill.origin === originFilter),
   );
   const hit = (skill: Api) =>
     Boolean(needle) &&
-    [skill.name, skill.description ?? "", ...(skill.triggers ?? [])].some(
-      (text: string) => text.toLowerCase().includes(needle),
-    );
-  const matches = all.filter(hit).length;
+    [
+      skill.name,
+      skill.description ?? "",
+      skill.project ?? "",
+      ...(skill.triggers ?? []),
+    ].some((text: string) => text.toLowerCase().includes(needle));
+  const matches = visible.filter(hit).length;
   const catalog: [string, Api[]][] = [
     ["Playbooks", method.playbooks ?? []],
     ["Stack packs", method.packs ?? []],
     ["Subagents", method.subagents ?? []],
     ["Harness profiles", method.harness_profiles ?? []],
   ];
+  const visibleCatalog = pakConfigured
+    ? catalog
+    : catalog.filter(([, items]) => items.length > 0);
+  const hasNotSeen = visible.some(
+    (s) => s.coverage_status === "not_seen_in_sample",
+  );
+  const hasUnused = visible.some((s) => s.coverage_status === "unused");
+  const hasUnobserved = visible.some((s) => s.coverage_status === "unobserved");
+  const activeShelves = SHELVES.filter(([label]) => {
+    if (label === "Not seen in sample") return isPartial || hasNotSeen;
+    if (label === "Unused") return !isPartial || hasUnused;
+    if (label === "Unobserved")
+      return hasUnobserved || (!isPartial && !hasNotSeen);
+    return true;
+  });
   return (
     <article className="sheet sheet-wide" aria-labelledby="skills-title">
       <header className="sheet-head">
-        <h2 id="skills-title">Skill heatmap</h2>
+        <span className="title-with-tip">
+          <DomainIcon name="l1" size={16} />
+          <h2 id="skills-title">Skill heatmap</h2>
+          <InfoTip
+            label="Skill heatmap"
+            text="Tiles shade by 30-day invocations across active, review-needed, dormant, and unobserved shelves."
+          />
+        </span>
+        {coverage?.summary && (
+          <Pill tone={isPartial ? "warn" : "good"}>{coverage.summary}</Pill>
+        )}
         <label className="sr-only" htmlFor="method-search">
           Search skills
         </label>
@@ -421,15 +649,41 @@ function Skills({ c, method }: { c: Console; method: Api }) {
           value={query}
           onChange={(event) => setQuery(event.target.value)}
         />
-        <p className="hint mono" role="status">
-          {!all.length
-            ? "No installed skills found."
-            : needle
-              ? `${matches} of ${plural(all.length, "skill")} match`
-              : plural(all.length, "skill")}
-        </p>
+        <span className="hint mono" role="status">
+          {needle
+            ? `${matches} of ${plural(visible.length, "skill")} match`
+            : plural(visible.length, "skill")}
+        </span>
+        {scopes.length > 0 && (
+          <div className="chips" role="group" aria-label="Filter by scope">
+            {["all", ...scopes].map((value) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={scopeFilter === value}
+                onClick={() => setScopeFilter(value)}
+              >
+                {value === "all" ? "All scopes" : words(value)}
+              </button>
+            ))}
+          </div>
+        )}
+        {origins.length > 0 && (
+          <div className="chips" role="group" aria-label="Filter by origin">
+            {["all", ...origins].map((value) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={originFilter === value}
+                onClick={() => setOriginFilter(value)}
+              >
+                {value === "all" ? "All origins" : words(value)}
+              </button>
+            ))}
+          </div>
+        )}
         <div className="chips">
-          {catalog.map(([label, items]) => (
+          {visibleCatalog.map(([label, items]) => (
             <button
               key={label}
               type="button"
@@ -438,16 +692,24 @@ function Skills({ c, method }: { c: Console; method: Api }) {
               {label} · {items.length}
             </button>
           ))}
-          <button
-            type="button"
-            onClick={() =>
-              c.open("Method", "PAK proposals", (current) => (
-                <Proposals report={current.e.method?.proposals} />
-              ))
-            }
-          >
-            PAK proposals · {queueLabel(method.proposals)}
-          </button>
+          {pakConfigured ? (
+            <button
+              type="button"
+              onClick={() =>
+                c.open("Method", "Method proposals", (current) => (
+                  <Proposals report={current.e.method?.proposals} />
+                ))
+              }
+            >
+              Method proposals · {queueLabel(method.proposals)}
+            </button>
+          ) : (
+            c.openSetupHub && (
+              <button type="button" onClick={() => c.openSetupHub?.("method")}>
+                Connect Method Kit
+              </button>
+            )
+          )}
           {method.kb && (
             <button
               type="button"
@@ -464,48 +726,80 @@ function Skills({ c, method }: { c: Console; method: Api }) {
           )}
         </div>
       </header>
-      <div className="shelves scroll">
-        {SHELVES.map(([label, tone, states]) => {
-          const rows = all
-            .filter((skill) => states.includes(skill.health_status))
-            .sort((a, b) => b.invocations_30d - a.invocations_30d);
-          return (
-            <section key={label} className={`shelf ${tone}`}>
-              <h3>
-                {label}
-                <span className="mono">{rows.length}</span>
-              </h3>
-              <div className="shelf-tiles">
-                {rows.map((skill) => {
-                  const uses: number = skill.invocations_30d ?? 0;
-                  const heat =
-                    uses >= 30
-                      ? 4
-                      : uses >= 10
-                        ? 3
-                        : uses >= 3
-                          ? 2
-                          : uses >= 1
-                            ? 1
-                            : 0;
-                  return (
-                    <button
-                      key={skill.name}
-                      type="button"
-                      className={`skill heat-${heat} ${hit(skill) ? "is-match" : needle ? "is-dim" : ""}`}
-                      title={`${skill.name} · ${uses} uses in 30 days`}
-                      onClick={() => openSkill(c, skill)}
-                    >
-                      {skill.name}
-                    </button>
-                  );
-                })}
-                {!rows.length && <span className="hint">None</span>}
-              </div>
-            </section>
-          );
-        })}
-      </div>
+      {visible.length ? (
+        <div className="shelves scroll">
+          {activeShelves.map(([label, tone, states]) => {
+            const rows = visible
+              .filter((skill) => states.includes(skill.coverage_status))
+              .sort((a, b) => b.invocations_30d - a.invocations_30d);
+            const expanded = Boolean(expandedShelves[label]);
+            const shownRows =
+              expanded || rows.length <= SHELF_COLLAPSE_LIMIT
+                ? rows
+                : rows.slice(0, SHELF_COLLAPSE_LIMIT);
+            return (
+              <section key={label} className={`shelf ${tone}`}>
+                <h3>
+                  {label}
+                  <span className="mono">{rows.length}</span>
+                </h3>
+                <div className="shelf-tiles">
+                  {shownRows.map((skill) => {
+                    const uses: number = skill.invocations_30d ?? 0;
+                    const heat =
+                      uses >= 30
+                        ? 4
+                        : uses >= 10
+                          ? 3
+                          : uses >= 3
+                            ? 2
+                            : uses >= 1
+                              ? 1
+                              : 0;
+                    const meta = [skill.scope, skill.origin, skill.project]
+                      .filter(Boolean)
+                      .join(" · ");
+                    return (
+                      <button
+                        key={`${skill.name}:${skill.project ?? ""}:${skill.scope ?? ""}`}
+                        type="button"
+                        className={`skill heat-${heat} ${hit(skill) ? "is-match" : needle ? "is-dim" : ""}`}
+                        title={`${skill.name} · ${uses} uses in 30 days${meta ? ` · ${meta}` : ""}`}
+                        onClick={() => openSkill(c, skill, isPartial)}
+                      >
+                        {skill.name}
+                      </button>
+                    );
+                  })}
+                  {!rows.length && <span className="hint">None</span>}
+                </div>
+                {rows.length > SHELF_COLLAPSE_LIMIT && (
+                  <button
+                    type="button"
+                    className="shelf-toggle"
+                    onClick={() =>
+                      setExpandedShelves((prev) => ({
+                        ...prev,
+                        [label]: !prev[label],
+                      }))
+                    }
+                  >
+                    {expanded
+                      ? "Show fewer"
+                      : `Show all ${rows.length} (${rows.length - SHELF_COLLAPSE_LIMIT} more)`}
+                  </button>
+                )}
+              </section>
+            );
+          })}
+        </div>
+      ) : (
+        <DiagramEmpty>
+          {all.length
+            ? "No skills match these filters."
+            : "No skills yet. Skills teach your agents a task once, and this map shows which ones get used."}
+        </DiagramEmpty>
+      )}
     </article>
   );
 }
@@ -516,9 +810,19 @@ const severities: Record<string, [string, string]> = {
   info: ["Info", ""],
 };
 
-function MateCard({ mate, mates }: { mate: Api; mates: Api }) {
+/** Advice that reads as a sentence stays prose; a command waits behind a click. */
+const NextStep = ({ hint }: { hint: string }) =>
+  /^[A-Z][a-z]+ /.test(hint) ? (
+    <p className="hint">{hint}</p>
+  ) : (
+    <CommandDetails text={hint} />
+  );
+
+function MateCard({ c, mate, mates }: { c: Console; mate: Api; mates: Api }) {
   const recs = grouped(
-    (mates.recommendations as Api[]).filter((rec) => rec.host === mate.host),
+    ((mates.recommendations ?? []) as Api[]).filter(
+      (rec) => rec.host === mate.host,
+    ),
     (rec) => rec.kind + rec.severity,
   ).sort(
     (a, b) => Number(b.severity === "urgent") - Number(a.severity === "urgent"),
@@ -527,7 +831,10 @@ function MateCard({ mate, mates }: { mate: Api; mates: Api }) {
   return (
     <article className="sheet">
       <header className="sheet-head">
-        <h2>{mate.host}</h2>
+        <h2>
+          <BrandMark id="firstmate" className="inline-icon" />
+          {mate.host}
+        </h2>
         <Pill>{mate.role}</Pill>
         <Pill>
           {mate.active_process
@@ -550,12 +857,13 @@ function MateCard({ mate, mates }: { mate: Api; mates: Api }) {
         )}
         {mate.floor_bypassed ? (
           <Banner tone="bad" title="Quota Floor Bypassed">
-            <p>
-              The {mate.floor_min_percent}% floor has no fresh sign-in evidence,
-              so dispatch can overrun it.
-            </p>
-            <HintNode
-              hint={
+            <span>
+              The {mate.floor_min_percent}% floor lacks fresh sign-in evidence.
+            </span>
+            <RunAction
+              label="Check again"
+              source="mates"
+              command={
                 recs.find((rec) => rec.kind === "floor_bypassed")
                   ?.command_hint ?? "quota-axi --allow-keychain-prompt"
               }
@@ -570,37 +878,54 @@ function MateCard({ mate, mates }: { mate: Api; mates: Api }) {
             </Tags>
           )
         )}
-        <GaugeRow
-          label="AGENTS.md"
-          value={`${Math.round(mate.agents_md_bytes / 1024)} KiB / 12 KiB · ${mate.agents_md_lines} ln`}
-          gauge={{
-            ratio: mate.agents_md_bytes / (AGENTS_BUDGET_BYTES * 2),
-            tone: mate.oversized_agents_md ? "bad" : "",
-            mark: 0.5,
-          }}
-        />
-        <p className={`hint ${mate.oversized_agents_md ? "bad" : ""}`}>
-          {mate.oversized_agents_md
-            ? "Over the 12 KiB or 150 line budget. Every coordinator turn pays for it."
-            : "Within the 12 KiB and 150 line budget."}
-        </p>
-        <h3>Bloated sessions · {sessions.length}</h3>
+        <div className="subhead-row">
+          <GaugeRow
+            label="AGENTS.md"
+            value={`${Math.round(mate.agents_md_bytes / 1024)} KiB / 12 KiB · ${mate.agents_md_lines} ln`}
+            gauge={{
+              ratio: mate.agents_md_bytes / (AGENTS_BUDGET_BYTES * 2),
+              tone: mate.oversized_agents_md ? "bad" : "",
+              mark: 0.5,
+            }}
+          />
+          <InfoTip
+            label="AGENTS.md budget"
+            text="Target ≤ 12 KiB and ≤ 150 lines; loaded on every coordinator turn."
+          />
+        </div>
+        {mate.oversized_agents_md && (
+          <span className="hint bad">Over 12 KiB or 150 line budget.</span>
+        )}
+        <div className="subhead-row">
+          <h3>Bloated sessions · {sessions.length}</h3>
+          <InfoTip
+            label="Session bloat thresholds"
+            text="Amber from 1 MiB, red from 2 MiB."
+          />
+        </div>
         {sessions.slice(0, 5).map((session, index) => (
-          <BloatRow key={index} session={session} />
+          <BloatRow
+            key={index}
+            session={session}
+            host={mate.host}
+            onGuidance={() => openBloatGuidance(c, session, mate.host)}
+          />
         ))}
         {sessions.length > 5 && (
           <details>
             <summary>{sessions.length - 5} more</summary>
             {sessions.slice(5).map((session, index) => (
-              <BloatRow key={index} session={session} />
+              <BloatRow
+                key={index}
+                session={session}
+                onGuidance={() => openBloatGuidance(c, session, mate.host)}
+              />
             ))}
           </details>
         )}
-        <p className="hint">
-          {sessions.length
-            ? "Amber from 1 MiB, red from 2 MiB."
-            : "No session is over 1 MiB."}
-        </p>
+        {!sessions.length && (
+          <span className="hint">No session over 1 MiB.</span>
+        )}
         <h3>Recommendations · {recs.length}</h3>
         {recs.map((rec, index) => {
           const [label, tone] = severities[rec.severity] ?? severities.info;
@@ -613,40 +938,76 @@ function MateCard({ mate, mates }: { mate: Api; mates: Api }) {
                 {rec.count > 1 && <Pill>×{rec.count}</Pill>}
               </Tags>
               <h4>{rec.title}</h4>
-              <p className="hint">{rec.detail}</p>
-              {rec.command_hint && <HintNode hint={rec.command_hint} />}
+              <span className="hint">{rec.detail}</span>
+              {rec.command_hint && <NextStep hint={rec.command_hint} />}
             </article>
           );
         })}
-        {!recs.length && <p className="hint">No hygiene recommendations.</p>}
+        {!recs.length && <span className="hint">None</span>}
       </div>
     </article>
   );
 }
 
-function SloSummary({ slo }: { slo: Api | null }): ReactNode {
-  if (!slo?.budget_state) return null;
-  const state = slo.budget_state;
-  const low = slo.sample_sufficiency === "low";
+/** One lead agent, three it hands work to. */
+const CoordinatorSketch = () => (
+  <svg className="method-sketch" viewBox="0 0 260 112" aria-hidden="true">
+    <path
+      className="sketch-wire"
+      d="M130 42V74M45 74V66Q45 58 53 58H207Q215 58 215 66V74"
+    />
+    <rect
+      className="sketch-card is-lead"
+      x="90"
+      y="6"
+      width="80"
+      height="36"
+      rx="9"
+    />
+    <circle className="sketch-lead" cx="106" cy="24" r="4.5" />
+    <rect className="sketch-fill" x="118" y="21" width="38" height="6" rx="3" />
+    {[10, 95, 180].map((x) => (
+      <g key={x} transform={`translate(${x} 74)`}>
+        <rect className="sketch-card" width="70" height="32" rx="9" />
+        <circle className="sketch-dot" cx="15" cy="16" r="4" />
+        <rect
+          className="sketch-track"
+          x="26"
+          y="13.5"
+          width="30"
+          height="5"
+          rx="2.5"
+        />
+      </g>
+    ))}
+  </svg>
+);
+
+function NoCoordinator({ c }: { c: Console }) {
   return (
-    <div className="tags" role="status">
-      <Pill
-        tone={
-          state === "exhausted"
-            ? "bad"
-            : state === "burning" || low
-              ? "warn"
-              : "good"
-        }
+    <div className="method-empty">
+      <CoordinatorSketch />
+      <h3>No coordinator yet</h3>
+      <p>
+        A coordinator is one lead agent that hands out work to your other agents
+        and keeps them on track.
+      </p>
+      <button
+        type="button"
+        className="primary"
+        onClick={() => c.show("machines")}
       >
-        SLO: {state}
-        {low ? " · low sample" : ""}
-      </Pill>
-      <Pill tone={slo.tier_2?.violations ? "bad" : low ? "warn" : ""}>
-        Tier-2 safety: {slo.tier_2?.violations ?? "–"} violations
-        {low ? " · low evidence" : ""}
-      </Pill>
-      <Pill>Autonomy: {slo.recommended_autonomy ?? "–"}</Pill>
+        <DomainIcon name="host" />
+        Choose a machine
+      </button>
+      <details>
+        <summary>Show details</summary>
+        <p>
+          Pick the machine that will run it, then add <code>firstmate</code>{" "}
+          (lead) or <code>second-mate</code> (helper) to that machine's{" "}
+          <code>capabilities</code> in <code>fleet.yaml</code>.
+        </p>
+      </details>
     </div>
   );
 }
@@ -658,6 +1019,18 @@ export function MethodView() {
   const hosts: Api[] = mates?.hosts ?? [];
   const recommendations: Api[] = mates?.recommendations ?? [];
   const urgent = recommendations.filter((r) => r.severity === "urgent").length;
+  const pakConfigured = Boolean(
+    method?.pak_configured === true ||
+    (method &&
+      method.pak_configured !== false &&
+      (Boolean(method.core) ||
+        (method.playbooks?.length ?? 0) > 0 ||
+        (method.packs?.length ?? 0) > 0 ||
+        Boolean(method.proposals?.snapshot))),
+  );
+  const tracingConfigured =
+    Boolean(c.e.shell?.topology?.tracing) &&
+    c.e.tracing?.status !== "unconfigured";
   return (
     <section
       id="method"
@@ -666,33 +1039,39 @@ export function MethodView() {
       hidden={c.view !== "method"}
     >
       <div className="subbar">
-        <div className="chips" role="group" aria-label="Method views">
+        <ChipGroup role="group" aria-label="Method views">
           <button
             type="button"
             aria-pressed={c.pane === "skills"}
             onClick={() => c.showPane("skills")}
           >
+            <DomainIcon name="l1" />
             Method &amp; Skills
+          </button>
+          <button
+            type="button"
+            aria-pressed={c.pane === "memory"}
+            onClick={() => c.showPane("memory")}
+          >
+            <DomainIcon name="l2" />
+            Memory
           </button>
           <button
             type="button"
             aria-pressed={c.pane === "mates"}
             onClick={() => c.showPane("mates")}
           >
-            Coordinator &amp; Mate Hygiene
+            <BrandMark id="firstmate" size={14} />
+            Coordinator
           </button>
-        </div>
-        <p className="hint mono" role="status">
-          {mates
-            ? `${plural(hosts.length, "coordinator host")} · ${urgent} urgent · ${plural(recommendations.length - urgent, "warning")}`
-            : "Coordinator probe unavailable."}
-        </p>
+        </ChipGroup>
+        <MethodHealth slo={c.e.slo} />
         <button
           type="button"
           className="chip"
           onClick={() =>
-            c.open("Method", "Method impact", () => (
-              <Impact impact={method?.impact} />
+            c.open("Method", "Method impact", (current) => (
+              <Impact impact={current.e.method?.impact} />
             ))
           }
         >
@@ -702,20 +1081,31 @@ export function MethodView() {
               " s p95"
             : plural(method?.impact?.trials?.length ?? 0, "trial")}
         </button>
-        <SloSummary slo={c.e.slo} />
         <div className="chips" role="group" aria-label="Guarded actions">
-          <button type="button" onClick={() => c.plan("tracing.canary")}>
-            Send OTLP Canary
-          </button>
+          {tracingConfigured ? (
+            <button type="button" onClick={() => c.plan("tracing.canary")}>
+              <DomainIcon name="trace" />
+              Send test trace
+            </button>
+          ) : (
+            c.openSetupHub && (
+              <button type="button" onClick={() => c.openSetupHub?.("tracing")}>
+                Setup Tracing
+              </button>
+            )
+          )}
           <button type="button" onClick={() => c.plan("component.check_pins")}>
+            <DomainIcon name="check" />
             Verify Component Pins
-          </button>
-          <button type="button" onClick={() => c.plan("backpass.dataset")}>
-            Plan Dataset Export
           </button>
         </div>
       </div>
       <div className="method-grid" hidden={c.pane !== "skills"}>
+        <RetroLedgerSheet
+          retro={c.e.retro ?? null}
+          onPlan={c.plan}
+          onInspect={(id) => inspectTrace(c, id)}
+        />
         <ExperimentsSheet evidence={c.e.methodEvidence} />
         <ProposalsHousekeepSheet
           evidence={c.e.methodEvidence}
@@ -723,29 +1113,53 @@ export function MethodView() {
         />
         <article className="sheet" aria-labelledby="fan-title">
           <header className="sheet-head">
-            <h2 id="fan-title">Rule projection fan</h2>
-            <p className="hint mono" role="status">
+            <span className="title-with-tip">
+              <DomainIcon name="rule" size={16} />
+              <h2 id="fan-title">Rule projection fan</h2>
+              <InfoTip
+                label="Rule projection fan"
+                text="Tracks how shared core.md instructions project to each harness file and highlights drift."
+              />
+            </span>
+            <span className="hint mono" role="status">
               {method
-                ? `${method.cached ? "Cached" : "Updated"} · ${(method.telemetry_sources ?? []).length ? "counts reflect sampled local history" : "no local history observed"}`
-                : "Waiting to load method metadata…"}
-            </p>
+                ? `${method.cached ? "Cached" : "Updated"} · ${(method.telemetry_sources ?? []).length ? "sampled local history" : "no local history"}`
+                : "Loading method metadata…"}
+            </span>
           </header>
-          <Mount
-            build={() =>
-              method
-                ? fanDiagram(
-                    method.core,
-                    (method.instructions ?? []) as Api[],
-                    (row) => openProjection(c, row),
-                  )
-                : null
-            }
-            deps={[JSON.stringify([method?.core, method?.instructions])]}
-          />
+          {method && !method.instructions?.length ? (
+            <DiagramEmpty>
+              No instruction files yet. Shared rules will fan out from here to
+              each agent.
+            </DiagramEmpty>
+          ) : (
+            <Mount
+              build={() =>
+                method
+                  ? fanDiagram(
+                      method.core,
+                      (method.instructions ?? []) as Api[],
+                      (row) => openProjection(c, row),
+                      { optionalCore: !pakConfigured },
+                    )
+                  : null
+              }
+              deps={[
+                JSON.stringify([method?.core, method?.instructions]),
+                pakConfigured,
+              ]}
+            />
+          )}
           <div className="chips sheet-foot">
             {method && (
               <button type="button" onClick={() => openRules(c)}>
+                <DomainIcon name="rule" />
                 Path-scoped rules · {(method.rules ?? []).length}
+              </button>
+            )}
+            {!pakConfigured && !method?.core && c.openSetupHub && (
+              <button type="button" onClick={() => c.openSetupHub?.("method")}>
+                Connect Method Kit
               </button>
             )}
             {method?.invariants && (
@@ -756,24 +1170,22 @@ export function MethodView() {
         {method ? (
           <>
             <Conveyor c={c} method={method} />
-            <Skills c={c} method={method} />
+            <Skills c={c} method={method} pakConfigured={pakConfigured} />
           </>
         ) : (
           <p className="empty">Method metadata unavailable.</p>
         )}
       </div>
+      <MethodMemory c={c} />
       <div className="mates" hidden={c.pane !== "mates"}>
         {!mates ? (
           <p className="empty">Coordinator probe unavailable.</p>
         ) : hosts.length ? (
           hosts.map((mate) => (
-            <MateCard key={mate.host} mate={mate} mates={mates} />
+            <MateCard key={mate.host} c={c} mate={mate} mates={mates} />
           ))
         ) : (
-          <p className="empty">
-            No coordinator or mate is declared. Give a host the firstmate or
-            second-mate capability in fleet.yaml.
-          </p>
+          <NoCoordinator c={c} />
         )}
       </div>
     </section>

@@ -24,7 +24,7 @@ schedules:
     kind: watch-resources
     cron: "*/10 * * * *"
     thresholds: {max_swap_mb: 1024, min_free_disk_gb: 30}
-    on_breach: {safe_cleanup: false, notify_target: firstmate-inbox}
+    on_breach: {safe_cleanup: false, notify_target: coordinator-inbox}
   - id: inspect-weekly
     host: station
     kind: inspect-clean

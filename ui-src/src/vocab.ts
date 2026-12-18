@@ -36,6 +36,8 @@ export const harnessNames: Words = {
   "kiro-cli": "Kiro",
   agy: "Antigravity",
   antigravity: "Antigravity",
+  cursor: "Cursor",
+  "cursor-cli": "Cursor",
 };
 export const projectionLabels: Words = {
   synced: "In sync",

@@ -248,6 +248,23 @@ fn ssh_forward_binds_both_ends_to_loopback() -> Result<()> {
         args.windows(2)
             .any(|args| args == ["-L", "127.0.0.1:9000:127.0.0.1:3000"])
     );
+    assert!(!args.windows(2).any(|w| w == ["-F", "/dev/null"]));
+    assert!(!args.iter().any(|a| a.contains("ClearAllForwardings=yes")));
+    for required in [
+        "BatchMode=yes",
+        "StrictHostKeyChecking=yes",
+        "PermitLocalCommand=no",
+        "ForwardAgent=no",
+        "ProxyCommand=none",
+        "ProxyJump=none",
+        "RemoteCommand=none",
+        "ExitOnForwardFailure=yes",
+    ] {
+        assert!(
+            args.iter().any(|a| a == required),
+            "missing {required}: {args:?}"
+        );
+    }
     for invalid in [
         "-oProxyCommand=anything",
         "host;false",
@@ -731,5 +748,57 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
     assert_eq!(report["status"], "paused_for_takeover");
     let status = fixture.json(&["loop", "status", "sample", "--json"])?;
     assert_eq!(status["state"]["phase"]["kind"], "building");
+    Ok(())
+}
+
+#[test]
+fn rex_uses_owned_unix_socket_only_when_no_url_is_configured() -> Result<()> {
+    use std::os::unix::net::UnixListener;
+    let fixture = Fixture::new()?;
+    fs::create_dir(fixture.0.join("rex"))?;
+    let socket = fixture.0.join("rex/control.sock");
+    let config = fixture.config(&format!("{FLEET}session_backend: {{default: rex}}\n"))?;
+    let detect = || -> Result<Value> {
+        let output = fixture
+            .command(&["workers", "backends", "--config", config, "--json"])
+            .env_remove("REX_SERVER")
+            .env("XDG_RUNTIME_DIR", &fixture.0)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "backend detection failed: {output:?}"
+        );
+        Ok(serde_json::from_slice::<Value>(&output.stdout)?[0].clone())
+    };
+    fs::write(&socket, "ordinary file")?;
+    assert_eq!(detect()?["detected"]["rex"], false);
+    fs::remove_file(&socket)?;
+    let listener = UnixListener::bind(&socket)?;
+    assert_eq!(detect()?["resolved"]["kind"], "rex");
+    fixture.executable("tmux", "#!/bin/sh\nexit 0\n")?;
+    fixture.config(&format!(
+        "{FLEET}session_backend: {{default: auto, herdr_bin: null}}\n"
+    ))?;
+    assert_eq!(detect()?["resolved"]["kind"], "rex");
+    drop(listener);
+    let stale = detect()?;
+    assert_eq!(stale["detected"]["rex"], false);
+    assert_eq!(stale["resolved"]["kind"], "tmux");
+    fs::remove_file(&socket)?;
+    let _listener = UnixListener::bind(&socket)?;
+
+    // An explicit endpoint must complete the existing control protocol upgrade.
+    fixture.config(&format!(
+        "{FLEET}session_backend: {{default: rex, rex_url: 'ws://127.0.0.1:9876'}}\n"
+    ))?;
+    fixture.executable("curl", "#!/bin/sh\necho 200\n")?;
+    assert_eq!(detect()?["detected"]["rex"], false);
+    fixture.executable("curl", r#"#!/bin/sh
+case "$*" in
+    *"--max-time 2"*"Upgrade: websocket"*"Sec-WebSocket-Protocol: rex.control.v1"*"http://127.0.0.1:9876/api/control") echo 101 ;;
+    *) exit 1 ;;
+esac
+"#)?;
+    assert_eq!(detect()?["resolved"]["kind"], "rex");
     Ok(())
 }

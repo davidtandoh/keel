@@ -89,17 +89,29 @@ pub fn regular_file(path: &Path) -> Result<Option<Metadata>> {
     checked_metadata(path, false)
 }
 
-/// Read at most `limit` directory entries without following symlinks.
-pub fn bounded_entries(path: &Path, limit: usize) -> Result<Vec<fs::DirEntry>> {
+fn read_entries(path: &Path, limit: usize) -> Result<Vec<fs::DirEntry>> {
     let path = absolute(path)?;
     if checked_metadata(&path, true)?.is_none() {
         return Ok(Vec::new());
     }
-    let mut entries = fs::read_dir(path)?
-        .take(limit)
-        .collect::<io::Result<Vec<_>>>()?;
+    Ok(fs::read_dir(path)?.take(limit).collect::<io::Result<_>>()?)
+}
+
+/// Bounded sample. The filesystem chooses membership when the limit is exceeded.
+pub fn bounded_entries(path: &Path, limit: usize) -> Result<Vec<fs::DirEntry>> {
+    let mut entries = read_entries(path, limit)?;
     entries.sort_unstable_by_key(fs::DirEntry::file_name);
     Ok(entries)
+}
+
+/// Sorted inventory or None on overflow. Never select from an unordered prefix.
+pub fn complete_entries(path: &Path, limit: usize) -> Result<Option<Vec<fs::DirEntry>>> {
+    let mut entries = read_entries(path, limit.saturating_add(1))?;
+    if entries.len() > limit {
+        return Ok(None);
+    }
+    entries.sort_by_cached_key(fs::DirEntry::file_name);
+    Ok(Some(entries))
 }
 
 pub fn check_directory(path: &Path) -> Result<()> {

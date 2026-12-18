@@ -1,5 +1,7 @@
 # 09 · Inspect fleet freshness
 
+Status — Implemented
+
 The owner approved this Studio view on 2026-12-12 in the parallel fleet
 implementation request. ADR-0010
 assigns checks and publication to the producer.

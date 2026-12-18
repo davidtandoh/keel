@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
-import { getJson, useResource } from "../api";
-import { Pill } from "../components/kit";
+import { BrandMark } from "../components/BrandMark";
+import { DomainIcon } from "../components/icons";
+import { Command, InfoTip, Pill } from "../components/kit";
+import { HostMark, hostOs } from "../components/PeerHealth";
+import { StatusIcon } from "../components/TraceStatus";
 import type { Api } from "../console/model";
+import { plural } from "../format";
 import { useConsole } from "../console/store";
 
 const CHECKS = [
@@ -24,9 +27,13 @@ const CORE_KEYS = [
   "udp",
 ] as const;
 
-function resultPill(value: unknown) {
+const OPTIONAL_KEYS = new Set<string>(["ipv6", "https6"]);
+const OPTIONAL_TIP = "IPv6 is optional and does not count as a failure.";
+
+function resultPill(value: unknown, optional = false) {
   if (value === true) return <Pill tone="good">OK</Pill>;
-  if (value === false) return <Pill tone="bad">Failed</Pill>;
+  if (value === false)
+    return optional ? <Pill>Off</Pill> : <Pill tone="bad">Failed</Pill>;
   return <Pill>Unknown</Pill>;
 }
 
@@ -45,68 +52,113 @@ function hostFreshness(latest: Api | undefined) {
   return { fresh: !stale, stale };
 }
 
+// The server only reads saved samples, so Studio has nothing to start here.
+const SAMPLER_NOTE =
+  "A small sampler on each machine runs the checks and saves the results. Studio reads them, but cannot start the sampler for you.";
+const networkCommand = "keel network --config fleet.yaml --json";
+
+const failing = (latest: Api) =>
+  CORE_KEYS.filter((key) => latest[key] === false).length;
+
+/** One status for a machine: failing checks first, then the sample's age. */
+function hostStatus(latest: Api | undefined): [word: string, tone: string] {
+  if (!latest) return ["Not checked yet", ""];
+  const bad = failing(latest);
+  if (hostFreshness(latest).stale) return ["Out of date", "warn"];
+  if (bad) return [`${plural(bad, "check")} failing`, "bad"];
+  return CORE_KEYS.some((key) => latest[key] === true)
+    ? ["Healthy", "good"]
+    : ["Not known", ""];
+}
+
+/** A link is healthy only when every reported check passed. */
+function linkTone(...checks: unknown[]): string {
+  if (checks.some((check) => check === false)) return "bad";
+  return checks.every((check) => check === true) ? "good" : "";
+}
+const linkWords: Record<string, string> = {
+  good: "working",
+  bad: "failing",
+  "": "not known",
+};
+
+/** The path traffic takes from this machine, coloured by the latest sample. */
+function LinkDiagram({ host, latest }: { host: string; latest: Api }) {
+  const links = [
+    ["Router", linkTone(latest.gateway, latest.gateway_mtu)],
+    ["Internet", linkTone(latest.ipv4, latest.https4)],
+    ["Names (DNS)", linkTone(latest.dns)],
+    ["Tailnet", linkTone(latest.udp, latest.tailnet_running)],
+  ];
+  return (
+    <ul className="net-links" aria-label={`Links from ${host}`}>
+      {links.map(([name, tone]) => (
+        <li key={name} className={tone || "off"}>
+          <StatusIcon tone={tone} label={linkWords[tone]} />
+          <span>
+            {name === "Tailnet" && (
+              <BrandMark id="tailscale" size={14} className="inline-icon" />
+            )}
+            {name}
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** Two machines with a dashed link: nothing has been measured yet. */
+const LinksSketch = () => (
+  <svg className="links-sketch" viewBox="0 0 264 64" aria-hidden="true">
+    <rect x="8" y="12" width="56" height="36" rx="7" />
+    <path d="M26 56H46" />
+    <path className="sketch-link" d="M72 30H104M160 30H192" />
+    <circle className="sketch-accent" cx="132" cy="30" r="18" />
+    <path className="sketch-accent" d="M122 30H127L130 23L135 37L138 30H142" />
+    <rect x="200" y="12" width="56" height="36" rx="7" />
+    <path d="M218 56H238" />
+  </svg>
+);
+
 export function NetworkView() {
   const c = useConsole();
-  const evidenceNet = (c.e as { network?: Api | null }).network ?? null;
-  const [freshNet, setFreshNet] = useState<Api | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
-  const [refreshErr, setRefreshErr] = useState("");
-  const fallback = useResource(
-    c.view === "network" && evidenceNet == null && freshNet == null
-      ? "/api/network"
-      : "",
-    0,
-    false,
-  );
-
-  // Clear local override whenever global evidence updates from SSE/Refresh.
-  useEffect(() => {
-    if (evidenceNet != null) setFreshNet(null);
-  }, [evidenceNet]);
-
-  const onRefresh = useCallback(async () => {
-    setRefreshing(true);
-    setRefreshErr("");
-    try {
-      const data = await getJson("/api/network?refresh=1");
-      setFreshNet(data);
-    } catch (err) {
-      setRefreshErr(err instanceof Error ? err.message : "Refresh failed");
-    } finally {
-      setRefreshing(false);
-    }
-  }, []);
-
-  const netData = freshNet ?? evidenceNet ?? fallback.data;
+  const netData = (c.e as { network?: Api | null }).network ?? null;
   const hosts: Api[] = Array.isArray(netData?.hosts) ? netData.hosts : [];
-  const loading =
-    freshNet == null &&
-    evidenceNet == null &&
-    fallback.loading &&
-    !hosts.length;
-  const error = refreshErr || (evidenceNet == null ? fallback.error : "");
+  const refreshing = Boolean(c.networkLoading);
+  const loading = refreshing && !hosts.length;
+  const error = c.networkError ?? "";
+  const onRefresh = () => {
+    if (c.refreshNetwork) c.refreshNetwork();
+    else c.refresh(true);
+  };
 
-  let freshCount = 0;
-  let coreFailing = 0;
-  for (const host of hosts) {
-    const latest = host.data?.latest;
-    if (hostFreshness(latest).fresh) freshCount += 1;
-    if (latest && CORE_KEYS.some((k) => latest[k] === false)) coreFailing += 1;
-  }
-
-  const summary = !hosts.length
-    ? loading
-      ? "Loading network receipts…"
-      : "No network receipts."
-    : `${freshCount}/${hosts.length} fresh · ${coreFailing ? `${coreFailing} core check failing` : "core IPv4/LAN checks OK"}`;
-
-  const alertTone = !hosts.length
-    ? ""
-    : coreFailing > 0
-      ? "bad"
-      : freshCount < hosts.length
-        ? "warn"
-        : "good";
+  const samples: (Api | undefined)[] = hosts.map((host) => host.data?.latest);
+  const measured = samples.filter(Boolean).length;
+  const statuses = samples.map((latest) => hostStatus(latest)[1]);
+  const problems = statuses.filter((tone) => tone === "bad").length;
+  const old = statuses.filter((tone) => tone === "warn").length;
+  const [summary, alertTone] = !measured
+    ? ["No checks have run yet", ""]
+    : problems
+      ? [`${plural(problems, "machine")} with failing checks`, "bad"]
+      : old
+        ? [`${plural(old, "machine")} with old results`, "warn"]
+        : measured < hosts.length
+          ? [`${measured} of ${hosts.length} machines checked`, ""]
+          : statuses.every((tone) => tone === "good")
+            ? ["All core checks healthy", "good"]
+            : ["Results are incomplete", ""];
+  const refreshButton = (primary: boolean) => (
+    <button
+      type="button"
+      className={primary ? "primary" : "net-refresh"}
+      disabled={refreshing}
+      onClick={onRefresh}
+    >
+      <DomainIcon name="sync" />
+      {refreshing ? "Checking…" : "Check for new results"}
+    </button>
+  );
 
   return (
     <section
@@ -117,24 +169,28 @@ export function NetworkView() {
     >
       <header className="net-head">
         <div className="net-head-title">
-          <h1>Network</h1>
+          <span className="title-with-tip">
+            <DomainIcon name="network" size={16} />
+            <h1>Network</h1>
+            <InfoTip
+              label="About network checks"
+              text="Keel reads saved results and never probes your network from Studio. IPv6 can be off by design, so it does not count as a failure."
+            />
+          </span>
           <p className="net-sub">
-            Read-only local probes · traffic in Mb/s · IPv6 may be unavailable
-            by design
+            Can each machine reach your router, the internet and the others?
           </p>
         </div>
         <div className="net-head-actions">
-          <span role="status">
-            <Pill tone={alertTone}>{summary}</Pill>
-          </span>
-          <button
-            type="button"
-            className="net-refresh"
-            disabled={refreshing}
-            onClick={onRefresh}
-          >
-            {refreshing ? "Refreshing…" : "Refresh receipts"}
-          </button>
+          {hosts.length > 0 && (
+            <>
+              <span role="status" className="net-summary">
+                <StatusIcon tone={alertTone} />
+                {summary}
+              </span>
+              {refreshButton(false)}
+            </>
+          )}
         </div>
       </header>
 
@@ -149,25 +205,36 @@ export function NetworkView() {
             </p>
           </article>
         )}
-        {!error && !hosts.length && (
+        {!hosts.length && (
           <article
             className="sheet sheet-wide"
-            aria-labelledby="net-empty-title"
+            aria-labelledby={loading || error ? undefined : "net-empty-title"}
+            aria-label={loading || error ? "Network checks" : undefined}
           >
-            <header className="sheet-head">
-              <h2 id="net-empty-title">Network health</h2>
-            </header>
-            <p className="empty">
-              {loading
-                ? "Loading network receipts…"
-                : "No network receipts available."}
-            </p>
+            <div className="roster-empty net-empty">
+              {loading ? (
+                <p role="status">Looking for network results…</p>
+              ) : (
+                !error && (
+                  <>
+                    <LinksSketch />
+                    <h2 id="net-empty-title">No network checks yet</h2>
+                    <p>
+                      Network shows whether each machine can reach your router,
+                      the internet and your other machines.
+                    </p>
+                    <p>{SAMPLER_NOTE}</p>
+                  </>
+                )
+              )}
+              {refreshButton(true)}
+            </div>
           </article>
         )}
         {hosts.map((host) => {
           const data = host.data;
           const latest = data?.latest;
-          const { stale } = hostFreshness(latest);
+          const [word, tone] = hostStatus(latest);
           const recent: Api[] = Array.isArray(data?.recent)
             ? data.recent.slice(-30)
             : [];
@@ -188,36 +255,57 @@ export function NetworkView() {
             >
               <header className="net-host-head">
                 <div className="net-host-id">
-                  <h2 id={titleId}>{host.id}</h2>
-                  <p className="net-host-meta">
-                    {latest
-                      ? `${latest.route_kind ?? "—"} · ${latest.active_peers ?? "—"} peers · ${latest.relay ?? "—"} relay · ${data.samples_24h ?? 0} samples / 24h`
-                      : "No sample collected yet"}
-                  </p>
+                  <h2 id={titleId}>
+                    <HostMark
+                      os={hostOs(c.e, host.id)}
+                      className="inline-icon"
+                    />
+                    {host.id}
+                  </h2>
+                  {latest && (
+                    <p className="net-host-meta">
+                      {plural(data.samples_24h ?? 0, "sample")} in 24 hours
+                    </p>
+                  )}
                 </div>
-                {latest ? (
-                  stale ? (
-                    <Pill tone="warn">Stale · {stamp}</Pill>
-                  ) : (
-                    <Pill tone="good">Fresh · {stamp}</Pill>
-                  )
-                ) : (
-                  <Pill tone="warn">No sample</Pill>
-                )}
+                <span
+                  className="net-state"
+                  title={stamp ? `Last sample ${stamp}` : undefined}
+                >
+                  <StatusIcon tone={tone} />
+                  {word}
+                </span>
               </header>
               <div className="net-body">
                 {!latest ? (
-                  <p className="empty">
-                    {host.error ?? "No sample collected yet."}
-                  </p>
+                  <div className="net-unsampled">
+                    <h3>
+                      {/invalid/.test(host.error ?? "")
+                        ? `The network results on ${host.id} could not be read`
+                        : `Network checks haven't run on ${host.id} yet`}
+                    </h3>
+                    <p>{SAMPLER_NOTE}</p>
+                    <p>
+                      If the machine is off, its results appear once it is back.
+                    </p>
+                    <details>
+                      <summary>Details</summary>
+                      {host.error && (
+                        <p className="hint">Keel reported: {host.error}</p>
+                      )}
+                      <Command text={networkCommand} />
+                    </details>
+                  </div>
                 ) : (
                   <>
+                    <LinkDiagram host={host.id} latest={latest} />
                     <div
                       className="net-rows"
                       role="list"
                       aria-label={`${host.id} probes`}
                     >
                       {CHECKS.map(([key, label]) => {
+                        const optional = OPTIONAL_KEYS.has(key);
                         const count = data.counts_24h?.[key];
                         const okCount = count?.ok ?? 0;
                         const failCount = count?.failed ?? 0;
@@ -227,13 +315,26 @@ export function NetworkView() {
                             s[key] === true
                               ? "OK"
                               : s[key] === false
-                                ? "failed"
+                                ? optional
+                                  ? "off"
+                                  : "failed"
                                 : "unknown",
                           )
                           .join(", ");
                         return (
-                          <div key={key} className="net-row" role="listitem">
-                            <span className="net-row-k">{label}</span>
+                          <div
+                            key={key}
+                            className={
+                              optional ? "net-row is-optional" : "net-row"
+                            }
+                            role="listitem"
+                          >
+                            <span
+                              className="net-row-k"
+                              title={optional ? OPTIONAL_TIP : undefined}
+                            >
+                              {label}
+                            </span>
                             <span
                               className="net-ticks"
                               aria-label={`Recent ${label}: ${summaryAria || "none"}`}
@@ -244,7 +345,9 @@ export function NetworkView() {
                                   v === true
                                     ? "is-ok"
                                     : v === false
-                                      ? "is-bad"
+                                      ? optional
+                                        ? "is-opt"
+                                        : "is-bad"
                                       : "is-unk";
                                 const when =
                                   typeof s.timestamp === "number"
@@ -256,26 +359,35 @@ export function NetworkView() {
                                   <span
                                     key={idx}
                                     className={`net-tick ${cls}`}
-                                    title={`${when}: ${v === true ? "OK" : v === false ? "Failed" : "Unknown"}`}
+                                    title={`${when}: ${v === true ? "OK" : v === false ? (optional ? "Off (optional)" : "Failed") : "Unknown"}`}
                                   />
                                 );
                               })}
                             </span>
                             <span
                               className="net-counts"
-                              title="24-hour OK / Failed / Unknown counts"
+                              title={
+                                optional
+                                  ? "24-hour OK / Off / Unknown counts (optional)"
+                                  : "24-hour OK / Failed / Unknown counts"
+                              }
                             >
                               <span className="net-c-ok">{okCount}</span>
                               {"/"}
                               <span
-                                className={failCount > 0 ? "net-c-bad" : ""}
+                                className={
+                                  !optional && failCount > 0 ? "net-c-bad" : ""
+                                }
                               >
                                 {failCount}
                               </span>
                               {unkCount > 0 ? `/${unkCount}` : ""}
                             </span>
-                            <span className="net-row-status">
-                              {resultPill(latest[key])}
+                            <span
+                              className="net-row-status"
+                              title={optional ? OPTIONAL_TIP : undefined}
+                            >
+                              {resultPill(latest[key], optional)}
                             </span>
                           </div>
                         );
@@ -288,8 +400,18 @@ export function NetworkView() {
                           {rate(latest.tx_bps)}
                         </span>
                         <span>
+                          <BrandMark
+                            id="tailscale"
+                            size={14}
+                            className="inline-icon"
+                          />
                           Tailnet RX {rate(latest.tail_rx_bps)} · TX{" "}
                           {rate(latest.tail_tx_bps)}
+                        </span>
+                        <span>
+                          {latest.route_kind ?? "Unknown route"} ·{" "}
+                          {latest.active_peers ?? "—"} peers ·{" "}
+                          {latest.relay ?? "—"} relayed
                         </span>
                         <span>
                           Direct {latest.direct ?? "—"} · Load{" "}
@@ -310,9 +432,9 @@ export function NetworkView() {
                           <span className="net-pill-lbl">STUN v4</span>
                           {resultPill(latest.stun_ipv4)}
                         </span>
-                        <span className="net-pill-item">
+                        <span className="net-pill-item" title={OPTIONAL_TIP}>
                           <span className="net-pill-lbl">STUN v6</span>
-                          {resultPill(latest.stun_ipv6)}
+                          {resultPill(latest.stun_ipv6, true)}
                         </span>
                       </div>
                     </footer>

@@ -16,6 +16,8 @@ class StandaloneLinks(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        self.skill = self.root / "SKILL.md"
+        self.skill.write_text("# Install Keel\n")
         self.index = self.root / "docs/specs/README.md"
         self.index.parent.mkdir(parents=True)
 
@@ -50,6 +52,20 @@ class StandaloneLinks(unittest.TestCase):
         self.assertIn("infra decisions govern", text)
         self.assertIn("| [Guide](01-guide.md) |  | Scope |", text)
         self.assertEqual(self.check("--standalone").returncode, 0)
+
+    def test_export_requires_the_root_install_skill(self):
+        self.index.write_text("## Ordered Roadmap\n" + HEADER + ROW)
+        (self.root / "docs/SKILL.md").write_text("# Nested skill\n")
+        self.skill.unlink()
+        for mode in ("--prepare-export", "--standalone"):
+            result = self.check(mode)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("SKILL.md", result.stderr)
+        self.skill.touch()
+        self.assertEqual(self.check("--prepare-export").returncode, 1)
+        self.skill.write_text("# Install Keel\n")
+        self.assertEqual(self.check("--prepare-export").returncode, 0)
+        self.assertEqual(self.skill.read_text(), "# Install Keel\n")
 
     def test_link_destinations(self):
         guide = self.root / "docs/guide.md"

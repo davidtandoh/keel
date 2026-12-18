@@ -75,5 +75,7 @@ Never run `--release` builds unless explicitly asked or profiling binary size/sp
    - Config-to-UI clarity: visually separate *host/service offline* from
      *sign-in or optional config needed*, and pair every drift or auth finding
      with one copyable native command or guarded `Plan -> Confirm` action.
-   - Dogfood ratchet: any manual shell workaround required during real fleet
-     operation is a UX defect to convert into a deterministic `keel` command.
+   - Dogfood ratchet: agents and operators use `keel status`, `keel run -- ...`,
+     `keel workers`, and `keel cleanup` for routine fleet work. Treat every
+     recurring ad-hoc shell workaround as a UX bug and convert it into a
+     deterministic `keel` subcommand.

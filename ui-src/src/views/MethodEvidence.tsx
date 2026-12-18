@@ -1,7 +1,14 @@
 import { useState } from "react";
-import { Command, Pill, Tags } from "../components/kit";
-import type { Api } from "../console/model";
+import { BrandMark } from "../components/BrandMark";
+import { ChipGroup } from "../components/ChipGroup";
+import { DomainIcon } from "../components/icons";
+import { Command, InfoTip, Pill, Tags, Values } from "../components/kit";
+import { RunAction } from "../components/RunAction";
+import { pendingMcpProposals, type Api } from "../console/model";
+import { useConsole, type Console } from "../console/store";
 import { MIB, plural, words } from "../format";
+import type { Row } from "../model";
+import { harnessName } from "../vocab";
 
 const RISK_META: Record<string, [string, string]> = {
   safe: ["Safe", "good"],
@@ -110,20 +117,203 @@ function ArmComparisonSvg({ exp }: { exp: Api }) {
   );
 }
 
+/** Arm B (ON) pass rate against Arm A (OFF), preferring backend pass_rate_delta. */
+function RateDelta({ exp }: { exp: Api }) {
+  const delta =
+    typeof exp.pass_rate_delta === "number" &&
+    Number.isFinite(exp.pass_rate_delta)
+      ? exp.pass_rate_delta
+      : typeof exp.arm_a?.rate === "number" &&
+          typeof exp.arm_b?.rate === "number"
+        ? exp.arm_b.rate - exp.arm_a.rate
+        : null;
+  if (delta == null) return null;
+  const points = Math.round(delta * 100);
+  return (
+    <span className="exp-delta">
+      {points !== 0 && (
+        <DomainIcon name={points > 0 ? "up" : "down"} className="inline-icon" />
+      )}
+      {points === 0
+        ? "Pass delta: 0 pts (ON vs OFF)"
+        : `Pass delta: ${points > 0 ? "+" : "−"}${Math.abs(points)} pts (ON vs OFF)`}
+    </span>
+  );
+}
+
+function experimentComponentId(exp: Api): string {
+  if (
+    typeof exp.component_id === "string" &&
+    /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(exp.component_id)
+  ) {
+    return exp.component_id;
+  }
+  const label = String(exp.arm_b?.label ?? "");
+  const stripped = label.replace(/^With\s+/i, "").trim();
+  const candidate = stripped || String(exp.id ?? "component");
+  const sanitized = candidate
+    .replace(/[^A-Za-z0-9_.-]+/g, "-")
+    .replace(/^[^A-Za-z0-9]+/, "")
+    .slice(0, 64);
+  return sanitized || "component";
+}
+
+/** A command Studio can't run itself, kept out of the way until asked for. */
+export const CommandDetails = ({
+  label = "Show command",
+  text,
+}: {
+  label?: string;
+  text: string;
+}) => (
+  <details>
+    <summary>{label}</summary>
+    <Command text={text} />
+  </details>
+);
+
+const BENCHMARK_PLAN =
+  "keel benchmark plan --suite ~/.keel/benchmarks/suite.json --json";
+const BENCHMARK_SCORE =
+  "keel benchmark score --suite suite.json --results results.json --json";
+
+/** Opens the guide for configuring and running frozen experiments or suites. */
+function openBenchmarkGuide(c: Console) {
+  c.open("Experiments", "Plan a benchmark", () => (
+    <>
+      <p>
+        Run the same tasks two ways, then compare pass rates, retries, and
+        startup lines saved. Start a run directly from Experiments or via the
+        CLI.
+      </p>
+      <ol className="guided-steps">
+        <li>
+          Configure a frozen case in <code>docs/experiment-case.json</code> or a
+          suite in <code>examples/benchmarks/suite.json</code>.
+        </li>
+        <li>
+          Run both arms from the Experiments runner or CLI so scored results
+          land in <code>~/.keel/benchmarks/</code> or{" "}
+          <code>~/.keel/experiments/</code>.
+        </li>
+        <li>Check for results here.</li>
+      </ol>
+      <RunAction
+        label="Check for results"
+        source="methodEvidence"
+        command={BENCHMARK_SCORE}
+      />
+    </>
+  ));
+}
+
+/** Two bars, one ahead: what a paired comparison will look like. */
+const ComparisonSketch = () => (
+  <svg className="method-sketch" viewBox="0 0 220 64" aria-hidden="true">
+    <rect className="sketch-card" x="1" y="1" width="218" height="62" rx="10" />
+    <rect
+      className="sketch-track"
+      x="16"
+      y="18"
+      width="188"
+      height="8"
+      rx="4"
+    />
+    <rect className="sketch-fill" x="16" y="18" width="104" height="8" rx="4" />
+    <rect
+      className="sketch-track"
+      x="16"
+      y="38"
+      width="188"
+      height="8"
+      rx="4"
+    />
+    <rect className="sketch-lead" x="16" y="38" width="158" height="8" rx="4" />
+  </svg>
+);
+
+const DEFAULT_CASE_PATH = "docs/experiment-case.json";
+const DEFAULT_SUITE_PATH = "examples/benchmarks/suite.json";
+
 export function ExperimentsSheet({ evidence }: { evidence: Api | null }) {
+  const c = useConsole();
   const experiments: Api[] = Array.isArray(evidence?.experiments)
     ? evidence.experiments
     : [];
+  const [runKind, setRunKind] = useState<"experiment" | "benchmark">(
+    "experiment",
+  );
+  const [runPath, setRunPath] = useState(DEFAULT_CASE_PATH);
+
+  const selectKind = (next: "experiment" | "benchmark") => {
+    setRunKind(next);
+    if (runPath === DEFAULT_CASE_PATH && next === "benchmark") {
+      setRunPath(DEFAULT_SUITE_PATH);
+    } else if (runPath === DEFAULT_SUITE_PATH && next === "experiment") {
+      setRunPath(DEFAULT_CASE_PATH);
+    }
+  };
+
   return (
     <article className="sheet sheet-wide" aria-labelledby="experiments-title">
       <header className="sheet-head">
-        <h2 id="experiments-title">Experiments</h2>
+        <h2 id="experiments-title">
+          <DomainIcon name="experiment" size={16} className="inline-icon" />
+          Experiments
+        </h2>
         <p className="hint mono">
           {experiments.length
             ? `${plural(experiments.length, "paired receipt")} · Arm A vs Arm B`
-            : "No benchmark or pilot receipts loaded"}
+            : "No results yet"}
         </p>
       </header>
+      <div
+        className="exp-runner"
+        role="group"
+        aria-label="Run paired experiment"
+      >
+        <label className="exp-runner-field">
+          <span className="eyebrow">Mode</span>
+          <select
+            aria-label="Experiment kind"
+            value={runKind}
+            onChange={(event) =>
+              selectKind(
+                event.target.value === "benchmark" ? "benchmark" : "experiment",
+              )
+            }
+          >
+            <option value="experiment">Paired ablation (case)</option>
+            <option value="benchmark">Benchmark suite</option>
+          </select>
+        </label>
+        <label className="exp-runner-field exp-runner-path">
+          <span className="eyebrow">Case or suite path</span>
+          <input
+            type="text"
+            aria-label="Experiment path"
+            value={runPath}
+            onChange={(event) => setRunPath(event.target.value)}
+            placeholder={
+              runKind === "benchmark" ? DEFAULT_SUITE_PATH : DEFAULT_CASE_PATH
+            }
+          />
+        </label>
+        <button
+          type="button"
+          className="primary"
+          disabled={!runPath.trim()}
+          onClick={() =>
+            c.plan("experiment.run", {
+              kind: runKind,
+              path: runPath.trim(),
+            })
+          }
+        >
+          <DomainIcon name="experiment" />
+          Run experiment
+        </button>
+      </div>
       <div className="exp-grid">
         {experiments.map((exp, index) => {
           const regressions: string[] = Array.isArray(exp.regressions)
@@ -140,6 +330,26 @@ export function ExperimentsSheet({ evidence }: { evidence: Api | null }) {
           ]
             .filter(Boolean)
             .join(" · ");
+          const retryDelta =
+            typeof exp.retry_delta === "number" &&
+            Number.isFinite(exp.retry_delta)
+              ? exp.retry_delta
+              : typeof exp.arm_a?.median_retries === "number" &&
+                  typeof exp.arm_b?.median_retries === "number"
+                ? exp.arm_b.median_retries - exp.arm_a.median_retries
+                : null;
+          const l0Saved =
+            typeof exp.l0_lines_saved === "number" &&
+            Number.isFinite(exp.l0_lines_saved)
+              ? exp.l0_lines_saved
+              : null;
+          const canPropose = Boolean(
+            exp.can_propose && exp.suite_path && exp.results_path,
+          );
+          const componentId = experimentComponentId(exp);
+          const proposeKind = exp.comparison === "ablation" ? "case" : "suite";
+          const targetPath = exp.suite_path ? String(exp.suite_path) : "";
+          const resultsPath = exp.results_path ? String(exp.results_path) : "";
           return (
             <section key={exp.id ?? index} className="exp-card">
               <div className="exp-card-head">
@@ -170,14 +380,38 @@ export function ExperimentsSheet({ evidence }: { evidence: Api | null }) {
                   {exp.comparison && (
                     <Pill>{words(String(exp.comparison))}</Pill>
                   )}
+                  {l0Saved != null && (
+                    <Pill tone={l0Saved > 0 ? "good" : ""}>
+                      L0 saved: {l0Saved} lines
+                    </Pill>
+                  )}
                 </Tags>
               </div>
               <ArmComparisonSvg exp={exp} />
               <div className="exp-meta hint mono">
+                <RateDelta exp={exp} />
                 <span>
                   Median: A {formatMs(exp.arm_a?.median_ms)} vs B{" "}
                   {formatMs(exp.arm_b?.median_ms)}
                 </span>
+                {retryDelta != null && (
+                  <span>
+                    Retry delta:{" "}
+                    {retryDelta > 0
+                      ? `+${retryDelta.toFixed(1)}`
+                      : retryDelta < 0
+                        ? `−${Math.abs(retryDelta).toFixed(1)}`
+                        : "0.0"}
+                  </span>
+                )}
+                {typeof exp.arm_a?.median_retries === "number" &&
+                  typeof exp.arm_b?.median_retries === "number" && (
+                    <span>
+                      Retries: A {exp.arm_a.median_retries} vs B{" "}
+                      {exp.arm_b.median_retries}
+                    </span>
+                  )}
+                {l0Saved != null && <span>Startup L0 saved: {l0Saved}</span>}
                 {regressions.length > 0 && (
                   <span className="bad">
                     Regressions: {regressions.join(", ")}
@@ -197,23 +431,64 @@ export function ExperimentsSheet({ evidence }: { evidence: Api | null }) {
                   })}
                 </Tags>
               )}
-              <Command
-                text={
-                  exp.cli_command ??
-                  "keel benchmark score --suite suite.json --results results.json --json"
-                }
-              />
+              <div className="exp-actions">
+                {canPropose && (
+                  <Tags>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        c.plan("experiment.propose", {
+                          decision: "retire",
+                          component_id: componentId,
+                          kind: proposeKind,
+                          target_path: targetPath,
+                          results_path: resultsPath,
+                          l0_lines_saved: l0Saved ?? 0,
+                        })
+                      }
+                    >
+                      Propose retirement
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        c.plan("experiment.propose", {
+                          decision: "keep",
+                          component_id: componentId,
+                          kind: proposeKind,
+                          target_path: targetPath,
+                          results_path: resultsPath,
+                          l0_lines_saved: l0Saved ?? 0,
+                        })
+                      }
+                    >
+                      <DomainIcon name="check" />
+                      Keep
+                    </button>
+                  </Tags>
+                )}
+                <RunAction
+                  label="Check for new results"
+                  source="methodEvidence"
+                  command={exp.cli_command ?? BENCHMARK_SCORE}
+                />
+              </div>
             </section>
           );
         })}
         {!experiments.length && (
-          <div className="exp-empty">
-            <p className="hint">
-              Record a paired Spec 14 comparison or drop pilot receipts into{" "}
-              <code>~/.keel/benchmarks/</code> or{" "}
-              <code>~/.keel/experiments/</code>.
+          <div className="method-empty">
+            <ComparisonSketch />
+            <p>
+              Compare two ways of working on the same tasks and see which one
+              passes more often.
             </p>
-            <Command text="keel benchmark plan --suite examples/benchmarks/suite.json --json" />
+            <RunAction
+              label="Plan benchmark"
+              icon="experiment"
+              onOpen={() => openBenchmarkGuide(c)}
+              command={BENCHMARK_PLAN}
+            />
           </div>
         )}
       </div>
@@ -233,6 +508,12 @@ interface UnifiedProposalItem {
   history: Api[];
   primaryCmd: string;
   secondaryCmd?: string;
+  /** The evidence that "Check status" reads again. */
+  source: "methodEvidence" | "housekeep";
+  /** The guarded cleanup opens a plan instead. */
+  reclaim?: boolean;
+  /** Pending MCP proposal ID for Spec 40 Approve / Dismiss actions. */
+  mcpProposalId?: string;
 }
 
 export function ProposalsHousekeepSheet({
@@ -242,10 +523,12 @@ export function ProposalsHousekeepSheet({
   evidence: Api | null;
   housekeep: Api | null;
 }) {
+  const c = useConsole();
   const [filter, setFilter] = useState<string>("all");
   const rawProposals: Api[] = Array.isArray(evidence?.proposals)
     ? evidence.proposals
     : [];
+  const rawMcpProposals: Api[] = pendingMcpProposals(evidence);
   const rawTier2: Api[] = Array.isArray(housekeep?.tier2_proposals)
     ? housekeep.tier2_proposals
     : [];
@@ -254,8 +537,53 @@ export function ProposalsHousekeepSheet({
     : [];
 
   const items: UnifiedProposalItem[] = [
+    ...rawMcpProposals.map((p) => {
+      const proposalId = String(p.proposal_id ?? "");
+      const isMethod = p.tool === "keel_propose_method_update";
+      return {
+        key: `mcp-${proposalId}`,
+        source: "methodEvidence" as const,
+        mcpProposalId: proposalId,
+        title: String(
+          p.title ??
+            (p.target
+              ? `${words(String(p.kind ?? "method_update"))} · ${p.target}`
+              : "MCP proposal"),
+        ),
+        origin: isMethod ? "MCP · Method" : "MCP · Decisions",
+        riskTier: "review" as const,
+        status: (p.status === "approved"
+          ? "approved"
+          : p.status === "dismissed" || p.status === "rejected"
+            ? "rejected"
+            : "pending") as
+          "pending" | "approved" | "applied" | "rolled_back" | "rejected",
+        hash: String(p.digest ?? proposalId),
+        summary: String(
+          p.rationale ??
+            p.summary ??
+            "Pending MCP proposal awaiting operator approval",
+        ),
+        affected: [
+          p.target,
+          p.suite,
+          p.project,
+          p.host,
+          ...(Array.isArray(p.evidence_refs) ? p.evidence_refs : []),
+        ]
+          .filter(Boolean)
+          .map(String)
+          .slice(0, 6),
+        history: [],
+        primaryCmd:
+          typeof p.action_hint === "string" && p.action_hint
+            ? p.action_hint
+            : "",
+      };
+    }),
     ...rawProposals.map((p, idx) => ({
       key: `prop-${p.id ?? idx}`,
+      source: "methodEvidence" as const,
       title: p.case ? `Proposal · ${p.case}` : `Proposal ${idx + 1}`,
       origin: words(String(p.origin ?? "benchmark")),
       riskTier: (["safe", "review", "manual"].includes(p.risk_tier)
@@ -280,6 +608,7 @@ export function ProposalsHousekeepSheet({
     })),
     ...rawTier2.map((t, idx) => ({
       key: `hk-t2-${t.proposal_id ?? idx}`,
+      source: "housekeep" as const,
       title: `Housekeep · ${words(String(t.category ?? "tier2"))}`,
       origin: "Housekeep",
       riskTier: "manual" as const,
@@ -294,6 +623,8 @@ export function ProposalsHousekeepSheet({
       ? [
           {
             key: "hk-tier1-safe",
+            source: "housekeep" as const,
+            reclaim: true,
             title: "Housekeep · Safe auto-reclaim candidates",
             origin: "Housekeep",
             riskTier: "safe" as const,
@@ -306,8 +637,7 @@ export function ProposalsHousekeepSheet({
               .slice(0, 4)
               .map((c) => String(c.path ?? c.category)),
             history: [],
-            primaryCmd: "keel housekeep --dry-run --json",
-            secondaryCmd: "keel housekeep --tier safe --apply --json",
+            primaryCmd: "keel housekeep --tier safe --apply --json",
           },
         ]
       : []),
@@ -319,12 +649,11 @@ export function ProposalsHousekeepSheet({
   return (
     <article className="sheet sheet-wide" aria-labelledby="proposals-hk-title">
       <header className="sheet-head">
-        <h2 id="proposals-hk-title">Proposals &amp; Housekeep</h2>
-        <div
-          className="chips"
-          role="group"
-          aria-label="Filter proposals by state"
-        >
+        <h2 id="proposals-hk-title">
+          <DomainIcon name="preview" size={16} className="inline-icon" />
+          Proposals &amp; Housekeep
+        </h2>
+        <ChipGroup role="group" aria-label="Filter proposals by state">
           {FILTER_STATES.map(([key, label]) => (
             <button
               key={key}
@@ -335,12 +664,18 @@ export function ProposalsHousekeepSheet({
               {label}
             </button>
           ))}
-        </div>
-        <span className="hint mono">
-          {housekeep && housekeep.status !== "unavailable"
-            ? `Housekeep ${housekeep.mode ?? "dry_run"} · ${housekeep.coverage ?? "complete"} · ${formatBytes(housekeep.estimated_reclaimable_bytes)} reclaimable`
-            : "Housekeep dry-run awaiting snapshot"}
-        </span>
+        </ChipGroup>
+        {housekeep && housekeep.status !== "unavailable" ? (
+          <span
+            className="hint"
+            title={`Housekeep ${housekeep.mode ?? "dry_run"} · ${housekeep.coverage ?? "complete"}`}
+          >
+            {formatBytes(housekeep.estimated_reclaimable_bytes)} can be cleaned
+            up
+          </span>
+        ) : (
+          <span className="hint">Cleanup not checked yet</span>
+        )}
       </header>
       <div className="ph-list">
         {shown.map((item) => {
@@ -358,7 +693,17 @@ export function ProposalsHousekeepSheet({
                   )}
                 </div>
                 <Tags>
-                  <Pill>{item.origin}</Pill>
+                  <Pill
+                    icon={
+                      <DomainIcon
+                        name={
+                          item.source === "housekeep" ? "cleanup" : "experiment"
+                        }
+                      />
+                    }
+                  >
+                    {item.origin}
+                  </Pill>
                   <Pill tone={riskTone}>{riskLabel}</Pill>
                   <Pill tone={statusTone}>{statusLabel}</Pill>
                 </Tags>
@@ -385,22 +730,300 @@ export function ProposalsHousekeepSheet({
                     .join(" → ")}
                 </div>
               )}
-              <div className="ph-commands">
-                <Command text={item.primaryCmd} />
-                {item.secondaryCmd && <Command text={item.secondaryCmd} />}
-              </div>
+              {item.mcpProposalId ? (
+                <Tags>
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() =>
+                      c.plan("mcp.proposal_decide", {
+                        proposal_id: item.mcpProposalId,
+                        approve: true,
+                      })
+                    }
+                  >
+                    <DomainIcon name="check" />
+                    Approve
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      c.plan("mcp.proposal_decide", {
+                        proposal_id: item.mcpProposalId,
+                        approve: false,
+                      })
+                    }
+                  >
+                    Dismiss
+                  </button>
+                </Tags>
+              ) : item.reclaim ? (
+                <RunAction
+                  label="Preview cleanup"
+                  action="housekeep.safe_reclaim"
+                  params={{}}
+                  command={item.primaryCmd}
+                />
+              ) : (
+                <RunAction
+                  label="Check status"
+                  source={item.source}
+                  command={item.primaryCmd}
+                />
+              )}
+              {item.secondaryCmd && (
+                <CommandDetails
+                  label={
+                    ["applied", "approved"].includes(item.status)
+                      ? "Show undo command"
+                      : "Show approve command"
+                  }
+                  text={item.secondaryCmd}
+                />
+              )}
             </section>
           );
         })}
         {!shown.length && (
-          <div className="exp-empty">
-            <p className="hint">
-              {items.length
-                ? "No proposals or housekeeping items match this lifecycle filter."
-                : "No Spec 19 proposals or housekeeping candidates queued."}
-            </p>
-            <Command text="keel housekeep --dry-run --json" />
-          </div>
+          <p className="hint">
+            {items.length
+              ? "Nothing matches this filter."
+              : "Nothing to review. Suggested improvements and cleanups will appear here."}
+          </p>
+        )}
+        {!shown.some((item) => item.reclaim) && (
+          <RunAction
+            label="Preview cleanup"
+            action="housekeep.safe_reclaim"
+            params={{}}
+            command="keel housekeep --dry-run --json"
+          />
+        )}
+      </div>
+    </article>
+  );
+}
+
+export const ProposalsSheet = ProposalsHousekeepSheet;
+
+const TIER_LABELS: Record<string, string> = {
+  code_guard: "Code guard",
+  skill_edit: "Skill edit",
+};
+/** Remediation tier label; unknown tiers pass through as words. */
+export const tierLabel = (tier: unknown) =>
+  TIER_LABELS[String(tier)] ?? words(String(tier ?? "—"));
+
+const scalar = (value: unknown): value is string | number | boolean =>
+  ["string", "number", "boolean"].includes(typeof value);
+
+function pct(value: unknown): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  // Accept a 0–1 fraction or an already-scaled percentage.
+  return `${Math.round(value <= 1 ? value * 100 : value)}%`;
+}
+
+/** A value already expressed in percent (`*_pct`), never rescaled. */
+function pctScaled(value: unknown): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  return `${Math.round(value)}%`;
+}
+
+const count = (value: unknown): number | null =>
+  typeof value === "number" && Number.isFinite(value) ? value : null;
+
+export interface RetroLedgerTotals {
+  total: number;
+  tiers: [string, number][];
+  codeGuardPct: number | null;
+}
+
+/**
+ * Ledger headline from the real `/api/retro` payload. The eval block
+ * (`total_cases`, `by_category`) is authoritative; optional ratchet fields
+ * (`total_findings`, `tiers`, `code_guard_pct`) are read when a server sends them.
+ */
+export function retroLedgerTotals(retro: Api | null): RetroLedgerTotals {
+  const ratchet: Api = retro?.ratchet ?? {};
+  const evalBlock: Api = retro?.eval ?? {};
+  const source =
+    ratchet.tiers && typeof ratchet.tiers === "object"
+      ? ratchet.tiers
+      : evalBlock.by_category && typeof evalBlock.by_category === "object"
+        ? evalBlock.by_category
+        : {};
+  const tiers = Object.entries<unknown>(source)
+    .map(([tier, value]): [string, number] => [tier, count(value) ?? 0])
+    .filter(([, value]) => value > 0);
+  const tierSum = tiers.reduce((sum, [, value]) => sum + value, 0);
+  const total = Math.max(
+    count(ratchet.total_findings) ?? 0,
+    count(evalBlock.total_cases) ?? 0,
+    tierSum,
+  );
+  const guard = tiers.find(([tier]) => tier === "code_guard")?.[1] ?? 0;
+  const explicit = count(ratchet.code_guard_pct);
+  const codeGuardPct =
+    explicit != null
+      ? explicit <= 1
+        ? explicit * 100
+        : explicit
+      : total > 0
+        ? (guard / total) * 100
+        : null;
+  return { total, tiers, codeGuardPct };
+}
+
+/**
+ * Whether Tracing can open this trace ID. A server that lists
+ * `resolvable_trace_ids` is authoritative; otherwise `/api/traces/{id}`
+ * resolves both raw trace IDs and retained SHA-256 digests directly.
+ */
+export function traceResolvable(id: string, resolvable?: unknown): boolean {
+  if (Array.isArray(resolvable)) return resolvable.map(String).includes(id);
+  return Boolean(id.trim());
+}
+export const DIGEST_ONLY_HINT =
+  "Pinned as a SHA-256 digest. The raw trace ID is not retained, so Tracing cannot open it.";
+
+/** Guarded action label: `retro.dataset` exports frozen eval cases. */
+export const DATASET_ACTION_LABEL = "Export eval dataset";
+export const DATASET_ACTION_HINT =
+  "Exports frozen eval cases from the Retro ledger with a SHA-256 digest. Review the plan before confirming.";
+
+/**
+ * Retro ratchet ledger: frozen findings by remediation tier, the eval
+ * summary and the most recent pinned findings from `/api/retro`.
+ */
+export function RetroLedgerSheet({
+  retro,
+  onPlan,
+  onInspect,
+}: {
+  retro: Api | null;
+  onPlan?: (actionId: string, params?: Row) => void;
+  onInspect?: (traceId: string) => void;
+}) {
+  const { total, tiers, codeGuardPct } = retroLedgerTotals(retro);
+  const evalSummary: [string, unknown][] =
+    retro?.eval && typeof retro.eval === "object"
+      ? Object.entries(retro.eval).filter(([, v]) => scalar(v))
+      : [];
+  const recent: Api[] = Array.isArray(retro?.findings_recent)
+    ? retro.findings_recent.slice(0, 6)
+    : [];
+  return (
+    <article className="sheet sheet-wide" aria-labelledby="retro-ledger-title">
+      <header className="sheet-head">
+        <span className="title-with-tip">
+          <DomainIcon name="eval" size={16} />
+          <h2 id="retro-ledger-title">Retro ratchet &amp; eval ledger</h2>
+          <InfoTip
+            label="Retro ratchet"
+            text="Pinned traces become frozen findings. Each one should end as a code guard (test, lint, hook) or a skill edit, and replays as an eval case."
+          />
+        </span>
+        <span className="hint mono" role="status">
+          {retro
+            ? `${plural(total, "finding")} · ${codeGuardPct == null ? "—" : `${Math.round(codeGuardPct)}%`} code guard`
+            : "Retro ledger not reported"}
+        </span>
+        {onPlan && (
+          <button
+            type="button"
+            title={DATASET_ACTION_HINT}
+            onClick={() => onPlan("retro.dataset")}
+          >
+            <DomainIcon name="eval" />
+            {DATASET_ACTION_LABEL}
+          </button>
+        )}
+      </header>
+      <div className="retro-ledger">
+        {onPlan && <p className="hint">{DATASET_ACTION_HINT}</p>}
+        {retro ? (
+          <>
+            <Tags>
+              {tiers.map(([tier, value]) => (
+                <Pill key={tier} tone={tier === "code_guard" ? "good" : ""}>
+                  {tierLabel(tier)} · {String(value)}
+                </Pill>
+              ))}
+            </Tags>
+            {evalSummary.length > 0 && (
+              <Values
+                rows={evalSummary.map(([key, value]) => [
+                  words(key),
+                  key.endsWith("_pct")
+                    ? pctScaled(value)
+                    : key.endsWith("rate") && typeof value === "number"
+                      ? pct(value)
+                      : String(value),
+                ])}
+              />
+            )}
+            {recent.length > 0 ? (
+              <table className="retro-findings">
+                <thead>
+                  <tr>
+                    <th scope="col">Finding</th>
+                    <th scope="col">Reason</th>
+                    <th scope="col">Harness</th>
+                    <th scope="col">Tier</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {recent.map((row, index) => (
+                    <tr key={String(row.id ?? index)}>
+                      <td className="mono">
+                        {row.trace_id &&
+                        onInspect &&
+                        traceResolvable(
+                          String(row.trace_id),
+                          retro?.resolvable_trace_ids,
+                        ) ? (
+                          <button
+                            type="button"
+                            className="link"
+                            onClick={() => onInspect(String(row.trace_id))}
+                          >
+                            {String(row.id ?? row.trace_id).slice(0, 12)}
+                          </button>
+                        ) : (
+                          String(row.id ?? "—").slice(0, 12)
+                        )}
+                      </td>
+                      <td>{words(String(row.reason ?? "—"))}</td>
+                      <td>
+                        {row.harness ? (
+                          <>
+                            <BrandMark
+                              id={String(row.harness)}
+                              size={14}
+                              className="inline-icon"
+                            />
+                            {harnessName(String(row.harness))}
+                          </>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                      <td>{tierLabel(row.suggested_remediation_tier)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : (
+              <p className="hint">
+                No findings pinned yet. Pin a trace from Tracing.
+              </p>
+            )}
+          </>
+        ) : (
+          <p className="hint">
+            This server does not report a retro ledger yet. Pin a trace from
+            Tracing to start one.
+          </p>
         )}
       </div>
     </article>

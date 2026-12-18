@@ -342,6 +342,7 @@ fn front_door_reads_only_aggregate_outbox_and_rejects_post() {
             .success()
     );
     let report = fixture.json(&["front-door", "status", "--config", "fleet.yaml", "--json"]);
+    assert_eq!(report["adapter"], "external-relay");
     assert_eq!(report["outbox"]["pending"], 1);
     assert_eq!(report["outbox"]["delivered"], 1);
     assert_eq!(report["outbox"]["failed"], 1);
@@ -382,6 +383,10 @@ fn front_door_reads_only_aggregate_outbox_and_rejects_post() {
             .ends_with('Z')
     );
     assert!(!actual_schema.to_string().contains("SECRET BODY"));
+    let neutral = fixture.0.join("home/.local/state/external-relay");
+    fs::rename(state, neutral).unwrap();
+    let report = fixture.json(&["front-door", "status", "--config", "fleet.yaml", "--json"]);
+    assert_eq!(report["outbox"], actual_schema["outbox"]);
 }
 
 #[test]
@@ -433,6 +438,7 @@ fn voice_requires_opt_in_auth_and_visual_confirmation() {
     let mut command = fixture.command();
     command
         .env("KEEL_VOICE_ENDPOINT", &endpoint)
+        .env_remove("KEEL_VOICE_MODEL")
         .env("KEEL_VOICE_API_KEY", key);
     let mut child = command
         .args([
@@ -530,6 +536,7 @@ fn voice_requires_opt_in_auth_and_visual_confirmation() {
     assert!(!accepted.contains(key));
     let received = capture.join().unwrap();
     assert!(received.contains(&format!("Authorization: Bearer {key}")));
+    assert!(received.contains(r#""model":"gpt-realtime-2.1""#));
     assert!(received.contains("fleet_status"));
     assert!(received.contains("open_decisions"));
     assert!(received.contains("queue_request"));

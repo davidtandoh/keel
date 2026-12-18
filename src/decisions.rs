@@ -48,14 +48,17 @@ pub struct PressureCoverage {
     pub status: &'static str,
 }
 
-fn hold_path(fleet: Option<&Fleet>) -> Option<(String, PathBuf)> {
-    let home = sessions::home().ok()?;
+fn hold_path(fleet: Option<&Fleet>, home_override: Option<&Path>) -> Option<(String, PathBuf)> {
+    let home = match home_override {
+        Some(path) => path.to_path_buf(),
+        None => sessions::home().ok()?,
+    };
     let configured = fleet.and_then(|fleet| {
         fleet.hosts.iter().find_map(|(id, host)| {
             if !matches!(host.connection, Connection::Local {}) {
                 return None;
             }
-            host.firstmate_checkout
+            host.coordinator_checkout
                 .as_ref()
                 .map(|path| (id.clone(), path.clone()))
         })
@@ -70,8 +73,8 @@ fn hold_path(fleet: Option<&Fleet>) -> Option<(String, PathBuf)> {
     Some((host, checkout.join("data/backlog.md")))
 }
 
-fn holds(fleet: Option<&Fleet>) -> Vec<Item> {
-    let Some((host, path)) = hold_path(fleet) else {
+fn holds(fleet: Option<&Fleet>, home_override: Option<&Path>) -> Vec<Item> {
+    let Some((host, path)) = hold_path(fleet, home_override) else {
         return Vec::new();
     };
     let Ok(Some(meta)) = managed_fs::regular_file(&path) else {
@@ -162,9 +165,73 @@ pub(crate) fn tracing_health_items(
     }]
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "retained wrapper for existing callers and tests")
+)]
 pub(crate) fn host_pressure_items(
     hosts: &[(&str, &probe::Metrics, &schema::Resources)],
     config_path: Option<&Path>,
+) -> Vec<Item> {
+    host_pressure_items_with_reclaim(hosts, config_path, &BTreeMap::new())
+}
+
+fn swap_partition_percent(metrics: &probe::Metrics) -> Option<u8> {
+    let (used, total) = (metrics.swap_used_bytes?, metrics.swap_total_bytes?);
+    if total == 0 || used > total {
+        return None;
+    }
+    let pct = (u128::from(used) * 100 / u128::from(total)).min(100);
+    Some(pct as u8)
+}
+
+fn swap_decision_severity(
+    metrics: &probe::Metrics,
+    policy: &schema::Resources,
+) -> Option<&'static str> {
+    let attribution = metrics.swap_attribution.as_ref();
+    let active = attribution.is_some_and(|attr| attr.cause == "active_pressure")
+        || metrics.active_memory_pressure == Some(true);
+    let tmpfs_bloat = attribution.is_some_and(|attr| attr.cause == "tmpfs_bloat");
+    let partition_pct = swap_partition_percent(metrics);
+    let swap_bytes = metrics.swap_used_bytes;
+    let explicit_ceiling_breach = policy.cold_swap_ceiling_mb.is_some_and(|ceiling_mb| {
+        swap_bytes.is_some_and(|bytes| bytes > u64::from(ceiling_mb) * schema::MIB)
+    });
+    if active || partition_pct.is_some_and(|pct| pct >= 95) || explicit_ceiling_breach {
+        return Some("urgent");
+    }
+    if partition_pct.is_some_and(|pct| pct >= 85) {
+        return Some("warning");
+    }
+    if tmpfs_bloat {
+        return Some(
+            if swap_bytes.is_some_and(|bytes| bytes > policy.critical_swap_bytes()) {
+                "urgent"
+            } else {
+                "warning"
+            },
+        );
+    }
+    if metrics.active_memory_pressure == Some(false) {
+        return None;
+    }
+    if let Some(bytes) = swap_bytes
+        && bytes > u64::from(policy.max_swap_mb) * schema::MIB
+    {
+        return Some(if bytes > policy.critical_swap_bytes() {
+            "urgent"
+        } else {
+            "warning"
+        });
+    }
+    None
+}
+
+pub(crate) fn host_pressure_items_with_reclaim(
+    hosts: &[(&str, &probe::Metrics, &schema::Resources)],
+    config_path: Option<&Path>,
+    reclaimable_bytes_by_host: &BTreeMap<String, u64>,
 ) -> Vec<Item> {
     let config_flag = config_path.and_then(|path| {
         path.to_str()
@@ -173,24 +240,16 @@ pub(crate) fn host_pressure_items(
     let config_suffix = config_flag.as_deref().unwrap_or_default();
     let mut items = Vec::new();
     for &(host_id, metrics, policy) in hosts {
+        let Some(severity) = swap_decision_severity(metrics, policy) else {
+            continue;
+        };
         let swap_bytes = metrics.swap_used_bytes;
         let attribution = metrics.swap_attribution.as_ref();
-        let active = attribution.is_some_and(|attr| attr.cause == "active_pressure");
-        if !active
-            && !swap_bytes.is_some_and(|bytes| bytes > u64::from(policy.max_swap_mb) * schema::MIB)
-        {
-            continue;
-        }
         let swap_gib = swap_bytes.map_or_else(
             || "unknown".to_owned(),
             |bytes| format!("{:.2} GiB", bytes as f64 / schema::GIB as f64),
         );
-        let severity =
-            if active || swap_bytes.is_some_and(|bytes| bytes > policy.critical_swap_bytes()) {
-                "urgent"
-            } else {
-                "warning"
-            };
+        let reclaimable = reclaimable_bytes_by_host.get(host_id).copied().unwrap_or(0);
         let (title, why, command_hint) = match attribution {
             Some(attr) if attr.cause == "tmpfs_bloat" => (
                 format!("Host {host_id}: {swap_gib} swap, with high tmpfs use"),
@@ -211,7 +270,7 @@ pub(crate) fn host_pressure_items(
                         ),
                         attr.summary.clone(),
                         format!(
-                            "Review sampled holder PID {} ({}); recheck with `keel governor status{config_suffix} --json`",
+                            "Review sampled holder PID {} ({}); recheck with keel governor status{config_suffix} --json",
                             holder.pid, holder.command
                         ),
                     )
@@ -226,6 +285,19 @@ pub(crate) fn host_pressure_items(
                     )
                 }
             }
+            None if metrics.active_memory_pressure == Some(true) => (
+                format!("Host {host_id}: active memory pressure ({swap_gib} swap)"),
+                "OS reported active memory pressure.".to_owned(),
+                format!("keel doctor{config_suffix} --json"),
+            ),
+            None if swap_partition_percent(metrics).is_some_and(|pct| pct >= 85) => {
+                let pct = swap_partition_percent(metrics).unwrap_or_default();
+                (
+                    format!("Host {host_id}: swap partition at {pct}% ({swap_gib})"),
+                    format!("Swap partition utilization is {pct}% (warn at 85%, critical at 95%)."),
+                    format!("keel doctor{config_suffix} --json"),
+                )
+            }
             None => (
                 format!(
                     "Host {host_id}: {swap_gib} swap exceeds {} MiB",
@@ -238,6 +310,41 @@ pub(crate) fn host_pressure_items(
                 format!("keel doctor{config_suffix} --json"),
             ),
         };
+        let (action_id, action_params) = if reclaimable > 0 {
+            (
+                Some("housekeep.safe_reclaim".to_owned()),
+                json!({
+                    "host": host_id,
+                    "estimated_reclaimable_bytes": reclaimable,
+                }),
+            )
+        } else if attribution.is_some_and(|attr| attr.cause == "tmpfs_bloat") {
+            (
+                Some("inspect.clean".to_owned()),
+                json!({
+                    "host": host_id,
+                }),
+            )
+        } else {
+            let suggested_ceiling = policy.cold_swap_ceiling_mb.unwrap_or_else(|| {
+                policy
+                    .max_swap_mb
+                    .saturating_mul(3)
+                    .max(policy.max_swap_mb.saturating_add(1024))
+            });
+            let suggested_workers = policy
+                .yellow_max_background_workers
+                .max(1)
+                .min(policy.max_concurrent_workers.max(1));
+            (
+                Some("host.tune_resources".to_owned()),
+                json!({
+                    "host": host_id,
+                    "cold_swap_ceiling_mb": suggested_ceiling,
+                    "yellow_max_background_workers": suggested_workers,
+                }),
+            )
+        };
         items.push(Item {
             id: format!("host_swap:{host_id}"),
             source: "keel_host_pressure",
@@ -246,9 +353,9 @@ pub(crate) fn host_pressure_items(
             host: host_id.to_owned(),
             title: jobs::redact(&title),
             why: jobs::redact(&why),
-            command_hint: Some(jobs::redact(&command_hint)),
-            action_id: None,
-            action_params: json!({}),
+            command_hint: Some(jobs::redact(&command_hint).replace('`', "")),
+            action_id,
+            action_params,
             pressure_cause: attribution.map(|attr| attr.cause),
         });
     }
@@ -260,12 +367,68 @@ pub fn collect(fleet: Option<&Fleet>) -> Report {
     collect_with_reports(fleet, &crate::diagnostic_reports(fleet, include_tools))
 }
 
+pub(crate) fn mcp_proposals(state_dir: &Path) -> Vec<Value> {
+    let Ok(mut rows) = crate::mcp_write::list_pending_proposals(state_dir) else {
+        return Vec::new();
+    };
+    rows.sort_by(|left, right| {
+        left["proposal_id"]
+            .as_str()
+            .unwrap_or_default()
+            .cmp(right["proposal_id"].as_str().unwrap_or_default())
+    });
+    rows.into_iter()
+        .filter_map(|row| {
+            let proposal_id = row["proposal_id"].as_str()?.to_owned();
+            let digest = row["digest"].as_str().unwrap_or(&proposal_id).to_owned();
+            let tool = row["tool"].as_str()?;
+            let args = row.get("arguments")?.as_object()?;
+            let is_method = tool == "keel_propose_method_update";
+            let mut out = json!({
+                "proposal_id": proposal_id,
+                "digest": digest,
+                "tool": tool,
+                "queue": if is_method { "method_proposals" } else { "decisions" },
+                "status": "pending_review",
+                "auto_applied": false,
+                "action_id": "mcp.proposal_decide",
+            });
+            for (key, value) in args {
+                let sanitized = match value {
+                    Value::String(text) => json!(jobs::redact(text)),
+                    Value::Array(items) => json!(
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(jobs::redact))
+                            .collect::<Vec<_>>()
+                    ),
+                    other => other.clone(),
+                };
+                out[key] = sanitized;
+            }
+            Some(out)
+        })
+        .collect()
+}
+
 pub(crate) fn collect_with_reports(
     fleet: Option<&Fleet>,
     reports: &[crate::HostReport<probe::System>],
 ) -> Report {
+    collect_with_reports_in(fleet, reports, None)
+}
+
+pub(crate) fn collect_with_reports_in(
+    fleet: Option<&Fleet>,
+    reports: &[crate::HostReport<probe::System>],
+    home_override: Option<&Path>,
+) -> Report {
     let mut items = Vec::new();
-    if let Ok(state) = jobs::state_dir()
+    let state_dir = match home_override {
+        Some(home) => managed_fs::absolute(&home.join(".keel")).ok(),
+        None => jobs::state_dir().ok(),
+    };
+    if let Some(state) = state_dir.as_deref()
         && let Ok(entries) = managed_fs::bounded_entries(&state.join("jobs"), 128)
     {
         // jobs::list refreshes dead running jobs on disk. This read API uses
@@ -307,7 +470,45 @@ pub(crate) fn collect_with_reports(
             });
         }
     }
-    items.extend(holds(fleet));
+    items.extend(holds(fleet, home_override));
+    if let Some(state) = state_dir.as_deref() {
+        for proposal in mcp_proposals(state) {
+            if proposal["queue"].as_str() != Some("decisions") {
+                continue;
+            }
+            let Some(proposal_id) = proposal["proposal_id"].as_str() else {
+                continue;
+            };
+            let category = match proposal["category"].as_str() {
+                Some("security") => "credentials",
+                Some("benchmark") => "quota_spend",
+                Some("fleet_health") => "merge_infra",
+                _ => "product_ambiguity",
+            };
+            items.push(Item {
+                id: format!("mcp_proposal:{proposal_id}"),
+                source: "keel_mcp_proposal",
+                severity: "warning",
+                category,
+                host: proposal["host"].as_str().unwrap_or("local").to_owned(),
+                title: proposal["title"]
+                    .as_str()
+                    .unwrap_or("MCP proposal awaits review")
+                    .to_owned(),
+                why: proposal["summary"]
+                    .as_str()
+                    .unwrap_or("Pending MCP proposal awaiting operator approval.")
+                    .to_owned(),
+                command_hint: proposal["action_hint"].as_str().map(str::to_owned),
+                action_id: Some("mcp.proposal_decide".into()),
+                action_params: json!({
+                    "proposal_id": proposal_id,
+                    "approve": true,
+                }),
+                pressure_cause: None,
+            });
+        }
+    }
     let defaults = schema::Resources::default();
     let pressure_coverage = reports
         .iter()
@@ -329,13 +530,37 @@ pub(crate) fn collect_with_reports(
         })
         .collect();
     let config_path = fleet.and_then(|fleet| fleet.config_path.as_deref());
-    items.extend(host_pressure_items(&host_metrics, config_path));
+    let mut reclaimable_by_host = BTreeMap::new();
+    for &(host_id, metrics, policy) in &host_metrics {
+        let pressured = swap_decision_severity(metrics, policy).is_some();
+        let is_local = fleet.map_or(host_id == "local", |f| {
+            f.hosts
+                .get(host_id)
+                .is_some_and(|h| matches!(h.connection, Connection::Local {}))
+        });
+        if pressured
+            && is_local
+            && let Ok(hk) = crate::housekeep::run_local_with_system(
+                &crate::housekeep::dry_run_options(),
+                false,
+                None,
+            )
+        {
+            reclaimable_by_host.insert(host_id.to_owned(), hk.estimated_reclaimable_bytes);
+        }
+    }
+    items.extend(host_pressure_items_with_reclaim(
+        &host_metrics,
+        config_path,
+        &reclaimable_by_host,
+    ));
     let tracing_health = fleet.and_then(crate::tracing::probe_health);
     items.extend(tracing_health_items(tracing_health.as_ref(), config_path));
     if let Some(fleet) = fleet {
         items.extend(crate::component::decision_items(fleet, reports));
     }
-    if let Ok(value) = loop_engine::list_read_only()
+    if home_override.is_none()
+        && let Ok(value) = loop_engine::list_read_only()
         && let Some(milestones) = value["milestones"].as_array()
     {
         for milestone in milestones {
@@ -413,6 +638,27 @@ pub(crate) fn add_operator_evidence(
             } else {
                 "warning"
             };
+            let remediation = profile
+                .remediation
+                .clone()
+                .or_else(|| accounts::remediation_for_profile(profile));
+            let (action_id, action_params, command_hint) = match remediation {
+                Some(rem) => (
+                    Some(rem.action_id),
+                    rem.action_params,
+                    rem.command_hint
+                        .or_else(|| profile.recovery_command.clone())
+                        .map(|s| s.replace('`', "")),
+                ),
+                None => (
+                    None,
+                    json!({}),
+                    profile
+                        .recovery_command
+                        .as_ref()
+                        .map(|s| s.replace('`', "")),
+                ),
+            };
             items.push(Item {
                 id: format!("account:{}:{}", profile.host, profile.id),
                 source: "keel_account",
@@ -426,20 +672,10 @@ pub(crate) fn add_operator_evidence(
                 },
                 host: profile.host.clone(),
                 title: format!("{}: {}", profile.label, profile.auth_state),
-                why: if profile.floor_untrusted {
-                    "Quota floor is untrusted because its evidence is stale.".into()
-                } else if profile.path_drift {
-                    "Declared profile path is missing while an alternate exists.".into()
-                } else if profile.pak_drifted {
-                    "Agent Kit instructions are missing or drifted.".into()
-                } else if !profile.trace_aligned {
-                    "Tracing configuration is not aligned.".into()
-                } else {
-                    "Profile sign-in needs operator attention.".into()
-                },
-                command_hint: profile.recovery_command.clone(),
-                action_id: None,
-                action_params: json!({}),
+                why: account_why(profile),
+                command_hint,
+                action_id,
+                action_params,
                 pressure_cause: None,
             });
         }
@@ -470,6 +706,40 @@ pub(crate) fn add_operator_evidence(
         }
     }
     rank(report);
+}
+
+fn account_why(profile: &accounts::ProfileCheck) -> String {
+    match profile.auth_state.as_str() {
+        "keychain_locked" => {
+            "Profile sign-in is locked behind macOS Keychain — unlock or allow keychain access."
+                .into()
+        }
+        "sign_in_required" => {
+            "Profile sign-in is required — run provider login to re-authenticate.".into()
+        }
+        "refresh_required" | "token_refresh" | "expired_refreshable" => {
+            "Stored OAuth token needs refresh — run non-interactive token refresh.".into()
+        }
+        "missing_profile" => {
+            if profile.path_drift {
+                "Declared profile path is missing while an alternate exists.".into()
+            } else {
+                "Declared profile directory is missing on this host.".into()
+            }
+        }
+        "unavailable" => {
+            "Host or credential probe is unavailable — check host reachability.".into()
+        }
+        _ if profile.floor_untrusted => {
+            "Quota floor is untrusted because its evidence is stale.".into()
+        }
+        _ if profile.path_drift => {
+            "Declared profile path is missing while an alternate exists.".into()
+        }
+        _ if profile.pak_drifted => "Agent Kit instructions are missing or drifted.".into(),
+        _ if !profile.trace_aligned => "Tracing configuration is not aligned.".into(),
+        _ => "Profile sign-in needs operator attention.".into(),
+    }
 }
 
 fn rank(report: &mut Report) {
@@ -601,9 +871,26 @@ mod tests {
             }),
             ..probe::Metrics::default()
         };
+        let healthy_cold_no_pressure = probe::Metrics {
+            swap_used_bytes: Some(6 * schema::GIB),
+            active_memory_pressure: Some(false),
+            swap_attribution: Some(probe::SwapAttribution {
+                cause: "cold_process_swap",
+                summary: "Low active pressure (44% free)".into(),
+                psi_some_avg10: None,
+                memory_free_percent: Some(44),
+                shmem_bytes: None,
+                tmpfs_tmp_bytes: None,
+                process_swap_bytes: None,
+                compressor_stored_bytes: Some(2 * schema::GIB),
+                top_processes: Vec::new(),
+            }),
+            ..probe::Metrics::default()
+        };
         let items = host_pressure_items(
             &[
                 ("healthy", &healthy, &policy),
+                ("cold_ok", &healthy_cold_no_pressure, &policy),
                 ("worker", &tmpfs, &policy),
                 ("laptop", &cold, &policy),
                 ("hot", &active, &policy),

@@ -1,0 +1,580 @@
+/* Tracing. Pipeline strip, run list and timeline. */
+.turn {
+  display: grid;
+  gap: 0.2rem;
+  padding: 0.45rem 0.6rem;
+}
+.turn.is-current {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.turn pre {
+  max-height: 13rem;
+}
+.story {
+  display: grid;
+  grid-template-columns: minmax(10rem, 0.7fr) minmax(0, 1.6fr);
+  min-height: 0;
+}
+.story:has(> [hidden]) {
+  grid-template-columns: minmax(0, 1fr);
+}
+.trace-list {
+  border-right: 1px solid var(--hair);
+}
+
+/* Trace analytics. */
+.story-sheet:has(> .trace-kpis) {
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
+.trace-kpis {
+  display: grid;
+  /* The final "Top failing tool" cell carries a name plus a count. */
+  grid-template-columns: repeat(4, auto) minmax(6.5rem, 1fr);
+  margin: 0;
+  border-bottom: 1px solid var(--hair);
+}
+.trace-kpis > div {
+  display: grid;
+  gap: 0.1rem;
+  padding: 0.4rem 0.75rem;
+  border-right: 1px solid var(--hair);
+  min-width: 0;
+}
+.trace-kpis > div:last-child {
+  border-right: 0;
+}
+.trace-kpis dt {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  color: var(--ink-muted);
+  font-size: 0.72rem;
+}
+.trace-kpis dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.trace-kpis > .warn dd {
+  color: var(--status-warn);
+}
+.trace-kpis > .bad dd {
+  color: var(--status-bad);
+}
+.trace-kpis > .kpi-tool dd {
+  display: flex;
+  align-items: baseline;
+  gap: 0.3rem;
+  min-width: 0;
+}
+.kpi-tool-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The count stays visible even when a long tool name truncates. */
+.kpi-count {
+  flex: none;
+}
+@media (max-width: 760px) {
+  .trace-kpis {
+    grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr));
+  }
+  .trace-kpis > .kpi-tool {
+    grid-column: 1 / -1;
+  }
+}
+.kpi-sub {
+  color: var(--ink-muted);
+}
+
+.story {
+  grid-template-columns: minmax(14rem, 0.9fr) minmax(0, 1.6fr);
+}
+@container trace-sheet (max-width: 32rem) {
+  .trace-kpis {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .trace-kpis > div {
+    grid-column: span 3;
+  }
+  .trace-kpis > div:nth-child(-n + 3) {
+    grid-column: span 2;
+    border-bottom: 1px solid var(--hair);
+  }
+}
+@container trace-sheet (max-width: 38rem) {
+  .story {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 8rem) minmax(0, 1fr);
+  }
+  .story:has(> [hidden]) {
+    grid-template-rows: minmax(0, 1fr);
+  }
+  .trace-list {
+    border-right: 0;
+    border-bottom: 1px solid var(--hair);
+  }
+}
+/* One row per run: status, title, then duration and age. */
+.trace-row {
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  gap: 0.2rem 0.6rem;
+  align-items: start;
+  padding: 0.6rem 0.75rem;
+}
+.trace-row > .status-icon {
+  margin-top: 0.1rem;
+}
+.trace-row-title {
+  grid-column: 2 / -1;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
+  color: var(--ink);
+  font: 500 0.9rem/1.35 var(--sans);
+}
+.trace-row-facts {
+  grid-column: 2;
+  align-self: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 0.6rem;
+  color: var(--ink-muted);
+  font: 0.86rem/1.4 var(--sans);
+  font-variant-numeric: tabular-nums;
+}
+.harness-icon {
+  display: grid;
+  place-items: center;
+  min-width: 1.6rem;
+  height: 1.3rem;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-chip);
+  color: var(--ink-soft);
+  font: 500 0.86rem/1 var(--sans);
+}
+
+/* Pipeline canvas dashed ring for unconfigured parts. */
+.conduit-status.off {
+  color: var(--ink-muted);
+}
+.conduit .hop.off .health circle {
+  stroke-dasharray: 2 2.4;
+}
+
+/* Trace pipeline canvas. One viewBox unit stays close to one pixel, so labels
+   never drop below 12px; a narrow panel scrolls instead. */
+.conduit-frame {
+  overflow: auto;
+  align-content: center;
+  padding: 0.5rem 0.6rem;
+}
+/* Fade only the sides that hold more of the pipeline. Without overflow the
+   scroll timeline is inactive, so nothing fades. */
+@property --fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@keyframes conduit-edges {
+  from {
+    --fade-start: 0px;
+    --fade-end: 40px;
+  }
+  10%,
+  90% {
+    --fade-start: 40px;
+    --fade-end: 40px;
+  }
+  to {
+    --fade-start: 40px;
+    --fade-end: 0px;
+  }
+}
+@supports (animation-timeline: scroll(self inline)) {
+  .conduit-frame {
+    mask-image: linear-gradient(
+      to right,
+      transparent,
+      #000 var(--fade-start),
+      #000 calc(100% - var(--fade-end)),
+      transparent
+    );
+    animation: conduit-edges linear both;
+    animation-timeline: scroll(self inline);
+  }
+}
+.conduit-frame > svg {
+  width: 100%;
+  min-width: 612px;
+  max-width: 680px;
+  height: auto;
+  margin-inline: auto;
+}
+.conduit .duct {
+  stroke: color-mix(in srgb, var(--status-good) 45%, var(--card));
+  stroke-width: 1.5px;
+}
+.conduit .duct.is-still {
+  stroke: var(--ink-muted);
+  stroke-opacity: 0.5;
+  stroke-dasharray: 2 5;
+}
+.conduit .bead {
+  fill: var(--status-good);
+  stroke: none;
+}
+.conduit .hop .slab {
+  fill: var(--raised);
+  stroke: var(--rule);
+}
+.conduit .hop.warn .slab,
+.conduit .hop.bad .slab {
+  stroke: color-mix(in srgb, currentColor 55%, var(--card));
+}
+.conduit .hop.off .slab {
+  fill: var(--card);
+  stroke-dasharray: 3 3;
+}
+.conduit .hop:focus-visible .slab {
+  stroke: var(--accent);
+  stroke-dasharray: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .conduit .hop:hover .slab {
+    stroke: var(--ink-muted);
+  }
+}
+.conduit .tray {
+  fill: none;
+  stroke: var(--rule);
+}
+.conduit .node-title {
+  font: 600 13px var(--sans);
+}
+.conduit .node-status,
+.conduit .node-caption {
+  font: 500 12.7px var(--sans);
+}
+.conduit .node-caption {
+  font-weight: 400;
+}
+.conduit-health,
+.conduit-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.conduit-health {
+  color: var(--ink-soft);
+  font-size: 0.9rem;
+}
+
+/* Pipeline part inspector. */
+.conduit-status {
+  margin: 0;
+  font-weight: 500;
+}
+.conduit-about {
+  margin: 0;
+  color: var(--ink-soft);
+}
+ul.conduit-issues {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.conduit-issues li {
+  display: grid;
+  gap: 0.15rem;
+  padding: 0.6rem 0.75rem;
+  border-radius: var(--r-control);
+  background: var(--warn-tint);
+}
+.conduit-issues strong {
+  font-weight: 500;
+}
+.conduit-issues span {
+  color: var(--ink-soft);
+}
+.values.conduit-address > div {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+}
+.conduit-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+  gap: 0.75rem;
+  align-items: start;
+}
+/* One primary action; the test trace is the follow-up. */
+.conduit-actions .run-action + .run-action .primary,
+.conduit-setup + .conduit-actions .primary {
+  border-color: var(--rule);
+  background: var(--card);
+  color: var(--ink);
+}
+.conduit-actions > details {
+  grid-column: 1 / -1;
+}
+
+/* Trace detail header and the empty states. */
+.trace-detail {
+  display: grid;
+  gap: 0.6rem;
+  min-width: 0;
+}
+.trace-detail p {
+  margin: 0;
+}
+.trace-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.5rem;
+}
+.trace-detail-head h3 {
+  flex: 1 1 9rem;
+  min-width: 0;
+  font: 500 1.05rem/1.35 var(--sans);
+  text-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.trace-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.15rem 0.9rem;
+  color: var(--ink-muted);
+  font-size: 0.86rem;
+}
+.trace-empty {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 0.75rem;
+  max-width: 24rem;
+  margin: 2.5rem auto;
+  text-align: center;
+}
+.trace-empty h3 {
+  font: 500 1.15rem/1.35 var(--sans);
+}
+.trace-empty p {
+  margin: 0;
+  color: var(--ink-soft);
+}
+.trace-empty .run-action,
+.trace-empty details {
+  justify-items: center;
+  max-width: 100%;
+}
+.trace-empty .command {
+  margin-top: 0.4rem;
+  text-align: start;
+}
+.trace-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.5rem;
+}
+.pipeline-sketch {
+  width: min(264px, 100%);
+  height: auto;
+  margin-bottom: 0.5rem;
+  fill: none;
+  stroke: var(--ink-muted);
+  stroke-width: 1.5px;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.sketch-link {
+  stroke-dasharray: 1 5;
+}
+.sketch-accent {
+  stroke: var(--accent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .trace-detail {
+    animation: trace-detail-in 160ms var(--ease-out);
+  }
+}
+@keyframes trace-detail-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+/* Trace story: one time scale, compact lanes, details on demand. */
+.trace-summary {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+.trace-timeline {
+  display: grid;
+  gap: 0.75rem;
+  min-width: 0;
+}
+.trace-timeline.has-detail {
+  grid-template-columns: minmax(0, 1fr);
+}
+.trace-waterfall {
+  min-width: 0;
+  overflow-x: auto;
+}
+.trace-axis,
+.trace-lane {
+  display: grid;
+  grid-template-columns: 8rem minmax(4rem, 1fr) 4rem;
+  gap: 0.5rem;
+  align-items: center;
+}
+.trace-axis {
+  padding: 0.4rem 0.35rem;
+  color: var(--ink-muted);
+  font: 0.7rem var(--mono);
+}
+.trace-axis > div {
+  display: flex;
+  justify-content: space-between;
+}
+.trace-axis > :last-child {
+  text-align: right;
+}
+.trace-lanes {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.trace-lane {
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid var(--hair);
+  border-radius: 0;
+  padding: 0 0.35rem;
+  text-align: left;
+  background: transparent;
+  min-height: 28px;
+  --step-color: var(--ink-muted);
+}
+.trace-lane.k-prompt {
+  --step-color: var(--layer-knowledge);
+}
+.trace-lane.k-llm {
+  --step-color: var(--accent);
+}
+.trace-lane.k-tool {
+  --step-color: var(--layer-visibility);
+}
+.trace-lane.k-retry_loop {
+  --step-color: var(--status-warn);
+}
+.trace-lane.k-error {
+  --step-color: var(--status-bad);
+}
+.trace-lane.k-answer {
+  --step-color: var(--status-good);
+}
+.trace-lane[aria-pressed="true"] {
+  background: var(--accent-tint);
+}
+.trace-lane:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.trace-step-name {
+  font-size: 0.75rem;
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+}
+.trace-step-name small {
+  color: var(--step-color);
+  font-size: 0.7rem;
+}
+.trace-step-name > span {
+  overflow-wrap: normal;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.trace-step-name svg {
+  flex-shrink: 0;
+  color: var(--status-warn);
+}
+.trace-lane > .mono {
+  text-align: right;
+  font-size: 0.75rem;
+}
+.trace-track {
+  width: 100%;
+  height: 26px;
+  overflow: visible;
+}
+.trace-track line {
+  stroke: var(--rule);
+  vector-effect: non-scaling-stroke;
+}
+.trace-track rect {
+  fill: var(--step-color);
+  stroke: var(--step-color);
+  vector-effect: non-scaling-stroke;
+}
+.trace-track .trace-instant {
+  stroke: var(--step-color);
+  stroke-width: 3;
+}
+.trace-step-detail {
+  position: fixed;
+  z-index: 40;
+  top: 5rem;
+  right: 1rem;
+  max-height: calc(100dvh - 6rem);
+  width: min(20rem, calc(100vw - 2rem));
+  overflow-y: auto;
+  background: var(--card);
+  box-shadow: var(--overlay-shadow);
+  padding: 1rem;
+  border-left: 1px solid var(--rule);
+  padding-left: 0.75rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.trace-step-detail > button {
+  float: right;
+}
+.trace-step-detail h3 {
+  margin: 0.5rem 0;
+  clear: both;
+}
+.trace-step-detail dl {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.35rem;
+  font-size: 0.8rem;
+}
+.trace-step-detail dt {
+  color: var(--ink-muted);
+}
+.trace-step-detail dd {
+  margin: 0;
+}
+.trace-step-detail p {
+  white-space: pre-wrap;
+  font-size: 0.75rem;
+}

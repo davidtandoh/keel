@@ -1,6 +1,8 @@
 # 20 · Host housekeeping and graduated yellow admission
 
-Status — accepted under ADR-0021.
+Status — Implemented
+
+ADR-0021 covers housekeeping and admission.
 
 ```text
 Host metrics + pressure state ─▶ Pressure-aware Governor ─▶ Pure Router
@@ -135,6 +137,32 @@ policy knob on `Resources`:
      host pinning, and CI budget preemptions remain enforced before and after
      governor checks.
 
+### Local launch contract
+
+`keel run -- COMMAND ...` and `jobs::spawn` for `WorkerDispatch` check local
+stop flags before probing and again under the control lock. Use the
+[selected fleet policy](22-vocabulary-simplification.md#first-invocation)
+or local defaults when no file exists. Require `allow_background_spawns`
+by default. Hold the lock through launch, then release it before waiting.
+
+Only `keel run` accepts `--allow-yellow` for Yellow or `--override-governor`
+for Yellow and Red. The flags are mutually exclusive. The override has no
+short form. Reject `-y`. Neither flag bypasses a stop.
+
+| Result | Exit code |
+| --- | --- |
+| Governor refuses pressure | 75 |
+| Pause or block-new flag is active | 125 |
+| Executable cannot start | 126 |
+| Executable not found | 127 |
+| Child launched | Child exit code, or 128 plus the signal number |
+
+On a worker refusal, create no job and keep the unexpired plan available
+for confirmation. After admission, mark the plan used once before creating
+the job. Recheck stops in the detached runner. The
+[admission tests](../../tests/admission_enforcement.rs) cover refusal,
+retry, replay prevention and foreground exit codes.
+
 ## Pillar 3 · Tiered host housekeeping
 
 Introduce `keel housekeep` with a strict three-tier trust boundary. Every
@@ -243,3 +271,20 @@ approved execution.
   cold-swap calibration misses real paging stalls, if soft-`Yellow` workers
   cause interactive latency spikes, if Tier 1 allowlists need expansion, or if
   any Tier 2 action seeks automated execution.
+
+## Amendment · Cold swap as telemetry (2026-12-15)
+
+- `SYSTEM_PROBE` collects OS pressure telemetry on every status/host probe
+  (`memory_free_percent` on Darwin; `psi_some_avg10` and `swap_total_bytes` on
+  Linux), leaving `swap_total_bytes` unset on Darwin because macOS expands
+  swapfiles dynamically against free disk.
+- When `active_memory_pressure == Some(false)` alongside healthy RAM and disk,
+  cold swap stays `Green` in governor, doctor, decisions, and Studio gauges
+  unless an explicit `cold_swap_ceiling_mb` override is configured and
+  exceeded.
+- Fixed Linux swap-partition saturation gates independently at `>= 85%`
+  (`Yellow`) and `>= 95%` (`Red`); active OS memory pressure gates admission
+  at `Yellow` (or `Red` when critical swap, `psi_some_avg10 >= 25.0`, or
+  `memory_free_percent <= 5` holds).
+- Unknown pressure (`active_memory_pressure == None`) retains the legacy
+  `max_swap_mb` / `red_swap_mb` conservative fallback.

@@ -1,5 +1,7 @@
 # 17 · Read bounded memory diagnostics
 
+Status — Implemented
+
 Approved on 2026-12-13. David approved the focused update to infra #139:
 “Fix and verify diagnostics plus bounded fleet reads and redacted MCP results.”
 ADR-0018 records the decision.

@@ -14,7 +14,7 @@ const PROTOCOL: &str = "2025-11-25";
 #[derive(Args)]
 pub struct Options {
     #[arg(long)]
-    config: Option<PathBuf>,
+    pub(super) config: Option<PathBuf>,
 }
 
 type Diagnostic = fn(crate::Options, &mut Vec<u8>) -> Result<ExitCode>;
@@ -33,9 +33,11 @@ fn doctor(options: crate::Options, out: &mut Vec<u8>) -> Result<ExitCode> {
 enum Handler {
     Diagnostic(Diagnostic),
     Advisor,
+    OversightWorkers,
     SessionsList,
     SessionsSearch,
     SessionsRead,
+    FleetSyncPlan,
 }
 
 const TOOLS: &[(&str, &str, Handler)] = &[
@@ -76,8 +78,8 @@ const TOOLS: &[(&str, &str, Handler)] = &[
     ),
     (
         "keel_workers",
-        "Report active and idle coding worker counts across configured hosts without exposing paths or prompts.",
-        Handler::Diagnostic(crate::run_workers_mcp),
+        "Report active and idle coding worker counts and lifecycle states across configured hosts without exposing paths or prompts.",
+        Handler::OversightWorkers,
     ),
     (
         "keel_proposals",
@@ -98,6 +100,11 @@ const TOOLS: &[(&str, &str, Handler)] = &[
         "keel_sessions_read",
         "Read a redacted session turn range.",
         Handler::SessionsRead,
+    ),
+    (
+        "keel_fleet_sync_plan",
+        "Preview fleet changes and portable profiles. Offline hosts appear as unavailable. Setting values and workspace paths stay private.",
+        Handler::FleetSyncPlan,
     ),
 ];
 
@@ -207,7 +214,12 @@ fn diagnostic_projection(tool: &str, report: &Value) -> Value {
                 .filter_map(|row| {
                     label(
                         &row["category"],
-                        &["dirty_worktree", "process_holder", "stateful_db_compaction"],
+                        &[
+                            "dirty_worktree",
+                            "uncertain_git_status",
+                            "process_holder",
+                            "stateful_db_compaction",
+                        ],
                     )
                 })
                 .collect::<std::collections::BTreeSet<_>>()
@@ -334,7 +346,7 @@ fn diagnostic_projection(tool: &str, report: &Value) -> Value {
             "pressure_coverage": rows(&report["pressure_coverage"], |row| json!({"status": coverage_status(&row["status"])})),
             "items": rows(&report["items"], |item| json!({
                 "source": label(&item["source"], &["keel_account", "keel_coordinator", "keel_job",
-                    "coordinator_hold", "keel_host_pressure", "keel_loop"]),
+                    "coordinator_hold", "keel_host_pressure", "keel_loop", "keel_mcp_proposal"]),
                 "severity": label(&item["severity"], &["urgent", "warning", "info"]),
                 "pressure_cause": cause(&item["pressure_cause"]),
                 "category": label(&item["category"], &["credentials", "quota_spend", "merge_infra",
@@ -397,7 +409,466 @@ fn memory(value: &Value) -> Value {
     })
 }
 
+fn validate_against_schema(schema: &Value, args: &Map<String, Value>) -> Result<(), RpcError> {
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        for key in required {
+            let Some(name) = key.as_str() else {
+                return Err(INVALID_PARAMS);
+            };
+            if !args.contains_key(name) {
+                return Err(INVALID_PARAMS);
+            }
+        }
+    }
+    let props = schema.get("properties").and_then(Value::as_object);
+    if schema.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
+        for key in args.keys() {
+            if !props.is_some_and(|map| map.contains_key(key)) {
+                return Err(INVALID_PARAMS);
+            }
+        }
+    }
+    for (key, value) in args {
+        let Some(prop) = props.and_then(|map| map.get(key)) else {
+            continue;
+        };
+        if let Some(allowed) = prop.get("enum").and_then(Value::as_array)
+            && !allowed.contains(value)
+        {
+            return Err(INVALID_PARAMS);
+        }
+        match prop.get("type").and_then(Value::as_str) {
+            Some("string") if !value.is_string() => return Err(INVALID_PARAMS),
+            Some("boolean") if !value.is_boolean() => return Err(INVALID_PARAMS),
+            Some("integer") if value.as_u64().is_none() => return Err(INVALID_PARAMS),
+            Some("object") if !value.is_object() => return Err(INVALID_PARAMS),
+            Some("array") => {
+                let Some(items) = value.as_array() else {
+                    return Err(INVALID_PARAMS);
+                };
+                if prop
+                    .get("items")
+                    .and_then(|item| item.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("string")
+                    && !items.iter().all(Value::is_string)
+                {
+                    return Err(INVALID_PARAMS);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "ui")]
+fn action_catalog() -> Result<Value> {
+    Ok(crate::actions::catalog())
+}
+
+#[cfg(not(feature = "ui"))]
+fn action_catalog() -> Result<Value> {
+    anyhow::bail!("feature_unavailable: actions require the 'ui' feature")
+}
+
+#[cfg(feature = "ui")]
+fn action_plan(
+    config: Option<&Path>,
+    state_dir: &Path,
+    action_id: &str,
+    params: &Value,
+) -> Result<Value> {
+    let plan = crate::actions::plan_action(
+        config,
+        crate::actions::Request {
+            action_id: action_id.to_owned(),
+            params: params.clone(),
+        },
+        state_dir,
+    )?;
+    let (tier, confirm_label) = crate::actions::action_meta(&plan.action_id);
+    let mut out = json!({
+        "plan_id": plan.plan_id,
+        "action_id": plan.action_id,
+        "tier": tier,
+        "confirm_label": confirm_label,
+        "summary": plan.summary,
+        "command_preview": plan.command_preview,
+        "blast_radius": plan.blast_radius,
+        "affected_paths": plan.affected_paths,
+        "expires_utc": plan.expires_utc,
+        "requires_confirm": plan.requires_confirm,
+    });
+    if let Some(preview) = plan.preview {
+        out["preview"] = preview;
+    }
+    Ok(out)
+}
+
+#[cfg(not(feature = "ui"))]
+fn action_plan(
+    _config: Option<&Path>,
+    _state_dir: &Path,
+    _action_id: &str,
+    _params: &Value,
+) -> Result<Value> {
+    anyhow::bail!("feature_unavailable: actions require the 'ui' feature")
+}
+
+#[cfg(feature = "ui")]
+fn action_confirm(config: Option<&Path>, state_dir: &Path, plan_id: &str) -> Result<Value> {
+    let receipt = crate::actions::confirm_action_with_config(plan_id, state_dir, config)?;
+    Ok(serde_json::to_value(receipt)?)
+}
+
+#[cfg(not(feature = "ui"))]
+fn action_confirm(_config: Option<&Path>, _state_dir: &Path, _plan_id: &str) -> Result<Value> {
+    anyhow::bail!("feature_unavailable: actions require the 'ui' feature")
+}
+
+fn project_oversight_projects(workspace_root: Option<&Path>) -> Result<Value> {
+    match crate::projects::discover(workspace_root) {
+        Ok(report) => {
+            let items: Vec<Value> = report["projects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|p| {
+                    let hub = p["context_hub"].as_str().map(|s| {
+                        Path::new(s)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(s)
+                            .to_owned()
+                    });
+                    json!({
+                        "name": p["name"],
+                        "kind": p["kind"],
+                        "stack": p["delivery"]["stack"],
+                        "catalog_status": p.get("catalog").map(|c| c["lifecycle"].clone()).unwrap_or(Value::Null),
+                        "health_score": p["health_score"],
+                        "context_hub": hub,
+                        "stage_0": p["stage_0"],
+                        "delivery": {
+                            "branch": p["delivery"]["branch"],
+                            "dirty": p["delivery"]["dirty"],
+                            "worktree_count": p["delivery"]["worktree_count"],
+                        },
+                        "proposals": p["proposals"],
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "total_projects": report["total_projects"],
+                "hubs": report["hubs"],
+                "projects": items,
+            }))
+        }
+        Err(_) => Ok(json!({
+            "total_projects": 0,
+            "hubs": 0,
+            "projects": [],
+        })),
+    }
+}
+
+fn project_oversight_skills(fleet: Option<&keel::schema::Fleet>) -> Result<Value> {
+    let summary = crate::method::discover_method(fleet);
+    let mut active = 0usize;
+    let mut review_needed = 0usize;
+    let mut dormant = 0usize;
+    let mut not_seen_in_sample = 0usize;
+    let mut unused = 0usize;
+    let mut unobserved = 0usize;
+    let skills: Vec<Value> = summary
+        .skills
+        .iter()
+        .map(|skill| {
+            let raw = serde_json::to_value(skill).unwrap_or(Value::Null);
+            let health = raw["health_status"].as_str().unwrap_or("unobserved");
+            let coverage = raw["coverage_status"].as_str().unwrap_or("unobserved");
+            match health {
+                "active" => active += 1,
+                "review_needed" => review_needed += 1,
+                "dormant" => dormant += 1,
+                "unused" => unused += 1,
+                _ => {}
+            }
+            match coverage {
+                "not_seen_in_sample" => not_seen_in_sample += 1,
+                "unobserved" => unobserved += 1,
+                _ => {}
+            }
+            json!({
+                "name": skill.name,
+                "sources": skill.sources,
+                "scope": skill.scope,
+                "origin": skill.origin,
+                "project": skill.project,
+                "health_status": health,
+                "coverage_status": coverage,
+                "invocations_7d": raw["invocations_7d"].as_u64().unwrap_or(0),
+                "invocations_30d": raw["invocations_30d"].as_u64().unwrap_or(0),
+                "invocations_total": raw["invocations_total"].as_u64().unwrap_or(0),
+                "friction_count": raw["friction_count"].as_u64().unwrap_or(0),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "coverage": summary.telemetry_coverage,
+        "summary_counts": {
+            "total": summary.skills.len(),
+            "active": active,
+            "review_needed": review_needed,
+            "dormant": dormant,
+            "not_seen_in_sample": not_seen_in_sample,
+            "unused": unused,
+            "unobserved": unobserved,
+        },
+        "skills": skills,
+    }))
+}
+
+fn project_oversight_health(
+    fleet: Option<&keel::schema::Fleet>,
+    config: Option<&Path>,
+) -> Result<Value> {
+    let state_dir = crate::jobs::state_dir()?;
+    let ctrl = crate::control::read(&state_dir)?;
+    let system = crate::probe::local_snapshot(true);
+    let fallback = crate::probe::Metrics::default();
+    let gov = crate::local_governor(&system, &fallback, fleet);
+    let mut doc_buf = Vec::new();
+    let doc_ok = doctor(
+        crate::Options {
+            config: config.map(Path::to_path_buf),
+            json: true,
+        },
+        &mut doc_buf,
+    );
+    let doc_report: Value = if doc_ok.is_ok() {
+        serde_json::from_slice(&doc_buf).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let readiness_outcome = doc_report["outcome"].as_str().unwrap_or("unknown");
+    let hosts: Vec<Value> = doc_report["host_checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|h| {
+            json!({
+                "host": h["host"],
+                "status": h["status"],
+                "isolation_posture": h["isolation_posture"],
+            })
+        })
+        .collect();
+    let dec = crate::decisions::collect(fleet);
+    let sec = crate::security::scan(config)
+        .ok()
+        .and_then(|report| serde_json::to_value(report).ok());
+    let method_summary = crate::method::discover_method(fleet);
+    let drifted_instructions = method_summary.drifted_instructions().count();
+    let overall = if ctrl.blocks_new_dispatch() {
+        "blocked"
+    } else if gov.state == crate::governor::State::Red || readiness_outcome == "fail" {
+        "degraded"
+    } else {
+        "ok"
+    };
+    Ok(json!({
+        "status": overall,
+        "governor": {
+            "state": gov.state.to_string(),
+            "allow_background_spawns": gov.allow_background_spawns,
+            "reasons": gov.reasons,
+        },
+        "control": {
+            "paused": ctrl.paused,
+            "block_new": ctrl.block_new,
+            "revoke_l3": ctrl.revoke_l3,
+        },
+        "hosts": hosts,
+        "readiness_outcome": readiness_outcome,
+        "open_decisions": {
+            "total": dec.total,
+            "urgent": dec.urgent,
+            "warnings": dec.warnings,
+            "mcp_pending": crate::decisions::mcp_proposals(&state_dir).len(),
+        },
+        "security_posture": sec.map(|report| json!({
+            "grade": report["posture"]["grade"],
+            "open_findings": report["posture"]["open_findings"],
+            "high_count": report["posture"]["high_count"],
+            "medium_count": report["posture"]["medium_count"],
+            "low_count": report["posture"]["low_count"],
+        })),
+        "drift_summary": {
+            "drifted_instructions": drifted_instructions,
+        },
+    }))
+}
+
+fn tools_list_entries() -> Vec<Value> {
+    let oversight_defs = crate::mcp_oversight::tool_definitions();
+    let mut tools: Vec<Value> = TOOLS
+        .iter()
+        .map(|(name, description, handler)| {
+            if matches!(handler, Handler::OversightWorkers)
+                && let Some(def) = oversight_defs.iter().find(|item| item["name"] == *name)
+            {
+                let mut entry = def.clone();
+                entry["description"] = json!(description);
+                return entry;
+            }
+            let mut schema = json!({"type": "object", "additionalProperties": false});
+            if matches!(handler, Handler::Advisor) {
+                schema["properties"] = json!({
+                    "local_only": {"type": "boolean", "default": false, "description": "Skip SSH and cross-host tool comparison."}
+                });
+            }
+            match handler {
+                Handler::FleetSyncPlan => schema["properties"] = json!({"include_profiles": {"type": "boolean", "default": true}}),
+                Handler::SessionsList => schema["properties"] = json!({"harness": {"type": "string", "enum": ["claude", "codex", "antigravity"]}, "since": {"type": "string"}, "limit": {"type": "integer", "minimum": 0, "maximum": 100}}),
+                Handler::SessionsSearch => {
+                    schema["properties"] = json!({"query": {"type": "string"}, "harness": {"type": "string", "enum": ["claude", "codex", "antigravity"]}, "limit": {"type": "integer", "minimum": 0, "maximum": 50}});
+                    schema["required"] = json!(["query"]);
+                }
+                Handler::SessionsRead => {
+                    schema["properties"] = json!({"session_id": {"type": "string"}, "from": {"type": "integer", "minimum": 0}, "to": {"type": "integer", "minimum": 0}, "max_bytes": {"type": "integer", "minimum": 1, "maximum": 65536}});
+                    schema["required"] = json!(["session_id"]);
+                }
+                _ => {}
+            }
+            json!({
+                "name": name,
+                "description": description,
+                "inputSchema": schema,
+                "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
+            })
+        })
+        .collect();
+    for def in oversight_defs {
+        if def["name"].as_str() != Some("keel_workers") {
+            tools.push(def);
+        }
+    }
+    tools.extend(crate::mcp_write::tool_definitions());
+    tools
+}
+
 fn tool_result(call: Call<'_>, config: Option<&Path>) -> Result<Value, RpcError> {
+    let arguments = call.arguments.unwrap_or_default();
+    if crate::mcp_oversight::handles(call.name) {
+        let defs = crate::mcp_oversight::tool_definitions();
+        let def = defs
+            .iter()
+            .find(|item| item["name"] == call.name)
+            .ok_or(METHOD_NOT_FOUND)?;
+        validate_against_schema(&def["inputSchema"], &arguments)?;
+        let fleet = match config {
+            Some(path) => match keel::schema::load(path) {
+                Ok(fleet) => Some(fleet),
+                Err(_) => {
+                    return Ok(json!({
+                        "content": [{"type": "text", "text": json!({"error": "Diagnostic unavailable"}).to_string()}],
+                        "isError": true
+                    }));
+                }
+            },
+            None => None,
+        };
+        let ctx = crate::mcp_oversight::ReadContext {
+            workspace_root: None,
+            projects: Box::new(project_oversight_projects),
+            skills: Box::new(project_oversight_skills),
+            workers: Box::new(crate::worker_roster),
+            traces_list: Box::new(|fleet, limit, host| {
+                let mut list = crate::traces::list_traces(fleet, limit, None);
+                if let Some(host) = host
+                    && let Some(rows) = list["traces"].as_array_mut()
+                {
+                    rows.retain(|row| row["host"].as_str() == Some(host));
+                }
+                Ok(list)
+            }),
+            traces_show: Box::new(crate::traces::get_trace_story),
+            health_summary: Box::new(|fleet| project_oversight_health(fleet, config)),
+        };
+        return Ok(
+            match crate::mcp_oversight::dispatch(
+                &ctx,
+                fleet.as_ref(),
+                call.name,
+                &Value::Object(arguments),
+            ) {
+                Ok(value) => {
+                    json!({"content": [{"type": "text", "text": value.to_string()}], "isError": false})
+                }
+                Err(error) => json!({
+                    "content": [{"type": "text", "text": json!({"error": crate::jobs::redact(&format!("{error:#}"))}).to_string()}],
+                    "isError": true
+                }),
+            },
+        );
+    }
+    if crate::mcp_write::handles(call.name) {
+        let defs = crate::mcp_write::tool_definitions();
+        let def = defs
+            .iter()
+            .find(|item| item["name"] == call.name)
+            .ok_or(METHOD_NOT_FOUND)?;
+        validate_against_schema(&def["inputSchema"], &arguments)?;
+        let Ok(state_dir) = crate::jobs::state_dir() else {
+            return Ok(json!({
+                "content": [{"type": "text", "text": json!({"error": "State directory unavailable"}).to_string()}],
+                "isError": true
+            }));
+        };
+        let state_for_ready = state_dir.clone();
+        let state_for_plan = state_dir.clone();
+        let state_for_confirm = state_dir.clone();
+        let ctx = crate::mcp_write::WriteContext {
+            state_dir,
+            read_readiness: Box::new(move || {
+                let ctrl = crate::control::read(&state_for_ready)?;
+                let fleet = config.and_then(|path| keel::schema::load(path).ok());
+                let system = crate::probe::local_snapshot(true);
+                let fallback = crate::probe::Metrics::default();
+                let gov = crate::local_governor(&system, &fallback, fleet.as_ref());
+                Ok(crate::mcp_write::ReadinessSnapshot {
+                    governor_state: gov.state.to_string(),
+                    allow_background_spawns: gov.allow_background_spawns,
+                    control_paused: ctrl.paused,
+                    control_block_new: ctrl.block_new,
+                    control_revoke_l3: ctrl.revoke_l3,
+                    reasons: gov.reasons,
+                })
+            }),
+            list_actions: Box::new(action_catalog),
+            plan_action: Box::new(move |action_id, params| {
+                action_plan(config, &state_for_plan, action_id, params)
+            }),
+            confirm_action: Box::new(move |plan_id| {
+                action_confirm(config, &state_for_confirm, plan_id)
+            }),
+            redact: Box::new(crate::jobs::redact),
+        };
+        return Ok(
+            match crate::mcp_write::dispatch(&ctx, call.name, &Value::Object(arguments)) {
+                Ok(value) => {
+                    json!({"content": [{"type": "text", "text": value.to_string()}], "isError": false})
+                }
+                Err(error) => json!({
+                    "content": [{"type": "text", "text": json!({"error": crate::jobs::redact(&format!("{error:#}"))}).to_string()}],
+                    "isError": true
+                }),
+            },
+        );
+    }
+
     let Some((_, _, handler)) = TOOLS.iter().find(|(name, _, _)| *name == call.name) else {
         return Err(METHOD_NOT_FOUND);
     };
@@ -407,7 +878,7 @@ fn tool_result(call: Call<'_>, config: Option<&Path>) -> Result<Value, RpcError>
         config: config.map(Path::to_path_buf),
         json: true,
     };
-    let mut arguments = call.arguments.unwrap_or_default();
+    let mut arguments = arguments;
     if matches!(
         handler,
         Handler::SessionsList | Handler::SessionsSearch | Handler::SessionsRead
@@ -471,7 +942,27 @@ fn tool_result(call: Call<'_>, config: Option<&Path>) -> Result<Value, RpcError>
             }
             crate::advise::run(options, local_only, false, &mut buffer)
         }
-        Handler::Diagnostic(_) => return Err(INVALID_PARAMS),
+        Handler::FleetSyncPlan => {
+            let include = match arguments.remove("include_profiles") {
+                None => true,
+                Some(Value::Bool(value)) => value,
+                _ => return Err(INVALID_PARAMS),
+            };
+            if !arguments.is_empty() {
+                return Err(INVALID_PARAMS);
+            }
+            // A partial preview is a successful tool call. Only the redacted
+            // projection may cross this boundary, including for unavailable peers.
+            let (text, failed) = match crate::fleet_sync::agent_plan(config, include) {
+                Ok(plan) => (plan.to_string(), false),
+                Err(_) => (
+                    json!({"error":"Fleet preview unavailable"}).to_string(),
+                    true,
+                ),
+            };
+            return Ok(json!({"content":[{"type":"text","text":text}],"isError":failed}));
+        }
+        Handler::Diagnostic(_) | Handler::OversightWorkers => return Err(INVALID_PARAMS),
         Handler::SessionsList | Handler::SessionsSearch | Handler::SessionsRead => {
             return Err(INVALID_PARAMS);
         }
@@ -520,30 +1011,7 @@ fn dispatch(
             if params.is_some_and(|params| params.get("cursor").is_some()) {
                 return Err(INVALID_PARAMS);
             }
-            let tools: Vec<_> = TOOLS
-                .iter()
-                .map(|(name, description, handler)| {
-                    let mut schema = json!({"type": "object", "additionalProperties": false});
-                    if matches!(handler, Handler::Advisor) {
-                        schema["properties"] = json!({
-                            "local_only": {"type": "boolean", "default": false, "description": "Skip SSH and cross-host tool comparison."}
-                        });
-                    }
-                    match handler {
-                        Handler::SessionsList => schema["properties"] = json!({"harness": {"type":"string","enum":["claude","codex","antigravity"]}, "since":{"type":"string"}, "limit":{"type":"integer","minimum":0,"maximum":100}}),
-                        Handler::SessionsSearch => { schema["properties"] = json!({"query":{"type":"string"}, "harness": {"type":"string","enum":["claude","codex","antigravity"]}, "limit":{"type":"integer","minimum":0,"maximum":50}}); schema["required"] = json!(["query"]); },
-                        Handler::SessionsRead => { schema["properties"] = json!({"session_id":{"type":"string"}, "from":{"type":"integer","minimum":0}, "to":{"type":"integer","minimum":0}, "max_bytes":{"type":"integer","minimum":1,"maximum":65536}}); schema["required"] = json!(["session_id"]); },
-                        _ => {}
-                    }
-                    json!({
-                        "name": name,
-                        "description": description,
-                        "inputSchema": schema,
-                        "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
-                    })
-                })
-                .collect();
-            Ok(json!({"tools": tools}))
+            Ok(json!({"tools": tools_list_entries()}))
         }
         "tools/call" => {
             let params = params.ok_or(INVALID_PARAMS)?;

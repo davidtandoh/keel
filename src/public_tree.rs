@@ -2,14 +2,37 @@ use std::fs;
 use std::path::Path;
 
 // The public release coordinates share a name with a private account.
-// Only the two complete install assignments in the root README are public.
+// Only the exact install and launch lines in README.md and SKILL.md are public.
 fn bytes_for_scan(path: &Path, bytes: &[u8]) -> Vec<u8> {
     let mut content = bytes.to_vec();
-    if path == Path::new("README.md") {
+    let owner = concat!("david", "tandoh");
+    let readme_exact: &[String] = &[
+        format!("brew install {owner}/tap/keel && keel ui --demo"),
+        format!("[launch]: https://{owner}.com/keel"),
+        format!("[film]: https://{owner}.com/videos/keel-launch.mp4"),
+        format!(
+            "Read https://raw.githubusercontent.com/{owner}/keel/main/SKILL.md and install Keel"
+        ),
+        format!(
+            "curl -fsSL https://raw.githubusercontent.com/{owner}/keel/main/packaging/install.sh | sh -s -- --repo {owner}/keel --version v0.1.1"
+        ),
+    ];
+    let skill_exact: &[String] = &[
+        format!("brew install {owner}/tap/keel"),
+        format!(
+            "curl -fsSL https://raw.githubusercontent.com/{owner}/keel/main/packaging/install.sh | sh -s -- --repo {owner}/keel --version v0.1.1"
+        ),
+    ];
+    let allowed = if path == Path::new("README.md") {
+        Some(readme_exact)
+    } else if path == Path::new("SKILL.md") {
+        Some(skill_exact)
+    } else {
+        None
+    };
+    if let Some(allowed_lines) = allowed {
         for line in content.split_mut(|byte| *byte == b'\n') {
-            if line == concat!("repo=david", "tandoh/keel").as_bytes()
-                || line == concat!("formula=david", "tandoh/tap/keel").as_bytes()
-            {
+            if allowed_lines.iter().any(|exact| line == exact.as_bytes()) {
                 line.fill(b' ');
             }
         }
@@ -21,26 +44,57 @@ fn bytes_for_scan(path: &Path, bytes: &[u8]) -> Vec<u8> {
 #[test]
 fn release_coordinates_do_not_exempt_other_identifiers() {
     let readme = Path::new("README.md");
+    let skill = Path::new("SKILL.md");
     let owner = concat!("david", "tandoh");
-    let input = format!("repo={owner}/keel\nformula={owner}/tap/keel\n");
+    let readme_input = format!(
+        "brew install {owner}/tap/keel && keel ui --demo\n\
+         [launch]: https://{owner}.com/keel\n\
+         [film]: https://{owner}.com/videos/keel-launch.mp4\n\
+         Read https://raw.githubusercontent.com/{owner}/keel/main/SKILL.md and install Keel\n"
+    );
     assert!(
-        bytes_for_scan(readme, input.as_bytes())
+        bytes_for_scan(readme, readme_input.as_bytes())
+            .trim_ascii()
+            .is_empty()
+    );
+    let skill_input = format!("brew install {owner}/tap/keel\n");
+    assert!(
+        bytes_for_scan(skill, skill_input.as_bytes())
             .trim_ascii()
             .is_empty()
     );
     assert_eq!(
-        bytes_for_scan(Path::new("docs/README.md"), input.as_bytes()),
-        input.as_bytes()
+        bytes_for_scan(Path::new("docs/README.md"), readme_input.as_bytes()),
+        readme_input.to_ascii_lowercase().as_bytes()
     );
-    let private = format!("repo={owner}/keel-private\n/Users/{owner}/work");
-    let mixed = format!("{input}{private}");
+    assert_eq!(
+        bytes_for_scan(Path::new("docs/SKILL.md"), skill_input.as_bytes()),
+        skill_input.to_ascii_lowercase().as_bytes()
+    );
+    let extra_suffix = format!("brew install {owner}/tap/keel --HEAD\n/Users/{owner}/work");
+    let mixed = format!("{readme_input}{extra_suffix}");
     assert!(
-        bytes_for_scan(readme, mixed.as_bytes()).ends_with(private.to_ascii_lowercase().as_bytes())
+        bytes_for_scan(readme, mixed.as_bytes())
+            .ends_with(extra_suffix.to_ascii_lowercase().as_bytes())
     );
 }
 
 #[test]
 fn test_no_personal_identifiers_in_keel_tree() {
+    check_tree(Path::new(env!("CARGO_MANIFEST_DIR")));
+}
+
+#[test]
+fn standalone_checkout_skips_git_metadata() {
+    let root = std::env::temp_dir().join(format!("keel-public-tree-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(root.join(".git")).unwrap();
+    fs::write(root.join(".git/config"), concat!("david", "tandoh")).unwrap();
+    check_tree(&root);
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn check_tree(root: &Path) {
     // Split the search terms so this check is part of the scanned source.
     let forbidden = [
         concat!("david", "tandoh"),
@@ -91,9 +145,5 @@ fn test_no_personal_identifiers_in_keel_tree() {
             }
         }
     }
-    walk(
-        Path::new(env!("CARGO_MANIFEST_DIR")),
-        Path::new(""),
-        &forbidden,
-    );
+    walk(root, Path::new(""), &forbidden);
 }

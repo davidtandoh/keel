@@ -361,31 +361,166 @@ fn extract(event: &Value, harness: &str) -> Option<(String, String, Option<Strin
             timestamp,
         ));
     }
-    let role = event
+    let explicit_role = event
         .get("role")
         .and_then(Value::as_str)
-        .or_else(|| event.get("speaker").and_then(Value::as_str))
-        .unwrap_or(kind);
+        .or_else(|| event.get("speaker").and_then(Value::as_str));
+    let source = event
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let role = if let Some(role) = explicit_role {
+        role
+    } else if harness == "antigravity" {
+        match kind {
+            "USER_INPUT" => "user",
+            "SYSTEM_MESSAGE" => "system",
+            "PLANNER_RESPONSE" => "assistant",
+            "GENERIC" if source == "MODEL" => "assistant",
+            _ if source == "USER_EXPLICIT" => "user",
+            _ => kind,
+        }
+    } else {
+        kind
+    };
     let body = event
         .get("content")
         .or_else(|| event.get("text"))
         .or_else(|| event.get("message"))
-        .or_else(|| event.get("input"))?;
-    Some((role.to_owned(), content(body)?, timestamp))
+        .or_else(|| event.get("input"))
+        .or_else(|| {
+            (harness == "antigravity" && kind == "PLANNER_RESPONSE")
+                .then(|| event.get("response"))
+                .flatten()
+        });
+    if let Some(body) = body
+        && let Some(text) = content(body)
+        && !text.trim().is_empty()
+    {
+        return Some((role.to_owned(), text, timestamp));
+    }
+    if harness == "antigravity"
+        && kind == "PLANNER_RESPONSE"
+        && let Some(calls) = event.get("tool_calls").and_then(Value::as_array)
+    {
+        let names: Vec<&str> = calls
+            .iter()
+            .filter_map(|call| {
+                call.get("name")
+                    .or_else(|| call.get("tool_name"))
+                    .and_then(Value::as_str)
+            })
+            .take(8)
+            .collect();
+        if !names.is_empty() {
+            return Some(("tool".into(), names.join(", "), timestamp));
+        }
+    }
+    None
+}
+
+fn session_prefix(candidate: &Candidate, limit: usize) -> Option<Vec<u8>> {
+    regular_file(&candidate.path).ok()??;
+    let mut bytes = read_prefix(&candidate.path, limit + 1).ok()?;
+    if bytes.len() > limit {
+        bytes.truncate(
+            bytes[..limit]
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .unwrap_or(0),
+        );
+    }
+    Some(bytes)
+}
+
+pub(crate) struct TraceSession {
+    pub id: String,
+    pub harness: &'static str,
+    pub steps: Vec<TraceStep>,
+}
+
+pub(crate) struct TraceStep {
+    pub kind: &'static str,
+    pub tool: Option<String>,
+    pub timestamp: Option<String>,
+}
+
+// One bounded pass for both list and detail. Never parse commands, arguments,
+// results or prose as tool identities, even if the transcript role is "tool".
+pub(crate) fn trace_sessions(
+    home: &Path,
+    limit: usize,
+    max_steps: usize,
+    normalize_tool: fn(&str) -> Option<&str>,
+) -> Result<impl Iterator<Item = TraceSession>> {
+    Ok(candidates(home, None)?
+        .into_iter()
+        .take(limit)
+        .filter_map(move |candidate| {
+            let id = candidate_id(&candidate)?;
+            let bytes = session_prefix(&candidate, MAX_READ_BYTES)?;
+            let mut steps = Vec::new();
+            for line in bytes.split(|byte| *byte == b'\n') {
+                if steps.len() == max_steps {
+                    break;
+                }
+                let Ok(event) = serde_json::from_slice::<Value>(line) else {
+                    continue;
+                };
+                let timestamp = event["timestamp"]
+                    .as_str()
+                    .or_else(|| event["created_at"].as_str())
+                    .filter(|stamp| stamp.len() <= 40 && utc::timestamp(stamp).is_some())
+                    .map(str::to_owned);
+                let payload = &event["payload"];
+                let calls = event["message"]["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| item["type"] == "tool_use")
+                    .chain(event["tool_calls"].as_array().into_iter().flatten())
+                    .chain((payload["type"] == "function_call").then_some(payload))
+                    .chain((event["role"] == "tool" || event["type"] == "tool").then_some(&event));
+                let before = steps.len();
+                for call in calls.take(max_steps - before) {
+                    let tool = call["name"]
+                        .as_str()
+                        .or_else(|| call["tool_name"].as_str())
+                        .or_else(|| call["function"]["name"].as_str())
+                        .and_then(normalize_tool)
+                        .map(str::to_owned);
+                    steps.push(TraceStep {
+                        kind: "tool",
+                        tool,
+                        timestamp: timestamp.clone(),
+                    });
+                }
+                if steps.len() == before
+                    && let Some((role, _, timestamp)) = extract(&event, candidate.harness)
+                {
+                    let kind = match role.as_str() {
+                        "user" | "system" => "prompt",
+                        "assistant" => "answer",
+                        _ => continue,
+                    };
+                    steps.push(TraceStep {
+                        kind,
+                        tool: None,
+                        timestamp,
+                    });
+                }
+            }
+            (!steps.is_empty()).then_some(TraceSession {
+                id,
+                harness: candidate.harness,
+                steps,
+            })
+        }))
 }
 
 fn load(candidate: &Candidate) -> Option<Session> {
     let id = candidate_id(candidate)?;
-    regular_file(&candidate.path).ok()??;
-    let bytes = read_prefix(&candidate.path, FILE_BYTES + 1).ok()?;
-    let bytes = if bytes.len() > FILE_BYTES {
-        &bytes[..bytes[..FILE_BYTES]
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .unwrap_or(0)]
-    } else {
-        &bytes
-    };
+    let bytes = session_prefix(candidate, FILE_BYTES)?;
     let mut turns = Vec::new();
     for line in bytes.split(|byte| *byte == b'\n') {
         if line.is_empty() {
@@ -416,7 +551,106 @@ fn load(candidate: &Candidate) -> Option<Session> {
 
 fn safe_text(text: &str, max_chars: usize) -> String {
     let redacted = redact(text);
-    redacted.chars().take(max_chars).collect()
+    let normalized: String = redacted
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || ch.is_whitespace() {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    normalized
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+fn is_boilerplate_user_turn(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    [
+        "# AGENTS.md",
+        "<INSTRUCTIONS>",
+        "<environment_context>",
+        "<user_instructions>",
+        "<SYSTEM_MESSAGE>",
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn antigravity_task_preview(candidate: &Candidate) -> Option<String> {
+    let session_dir = candidate.path.ancestors().nth(3)?;
+    let task_path = session_dir.join("task.md");
+    regular_file(&task_path).ok()??;
+    let bytes = read_prefix(&task_path, 4096).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    for raw_line in text.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line == "---" {
+            continue;
+        }
+        line = line.trim_start_matches('#').trim_start();
+        for prefix in ["- [ ] ", "- [/] ", "- [x] ", "- [X] ", "* ", "- "] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                line = rest.trim_start();
+                break;
+            }
+        }
+        let cleaned = safe_text(line, 160);
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+fn session_preview(candidate: &Candidate, session: &Session) -> String {
+    if let Some(turn) = session
+        .turns
+        .iter()
+        .find(|turn| turn.role == "user" && !is_boilerplate_user_turn(&turn.text))
+    {
+        let preview = safe_text(&turn.text, 160);
+        if !preview.is_empty() {
+            return preview;
+        }
+    }
+    if candidate.harness == "antigravity" {
+        if let Some(task_preview) = antigravity_task_preview(candidate) {
+            return task_preview;
+        }
+        for turn in &session.turns {
+            if turn.role == "system"
+                && let Some((_, body)) = turn.text.split_once("content=")
+            {
+                let trimmed = body.split("</SYSTEM_MESSAGE>").next().unwrap_or(body);
+                let preview = safe_text(trimmed, 160);
+                if !preview.is_empty() {
+                    return preview;
+                }
+            }
+        }
+        if let Some(turn) = session
+            .turns
+            .iter()
+            .find(|turn| turn.role == "assistant" && !safe_text(&turn.text, 160).is_empty())
+        {
+            return safe_text(&turn.text, 160);
+        }
+        if let Some(turn) = session.turns.iter().find(|turn| {
+            turn.role == "system"
+                && !turn.text.contains("SessionStart hook")
+                && !safe_text(&turn.text, 160).is_empty()
+        }) {
+            return safe_text(&turn.text, 160);
+        }
+    }
+    String::new()
 }
 
 fn latest_tail_timestamp(candidate: &Candidate) -> Option<String> {
@@ -486,11 +720,16 @@ fn redact(text: &str) -> String {
             "sk-",
             concat!("gh", "p_"),
             "gho_",
+            "ghu_",
+            "ghs_",
+            "ghr_",
+            "github_pat_",
             "tskey-",
             concat!("AK", "IA"),
             "AIza",
             "xoxb-",
             "Bearer ",
+            "api-key=",
             "password=",
             "token=",
         ]
@@ -563,21 +802,7 @@ pub fn list(
         }) {
             continue;
         }
-        let preview = session
-            .turns
-            .iter()
-            .find(|turn| {
-                turn.role == "user"
-                    && ![
-                        "# AGENTS.md",
-                        "<INSTRUCTIONS>",
-                        "<environment_context>",
-                        "<user_instructions>",
-                    ]
-                    .iter()
-                    .any(|prefix| turn.text.trim_start().starts_with(prefix))
-            })
-            .map_or(String::new(), |turn| safe_text(&turn.text, 160));
+        let preview = session_preview(&candidate, &session);
         result.push(Summary {
             session_id: session.id,
             harness: session.harness.into(),
@@ -798,4 +1023,74 @@ pub fn read(
         truncated: partial || actual_to < end,
         turns,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn antigravity_extracts_user_input_and_task_md_previews_with_redaction() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "keel-sessions-unit-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let s1 = root.join(".gemini/antigravity-cli/brain/ag-user/.system_generated/logs");
+        fs::create_dir_all(&s1)?;
+        fs::write(
+            s1.join("transcript.jsonl"),
+            concat!(
+                r#"{"type":"SYSTEM_MESSAGE","source":"SYSTEM_SDK","created_at":"2026-12-15T01:00:00Z","content":"The Data Agent Kit plugin needs to be configured."}"#,
+                "\n",
+                r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-15T01:00:01Z","content":"Debug REx discovery sk-secret-value\nand terminal watch"}"#,
+                "\n",
+                r#"{"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-15T01:00:02Z","response":"Checking session_backend.rs"}"#,
+                "\n"
+            ),
+        )?;
+
+        let s2_dir = root.join(".gemini/antigravity-cli/brain/ag-task");
+        let s2_logs = s2_dir.join(".system_generated/logs");
+        fs::create_dir_all(&s2_logs)?;
+        fs::write(
+            s2_dir.join("task.md"),
+            "# Implement REx auto-discovery Bearer secret-token\n- [ ] Parse whoami\n",
+        )?;
+        fs::write(
+            s2_logs.join("transcript.jsonl"),
+            concat!(
+                r#"{"type":"SYSTEM_MESSAGE","source":"SYSTEM_SDK","created_at":"2026-12-15T02:00:00Z","content":"The Data Agent Kit plugin needs to be configured."}"#,
+                "\n",
+                r#"{"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-15T02:00:05Z","tool_calls":[{"name":"read_file"}]}"#,
+                "\n"
+            ),
+        )?;
+
+        let rows = list(&root, Some("antigravity"), None, 10)?;
+        assert_eq!(rows.len(), 2);
+        let task_row = rows
+            .iter()
+            .find(|r| r.session_id == "antigravity:ag-task")
+            .context("missing ag-task")?;
+        assert!(task_row.preview.contains("Implement REx auto-discovery"));
+        assert!(task_row.preview.contains("[REDACTED]"));
+        assert!(!task_row.preview.contains("secret-token"));
+
+        let user_row = rows
+            .iter()
+            .find(|r| r.session_id == "antigravity:ag-user")
+            .context("missing ag-user")?;
+        assert!(user_row.preview.contains("Debug REx discovery"));
+        assert!(user_row.preview.contains("[REDACTED]"));
+        assert!(!user_row.preview.contains("sk-secret-value"));
+        assert!(!user_row.preview.contains('\n'));
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
 }

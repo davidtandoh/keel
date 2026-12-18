@@ -1,6 +1,9 @@
 # 06 · Skill evidence and public release
 
-Status — proposed experiment and release gates. No model comparison has run.
+Status — Proposed
+
+The [one-pair pilot](../pilot-v01.md) tested a workflow pack. The three-pair
+skill study and the full release gates below remain proposals.
 
 ## Does a skill help a new model?
 
@@ -35,7 +38,8 @@ Use a paired comparison to decide whether to keep optional guidance.
 | Repository orientation | Link the console to an optional service | Use the manifest, keep the public tree portable and prove absence on export. |
 
 [Method impact](../method-impact.md) now reads operator-entered summaries.
-[Spec 07](07-isolated-method-experiments.md) proposes the isolated runner.
+[Spec 07](07-isolated-method-experiments.md) covers offline planning.
+[Spec 41](41-paired-ablation-and-benchmark-runner.md) covers isolated runs.
 A future verified results importer should accept versioned, bounded records containing
 case ID, revision, arm, run index, content digests, effective model and effort,
 activation evidence, checks, score and costs. Reject duplicate identities.

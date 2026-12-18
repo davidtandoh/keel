@@ -193,7 +193,7 @@ pub(crate) fn collect_with_accounts(fleet: Option<&Fleet>, accounts: &accounts::
                     let local = matches!(host.connection, Connection::Local {});
                     if !first
                         && !second
-                        && !(local && (host.firstmate_checkout.is_some() || local_checkout))
+                        && !(local && (host.coordinator_checkout.is_some() || local_checkout))
                     {
                         return None;
                     }
@@ -209,7 +209,7 @@ pub(crate) fn collect_with_accounts(fleet: Option<&Fleet>, accounts: &accounts::
                             "second-mate"
                         },
                         target,
-                        host.firstmate_checkout.as_deref(),
+                        host.coordinator_checkout.as_deref(),
                     ))
                 })
                 .collect()

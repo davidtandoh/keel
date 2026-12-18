@@ -1,4 +1,6 @@
-import { Command, Pill, Values } from "../components/kit";
+import { DomainIcon } from "../components/icons";
+import { Pill, Values } from "../components/kit";
+import { RunAction } from "../components/RunAction";
 
 type Entry = {
   id: string;
@@ -53,8 +55,8 @@ export function Proposals({ report }: { report?: Observation }) {
   return (
     <>
       <p className="hint">
-        PAK checks the local inbox. Approval here applies only to this knowledge
-        base.
+        Method kit checks the local inbox. Approval here applies only to this
+        knowledge base.
       </p>
       {data ? (
         <>
@@ -106,16 +108,31 @@ export function Proposals({ report }: { report?: Observation }) {
             : "No proposal snapshot yet."}
         </p>
       )}
-      <h3>Refresh from the capture skill</h3>
-      <Command text="python3 ~/.agents/skills/kb-capture/scripts/kb_queue.py status --write" />
       <p className="hint">
-        Then refresh Studio. Review proposals in the capture skill.
+        Studio shows the capture skill's last snapshot. Ask an agent to update
+        it, then check again.
       </p>
+      <RunAction
+        label="Check for proposals"
+        source="method"
+        command="python3 ~/.agents/skills/kb-capture/scripts/kb_queue.py status --write"
+      />
       {rows.map((item) => (
         <section key={item.id}>
           <h3>{item.id}</h3>
-          <Pill>{decision[item.decision]}</Pill>{" "}
-          <Pill tone={needsAttention(item) ? "warn" : ""}>
+          <Pill
+            icon={
+              <DomainIcon
+                name={item.decision === "approved" ? "check" : "preview"}
+              />
+            }
+          >
+            {decision[item.decision]}
+          </Pill>{" "}
+          <Pill
+            tone={needsAttention(item) ? "warn" : ""}
+            icon={<DomainIcon name={needsAttention(item) ? "alert" : "sync"} />}
+          >
             {states[item.sync]}
           </Pill>
         </section>
