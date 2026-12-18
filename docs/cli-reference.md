@@ -95,7 +95,7 @@ Default resource thresholds use powers of 1024 for disk and swap:
 
 - **Hook gate:** `keel hook pre-tool|post-tool|stop [--ring-buffer path.jsonl]` reads up to 256 KiB JSON on stdin (e.g., `{"tool_name":"Bash","tool_input":{"command":"git status"}}`), enforces command policy without shell expansion, and exits `0` (allow) or `2` (block). Optional `--ring-buffer` records up to 200 redacted events (4 MiB max).
 - **Hook replay:** `keel replay hooks --fixture <path.jsonl> [--json]` replays up to 4 MiB of recorded hook events against current policy.
-- **Read-only MCP server:** `keel mcp [--config fleet.yaml]` serves newline-delimited JSON-RPC over stdio exposing `keel_status`, `keel_doctor`, `keel_inspect`, `keel_governor_status`, `keel_advise`, `keel_housekeep`, `keel_sessions_list`, `keel_sessions_search`, and `keel_sessions_read`.
+- **Read-only MCP server:** `keel mcp [--config fleet.yaml]` serves newline-delimited JSON-RPC over stdio exposing `keel_status`, `keel_doctor`, `keel_inspect`, `keel_governor_status`, `keel_advise`, `keel_decisions`, `keel_housekeep`, `keel_workers`, `keel_proposals`, `keel_sessions_list`, `keel_sessions_search`, and `keel_sessions_read`.
 
 ### Fleet Rendering, Sync, Tracing & Backups
 
