@@ -749,6 +749,19 @@ fn run_with_reports(
     quota: Option<&quota::Summary>,
     out: &mut impl Write,
 ) -> Result<ExitCode> {
+    run_with_reports_method(options, local_only, !local_only, fleet, reports, quota, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_with_reports_method(
+    options: crate::Options,
+    local_only: bool,
+    remote_method: bool,
+    fleet: Option<&Fleet>,
+    reports: &[HostReport<probe::System>],
+    quota: Option<&quota::Summary>,
+    out: &mut impl Write,
+) -> Result<ExitCode> {
     let local = crate::local_host(fleet);
     let remote_fleet = fleet.filter(|_| !local_only);
     let config = options
@@ -765,10 +778,10 @@ fn run_with_reports(
         providers: Vec::new(),
     };
     let fleet_health = fleet_health(fleet, reports, &local, quota.unwrap_or(&unavailable));
-    let summary = if local_only {
-        method::discover_method_local(fleet)
-    } else {
+    let summary = if remote_method {
         method::discover_method(fleet)
+    } else {
+        method::discover_method_local(fleet)
     };
     let drift = Drift {
         tools: tool_drift(remote_fleet, reports, config),
@@ -848,11 +861,14 @@ pub(crate) fn build_with_reports(
     reports: &[HostReport<probe::System>],
 ) -> Result<serde_json::Value> {
     let mut bytes = Vec::new();
-    let _ = run_with_reports(
+    // Studio advise reuses the shared diagnostic sample and stays provider-free:
+    // skip cross-host method telemetry probes to remote peers.
+    let _ = run_with_reports_method(
         crate::Options {
             config: fleet.and_then(|fleet| fleet.config_path.clone()),
             json: true,
         },
+        false,
         false,
         fleet,
         reports,
