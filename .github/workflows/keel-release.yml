@@ -2,13 +2,16 @@
 name: Keel release
 
 on:
-  pull_request:
   workflow_dispatch:
   push:
     tags: ['v*']
 
 permissions:
   contents: read
+
+concurrency:
+  group: keel-release-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_BUILD_JOBS: '4'
