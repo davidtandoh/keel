@@ -1118,6 +1118,15 @@ fn effective_session_backend(
         .map_or(schema::SessionBackendKind::Auto, |cfg| cfg.default)
 }
 
+fn canonical_choice<'a>(slot: &str, choice: &'a str) -> &'a str {
+    match (slot, choice) {
+        ("front_door", crate::front_door::LEGACY_PROGRAM) => {
+            schema::FrontDoorAdapter::ExternalRelay.as_str()
+        }
+        _ => choice,
+    }
+}
+
 fn adapter_selector_matches(adapter: &str, fleet: &schema::Fleet, host: &schema::Host) -> bool {
     let Some((slot, choice)) = adapter.split_once('=') else {
         return false;
@@ -1144,7 +1153,7 @@ fn adapter_selector_matches(adapter: &str, fleet: &schema::Fleet, host: &schema:
         "front_door" => fleet
             .front_door
             .as_ref()
-            .is_some_and(|fd| fd.enabled && choice == "grok-bot"),
+            .is_some_and(|fd| fd.enabled && canonical_choice(slot, choice) == fd.adapter.as_str()),
         "voice" => fleet
             .voice
             .as_ref()
@@ -1394,22 +1403,22 @@ fn compute_adapter_alignment(
             _ => {}
         }
     }
-    if fleet.front_door.as_ref().is_some_and(|fd| fd.enabled) {
-        active_selectors.push(("front_door", "grok-bot"));
+    if let Some(door) = fleet.front_door.as_ref().filter(|door| door.enabled) {
+        active_selectors.push(("front_door", door.adapter.as_str()));
     }
     if fleet.voice.as_ref().is_some_and(|voice| voice.enabled) {
         active_selectors.push(("voice", "keel-ui-webrtc"));
     }
 
     for (slot, choice) in active_selectors {
-        let selector = format!("{slot}={choice}");
         let matching_pin = resolved.values().find(|item| {
             item.pin
                 .applies_to
                 .as_ref()
                 .and_then(|a| a.adapter.as_deref())
-                == Some(selector.as_str())
-                || item.name == choice
+                .and_then(|selector| selector.split_once('='))
+                .is_some_and(|(key, value)| key == slot && canonical_choice(key, value) == choice)
+                || canonical_choice(slot, &item.name) == choice
         });
         let local_unavailable = local_report.is_some_and(|report| {
             report.adapters.iter().any(|adapter| {

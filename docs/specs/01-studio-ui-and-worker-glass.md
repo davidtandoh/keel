@@ -1,6 +1,6 @@
 # Spec 01: Studio UI v5 and Pluggable Worker Takeover
 
-- **Status:** Draft — Ready for Review
+- **Status:** Implemented
 - **Date:** 2026-12-05
 - **Decision records:** ADR-0006 (amends ADR-0003)
 - **Terms:** `Session backend`, `Herdr`, `Glass`, `Worker glass`, `Takeover`

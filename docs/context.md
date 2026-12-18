@@ -1,5 +1,8 @@
 # Keel guide for a new checkout
 
+Keel provides fleet oversight across Projects, Workers, Method, Tracing, Security, and System Health. Machine readiness (`keel governor`) supplies the load-bearing proof under load: new work must fit the available resources.
+
+
 Keel helps a developer run and inspect engineering work, starting with one
 machine. The developer's existing assistant can set it up. Rust owns policy,
 resource limits and evidence. A project can choose its delivery process while
@@ -14,8 +17,9 @@ link for shared decisions when available. Personal Agent Kit (PAK) users can
 resume from shared Agent Vault notes. Verify them against the checkout.
 
 Keel needs no Firstmate registration. Use Firstmate only if the owner
-explicitly requests it for parallel execution. [Draft spec 02](specs/02-orchestration-and-stage-pipeline.md)
-describes the proposed adapter and direct command-line and UI paths.
+explicitly requests it for parallel execution. [Spec 02](specs/02-orchestration-and-stage-pipeline.md)
+describes dispatch, orchestration patterns and pipeline gates. Check an
+external coordinator separately before relying on its handoff.
 
 ## Compare models and optional components
 
@@ -65,15 +69,15 @@ unfamiliar developer with a live assistant.
 |---|---|---|
 | Set up a machine | [Setup skill](../skills/keel-setup/SKILL.md) and [onboarding](../src/onboard.rs) | Preview through the command line. The operator approves writes. |
 | Compare a handoff offline | [Fleet comparison](fleet-compare.md) | Read only two supplied files. No live check or write authority. |
-| Read current state | [Model Context Protocol (MCP) tools](../src/mcp.rs) | Use the server's `tools/list`. The server exposes read-only diagnostics. |
+| Read, propose, or run guarded actions | [Model Context Protocol (MCP) tools](../src/mcp.rs) | Use `tools/list` (23 tools across Read, Propose, and Act bands). Read tools inspect fleet state; Propose tools store pending proposals with zero auto-apply; Act tools enforce Spec 39 tiers, dry-run defaults, readiness gates, and single-use grants. |
 | Improve this installation | [Advisor skill](../skills/keel-advisor/SKILL.md) and [evidence builder](../src/advise.rs) | Keel ranks observations locally. The agent proposes changes for review. |
 | Speak to the operator | [Voice broker](../src/voice.rs) and [confirmation tests](../tests/v3_fleet_sync_front_door_voice.rs) | Optional. Speech cannot approve a consequential action. |
 
-The tool list includes `keel_status`, `keel_doctor`, `keel_inspect`,
-`keel_governor_status`, `keel_advise` and three session readers.
-Earlier designs mention `keel_probe`, `keel_plan` and `keel_kb_query`.
-They are absent from this registry. Use the documented CLI for planning.
-Never infer a write tool from a design example.
+The [tool reference](cli-reference.md#model-context-protocol-mcp) lists each
+operation and its permissions. The action catalog is read-only. Planning
+saves a grant, and applying a change consumes it.
+Earlier designs mention `keel_probe`, `keel_plan` and `keel_kb_query`; they are
+absent from this registry. Never infer an unlisted tool from a design example.
 
 ## Which parts can change?
 
@@ -95,7 +99,7 @@ Start with [frontend ownership](../ui-src/README.md) and the
 [visual guide](design.md). The [spec index](specs/README.md) links the
 acceptance work. The first four specs preserve design intent. Specs 05 and
 06 track delivery, evaluation and release proposals.
-[Spec 07](specs/07-isolated-method-experiments.md) covers [offline planning](method-impact.md#preview-a-paired-experiment). Execution remains proposed.
+[Spec 07](specs/07-isolated-method-experiments.md) covers [offline planning](method-impact.md#preview-a-paired-experiment). [Spec 41](specs/41-paired-ablation-and-benchmark-runner.md) covers isolated execution with explicit approval.
 [Spec 08](specs/08-design-records.md) covers design records before implementation. Before claiming an
 integration works, name the revision, environment and observation. A simulated
 browser response cannot establish live session control.

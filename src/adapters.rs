@@ -12,9 +12,8 @@ use serde_json::{Value, json};
 use crate::probe::local_executable;
 use crate::process::bounded_output;
 use crate::schema::{
-    CoordinatorBridge, Fleet, FrontDoor, FrontDoorAdapter, GlassAdapter, Knowledge,
-    KnowledgeAdapter, PreviewAdapter, PreviewExposure, Previews, Secrets, SecretsProvider,
-    Tier2Policy, Voice, VoiceTransport,
+    CoordinatorBridge, Fleet, FrontDoor, GlassAdapter, Knowledge, KnowledgeAdapter, PreviewAdapter,
+    PreviewExposure, Previews, Secrets, SecretsProvider, Tier2Policy, Voice, VoiceTransport,
 };
 
 // A CLI version probe should finish without waiting for a service or user input.
@@ -27,7 +26,7 @@ pub enum Mode {
     Render,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Status {
     Disabled,
@@ -35,6 +34,7 @@ pub enum Status {
     Ready,
     Unavailable,
     ContractOnly,
+    Experimental,
     PolicyViolation,
 }
 
@@ -73,6 +73,7 @@ impl Status {
             Self::Ready => "ready",
             Self::Unavailable => "unavailable",
             Self::ContractOnly => "contract-only",
+            Self::Experimental => "experimental",
             Self::PolicyViolation => "policy-violation",
         }
     }
@@ -82,9 +83,66 @@ pub fn report(fleet: &Fleet, config: &Path, mode: Mode) -> Report {
     describe(Some(fleet), Some(config), mode)
 }
 
-#[cfg(feature = "ui")]
-pub fn choices(fleet: Option<&Fleet>) -> Report {
-    describe(fleet, None, Mode::List)
+#[cfg_attr(not(any(test, feature = "ui")), expect(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AdapterChoice {
+    pub slot: &'static str,
+    pub choice: Option<&'static str>,
+    pub status: Status,
+    pub live_status: &'static str,
+    pub safety_invariant: &'static str,
+    pub detail: &'static str,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub descriptor: Value,
+}
+
+#[cfg_attr(not(any(test, feature = "ui")), expect(dead_code))]
+fn live_status_label(status: Status) -> &'static str {
+    match status {
+        Status::Ready => "ready",
+        Status::Configured | Status::ContractOnly | Status::Experimental => "configured",
+        Status::Unavailable | Status::PolicyViolation => "missing_prereq",
+        Status::Disabled => "disabled",
+    }
+}
+
+/// Probe live adapter readiness via bounded `Mode::Check` tool, path, and endpoint checks.
+#[cfg_attr(not(any(test, feature = "ui")), expect(dead_code))]
+pub fn live_choices(fleet: Option<&Fleet>) -> Vec<AdapterChoice> {
+    let config = fleet.and_then(|fleet| fleet.config_path.as_deref());
+    describe(fleet, config, Mode::Check)
+        .adapters
+        .into_iter()
+        .map(|mut adapter| {
+            if adapter.slot == "knowledge"
+                && let Some(fleet) = fleet
+                && !matches!(fleet.knowledge.adapter, KnowledgeAdapter::ObsidianVault)
+                && let Some(source) = fleet.knowledge.source_path.as_deref()
+            {
+                let base = config.unwrap_or_else(|| Path::new("fleet.yaml"));
+                let present = config_relative_path(source, base)
+                    .ok()
+                    .and_then(|path| crate::managed_fs::directory(&path).ok().flatten())
+                    .is_some();
+                if present {
+                    adapter.status = Status::Ready;
+                    adapter.detail = "Knowledge source directory is present";
+                } else {
+                    adapter.status = Status::Unavailable;
+                    adapter.detail = "Knowledge source directory is missing or symlinked";
+                }
+            }
+            AdapterChoice {
+                slot: adapter.slot,
+                choice: adapter.choice,
+                status: adapter.status,
+                live_status: live_status_label(adapter.status),
+                safety_invariant: adapter.safety_invariant,
+                detail: adapter.detail,
+                descriptor: adapter.descriptor,
+            }
+        })
+        .collect()
 }
 
 fn describe(fleet: Option<&Fleet>, config: Option<&Path>, mode: Mode) -> Report {
@@ -237,11 +295,11 @@ fn knowledge(configured: &Knowledge, config: Option<&Path>, mode: Mode) -> Adapt
     adapter
 }
 
-fn coordinator_descriptor() -> Value {
+fn coordinator_descriptor(bridge: &CoordinatorBridge) -> Value {
     json!({
         "mcp_argv": ["keel", "mcp"],
         "mcp_access": "read-only",
-        "coordinator_bridge": "firstmate-inbox",
+        "coordinator_bridge": bridge,
         "backend_agnostic": true,
         "direct_shell": false,
         "tier2_authority": false,
@@ -249,22 +307,23 @@ fn coordinator_descriptor() -> Value {
 }
 
 fn front_door(configured: Option<&FrontDoor>, mode: Mode) -> Adapter {
-    let choice = configured.map(|front_door| match front_door.adapter {
-        FrontDoorAdapter::GrokBot => "grok-bot",
-    });
-    let (status, detail) = executable_status(
-        configured.is_some_and(|front_door| front_door.enabled),
-        mode,
-        "grok-bot",
-    );
+    let choice = configured.map(|door| door.adapter.as_str());
+    let (status, detail) = match configured {
+        Some(door) => executable_status(
+            door.enabled,
+            mode,
+            &[door.adapter.as_str(), crate::front_door::LEGACY_PROGRAM],
+        ),
+        None => (Status::Disabled, "Adapter is disabled"),
+    };
     Adapter {
         slot: "front_door",
         choice,
         status,
-        safety_invariant: "Read-only Keel MCP and a backend-agnostic Firstmate inbox. Direct shell and Tier-2 authority are denied",
+        safety_invariant: "Read-only Keel MCP and a coordinator inbox. No direct shell access or Tier-2 authority",
         detail,
         descriptor: if choice.is_some() {
-            coordinator_descriptor()
+            coordinator_descriptor(&CoordinatorBridge::CoordinatorInbox)
         } else {
             Value::Null
         },
@@ -277,33 +336,36 @@ fn voice(configured: Option<&Voice>) -> Adapter {
         choice: configured.map(|_| "keel-ui-webrtc"),
         status: Status::Disabled,
         safety_invariant: "Tier-2 actions require visual confirmation outside the voice channel",
-        detail: "Voice is disabled",
+        detail: "Voice is disabled in the fleet manifest",
         descriptor: Value::Null,
     };
     if let Some(voice) = configured {
         // Adding a schema variant requires an explicit decision at this boundary.
         let VoiceTransport::KeelUiWebrtc = voice.transport;
-        let CoordinatorBridge::FirstmateInbox = voice.coordinator_bridge;
+        let CoordinatorBridge::CoordinatorInbox = voice.coordinator_bridge;
         let Tier2Policy::VisualConfirm = voice.tier2_policy;
-        let mut descriptor = coordinator_descriptor();
+        let mut descriptor = coordinator_descriptor(&voice.coordinator_bridge);
         descriptor["provider"] = json!(voice.provider);
-        descriptor["transport"] = json!("keel-ui-webrtc");
-        descriptor["tier2_policy"] = json!("visual-confirm");
+        descriptor["transport"] = json!(voice.transport);
+        descriptor["tier2_policy"] = json!(voice.tier2_policy);
         adapter.descriptor = descriptor;
         if voice.enabled {
-            adapter.status = Status::ContractOnly;
-            adapter.detail = "WebRTC voice runtime is a Slice 5+ extension";
+            adapter.status = Status::Experimental;
+            adapter.detail = "Experimental WebRTC signaling is available with keel ui --enable-voice. Tier-2 actions require separate visual confirmation";
         }
     }
     adapter
 }
 
-fn executable_status(enabled: bool, mode: Mode, program: &str) -> (Status, &'static str) {
+fn executable_status(enabled: bool, mode: Mode, programs: &[&str]) -> (Status, &'static str) {
     if !enabled {
         (Status::Disabled, "Adapter is disabled")
     } else if mode != Mode::Check {
         (Status::Configured, "Adapter declared")
-    } else if local_executable(program).is_some() {
+    } else if programs
+        .iter()
+        .any(|program| local_executable(program).is_some())
+    {
         (Status::Ready, "Local executable is present on PATH")
     } else {
         (Status::Unavailable, "Local executable is missing from PATH")
@@ -328,7 +390,7 @@ fn secrets(configured: Option<&Secrets>, mode: Mode) -> Adapter {
             "Infisical requires an explicit HTTPS origin on a literal Tailscale IP",
         )
     } else {
-        executable_status(true, mode, program)
+        executable_status(true, mode, &[program])
     };
     Adapter {
         slot: "secrets",
@@ -375,7 +437,7 @@ fn previews(configured: Option<&Previews>, mode: Mode) -> Adapter {
     let (status, detail) = executable_status(
         configured.is_some_and(|previews| previews.enabled),
         mode,
-        "tailscale",
+        &["tailscale"],
     );
     Adapter {
         slot: "previews",
@@ -480,5 +542,15 @@ mod tests {
         ] {
             assert!(!safe_branch(branch), "{branch}");
         }
+    }
+
+    #[test]
+    fn live_choices_returns_all_six_slots() {
+        let rows = live_choices(None);
+        assert_eq!(rows.len(), 6);
+        assert!(
+            rows.iter()
+                .any(|row| row.slot == "front_door" && row.live_status == "disabled")
+        );
     }
 }

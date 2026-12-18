@@ -4,7 +4,7 @@ version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
-description = "Read-only diagnostics for a Personal Software Factory"
+description = "Workstation guardrails and fleet observability for coding agents"
 
 [features]
 default = ["ui"]

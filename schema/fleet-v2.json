@@ -276,7 +276,7 @@
     },
     "CoordinatorBridge": {
       "enum": [
-        "firstmate-inbox"
+        "coordinator-inbox"
       ],
       "type": "string"
     },
@@ -305,7 +305,7 @@
     },
     "FrontDoorAdapter": {
       "enum": [
-        "grok-bot"
+        "external-relay"
       ],
       "type": "string"
     },
@@ -487,8 +487,8 @@
         "connection": {
           "$ref": "#/$defs/Connection"
         },
-        "firstmate_checkout": {
-          "description": "Absolute or home-relative Firstmate worktree on this host.",
+        "coordinator_checkout": {
+          "description": "Absolute or home-relative path to the coordinator checkout on this host.",
           "maxLength": 4096,
           "minLength": 2,
           "type": [
@@ -553,7 +553,8 @@
       "additionalProperties": false,
       "properties": {
         "adapter": {
-          "$ref": "#/$defs/KnowledgeAdapter"
+          "$ref": "#/$defs/KnowledgeAdapter",
+          "default": "git-markdown-fts"
         },
         "insertion_policy": {
           "$ref": "#/$defs/InsertionPolicy",
@@ -600,7 +601,16 @@
     "Method": {
       "additionalProperties": false,
       "properties": {
+        "kit_root": {
+          "default": null,
+          "description": "Optional PAK or method kit root directory, relative to this manifest, absolute, or home-relative.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "path": {
+          "default": null,
           "description": "Local method checkout, relative to this manifest, absolute, or home-relative.",
           "type": [
             "string",
@@ -608,13 +618,26 @@
           ]
         },
         "playbooks_path": {
+          "default": null,
           "description": "Playbooks directory, relative to this manifest, absolute, or home-relative.",
           "type": [
             "string",
             "null"
           ]
         },
+        "skill_roots": {
+          "default": [],
+          "description": "Additional skill root directories to discover skills from.",
+          "items": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array"
+        },
         "traces_path": {
+          "default": null,
           "description": "Directory of local backpass receipts, or a single JSONL file.",
           "type": [
             "string",
@@ -707,7 +730,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "default": null
         },
         "attention_budget_per_day": {
           "default": 3,
@@ -1052,7 +1076,8 @@
           ]
         },
         "provider": {
-          "$ref": "#/$defs/SecretsProvider"
+          "$ref": "#/$defs/SecretsProvider",
+          "default": "keychain"
         }
       },
       "type": "object"
@@ -1340,6 +1365,10 @@
     },
     "TracingEngine": {
       "enum": [
+        "local",
+        "keel-hub",
+        "langfuse",
+        "phoenix",
         "mlflow",
         "otlp"
       ],
@@ -1421,6 +1450,7 @@
       "default": null
     },
     "factories": {
+      "default": [],
       "items": {
         "$ref": "#/$defs/ProjectFactory"
       },
@@ -1478,7 +1508,14 @@
       "type": "object"
     },
     "knowledge": {
-      "$ref": "#/$defs/Knowledge"
+      "$ref": "#/$defs/Knowledge",
+      "default": {
+        "adapter": "git-markdown-fts",
+        "insertion_policy": "proposal-first",
+        "max_preload_tokens": null,
+        "retrieval_policy": "explicit-tool",
+        "source_path": null
+      }
     },
     "method": {
       "anyOf": [
@@ -1488,7 +1525,8 @@
         {
           "type": "null"
         }
-      ]
+      ],
+      "default": null
     },
     "pipeline": {
       "anyOf": [
@@ -1524,6 +1562,7 @@
       "$ref": "#/$defs/Rung"
     },
     "schedules": {
+      "default": [],
       "items": {
         "$ref": "#/$defs/Schedule"
       },

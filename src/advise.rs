@@ -32,8 +32,28 @@ struct AdvisorPacket<'a> {
     fleet_health: FleetHealth<'a>,
     drift: Drift<'a>,
     method_and_skills: MethodAndSkills<'a>,
-    backpass_hygiene: backpass::HygieneSummary,
+    backpass_hygiene: BackpassHygiene,
     prioritized_recommendations: Vec<Recommendation>,
+}
+
+/// Skill and instruction hygiene summary aligned with `MethodSummary` coverage.
+///
+/// - `active_skills`: skills with `invocations_30d > 0` and no review flags.
+/// - `dormant_skills`: skills with `invocations_total > 0` and `invocations_30d == 0`.
+/// - `not_seen_in_sample`: skills with `invocations_total == 0` under partial coverage.
+/// - `unused_skills`: skills with `invocations_total == 0` under complete coverage.
+/// - `high_friction_skills`: skills flagged `review_needed`.
+/// - `legacy_dormant_skills`: pre-Spec-26 `backpass::HygieneSummary.dormant_skills`.
+#[derive(Default, Serialize)]
+struct BackpassHygiene {
+    l0_candidates: usize,
+    dormant_skills: usize,
+    oversized_instructions: usize,
+    high_friction_skills: usize,
+    active_skills: usize,
+    not_seen_in_sample: usize,
+    unused_skills: usize,
+    legacy_dormant_skills: usize,
 }
 
 #[derive(Serialize)]
@@ -98,10 +118,13 @@ struct InstructionDrift<'a> {
 struct MethodAndSkills<'a> {
     active_skill_count: usize,
     unobserved_skill_count: usize,
+    not_seen_in_sample_count: usize,
+    unused_skill_count: usize,
     review_needed_skill_count: usize,
     review_needed_skills: Vec<&'a str>,
     dormant_skill_count: usize,
     dormant_skill_sample: Vec<&'a str>,
+    telemetry_coverage: &'a method::telemetry::TelemetryCoverage,
     knowledge_base: Option<Knowledge<'a>>,
 }
 
@@ -326,10 +349,13 @@ fn method_health(summary: &method::MethodSummary, kb_supported: bool) -> MethodA
     let mut result = MethodAndSkills {
         active_skill_count: 0,
         unobserved_skill_count: 0,
+        not_seen_in_sample_count: 0,
+        unused_skill_count: 0,
         review_needed_skill_count: 0,
         review_needed_skills: Vec::new(),
         dormant_skill_count: 0,
         dormant_skill_sample: Vec::new(),
+        telemetry_coverage: &summary.telemetry_coverage,
         knowledge_base: summary
             .kb
             .as_ref()
@@ -337,8 +363,8 @@ fn method_health(summary: &method::MethodSummary, kb_supported: bool) -> MethodA
             .map(Knowledge::from),
     };
     let mut review = Vec::new();
-    for (name, status, recent) in summary.skill_health() {
-        match status {
+    for (name, coverage_status, recent, _) in summary.skill_coverage() {
+        match coverage_status {
             "active" => result.active_skill_count += 1,
             "review_needed" => review.push((Reverse(recent), name)),
             "dormant" => {
@@ -346,6 +372,14 @@ fn method_health(summary: &method::MethodSummary, kb_supported: bool) -> MethodA
                 if result.dormant_skill_sample.len() < SAMPLE_LIMIT {
                     result.dormant_skill_sample.push(name);
                 }
+            }
+            "not_seen_in_sample" => {
+                result.not_seen_in_sample_count += 1;
+                result.unobserved_skill_count += 1;
+            }
+            "unused" => {
+                result.unused_skill_count += 1;
+                result.unobserved_skill_count += 1;
             }
             _ => result.unobserved_skill_count += 1,
         }
@@ -358,6 +392,33 @@ fn method_health(summary: &method::MethodSummary, kb_supported: bool) -> MethodA
         .map(|(_, name)| name)
         .collect();
     result
+}
+
+fn aligned_backpass_hygiene(
+    summary: &method::MethodSummary,
+    legacy: &backpass::HygieneSummary,
+) -> BackpassHygiene {
+    let mut hygiene = BackpassHygiene {
+        oversized_instructions: legacy.oversized_instructions,
+        legacy_dormant_skills: legacy.dormant_skills,
+        ..BackpassHygiene::default()
+    };
+    for (_, coverage_status, _, _) in summary.skill_coverage() {
+        match coverage_status {
+            "active" => hygiene.active_skills += 1,
+            "dormant" => hygiene.dormant_skills += 1,
+            "not_seen_in_sample" => hygiene.not_seen_in_sample += 1,
+            "unused" => hygiene.unused_skills += 1,
+            "review_needed" => hygiene.high_friction_skills += 1,
+            _ => {}
+        }
+    }
+    let instruction_candidates = legacy
+        .l0_candidates
+        .saturating_sub(legacy.dormant_skills + legacy.high_friction_skills);
+    hygiene.l0_candidates =
+        instruction_candidates + hygiene.dormant_skills + hygiene.high_friction_skills;
+    hygiene
 }
 
 fn recommendations(
@@ -522,15 +583,23 @@ fn recommendations(
             "Knowledge base proposal and citation review".into(),
         );
     }
-    if method.dormant_skill_count > 0 {
+    if method.dormant_skill_count > 0 || method.unused_skill_count > 0 {
+        let evidence = if method.dormant_skill_count > 0 {
+            format!(
+                "{} skills marked dormant in sampled telemetry",
+                method.dormant_skill_count
+            )
+        } else {
+            format!(
+                "{} skills verified unused in sampled telemetry",
+                method.unused_skill_count
+            )
+        };
         add(
             Low,
             SkillRetirement,
             "Review dormant skills for retirement",
-            format!(
-                "{} skills marked dormant in sampled telemetry",
-                method.dormant_skill_count
-            ),
+            evidence,
             "Method repository skill retirement proposal".into(),
         );
     }
@@ -696,7 +765,11 @@ fn run_with_reports(
         providers: Vec::new(),
     };
     let fleet_health = fleet_health(fleet, reports, &local, quota.unwrap_or(&unavailable));
-    let summary = method::discover_method(fleet);
+    let summary = if local_only {
+        method::discover_method_local(fleet)
+    } else {
+        method::discover_method(fleet)
+    };
     let drift = Drift {
         tools: tool_drift(remote_fleet, reports, config),
         instructions: summary
@@ -707,11 +780,17 @@ fn run_with_reports(
     let kb_supported = fleet
         .is_some_and(|fleet| matches!(fleet.knowledge.adapter, KnowledgeAdapter::GitMarkdownFts));
     let method_and_skills = method_health(&summary, kb_supported);
-    let backpass_hygiene = if let Some(fleet) = fleet {
-        backpass::hygiene(fleet, None, None)?.0
+    let legacy_hygiene = if let Some(fleet) = fleet {
+        let mut local_fleet = crate::schema::parse(
+            "schema_version: '2'\nrung: 1\nhosts:\n  local:\n    profile: laptop\n    connection: {kind: local}\n",
+        )?;
+        local_fleet.config_path = fleet.config_path.clone();
+        local_fleet.method = fleet.method.clone();
+        backpass::hygiene(&local_fleet, None, None)?.0
     } else {
         backpass::HygieneSummary::default()
     };
+    let backpass_hygiene = aligned_backpass_hygiene(&summary, &legacy_hygiene);
     let tracing_health = fleet.and_then(|fleet| {
         let tracing = fleet.topology.tracing.as_ref()?;
         if !local_only || tracing.primary_host == local.id {

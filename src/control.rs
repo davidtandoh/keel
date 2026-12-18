@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::{jobs, managed_fs};
 
 const MAX_STATE_BYTES: usize = 4096;
+pub const RESUME_HINT: &str = "Run keel stop --clear to resume.";
 const STOP_ACTIVE: &str = "control_stop_active";
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -69,7 +70,7 @@ pub struct Options {
     /// Read the current control flags.
     #[arg(long)]
     status: bool,
-    /// Pause new dispatch.
+    /// Pause dispatch and block new work until cleared.
     #[arg(long)]
     pause: bool,
     /// Block new dispatch and mutating operator actions.
@@ -79,10 +80,12 @@ pub struct Options {
     #[arg(long)]
     revoke_l3: bool,
     /// Reset every emergency stop flag.
-    #[arg(long)]
+    #[arg(long, visible_alias = "resume")]
     clear: bool,
+    /// Record why work was restricted.
     #[arg(long, conflicts_with_all = ["status", "clear"])]
     reason: Option<String>,
+    /// Print control flags as JSON.
     #[arg(long)]
     pub json: bool,
 }
@@ -134,6 +137,9 @@ pub fn run(options: Options, out: &mut impl Write) -> Result<ExitCode> {
             "Paused: {}\nBlock new: {}\nRevoke L3: {}",
             current.paused, current.block_new, current.revoke_l3
         )?;
+        if current.blocks_new_dispatch() || current.revoke_l3 {
+            writeln!(out, "{RESUME_HINT}")?;
+        }
         if let Some(reason) = current.reason {
             writeln!(out, "Reason: {}", crate::terminal(&reason))?;
         }

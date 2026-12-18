@@ -1,6 +1,6 @@
 use std::fs::OpenOptions;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -13,12 +13,31 @@ use serde_json::{Value, json};
 use crate::input::{open_regular, read_bounded};
 use crate::process::Target;
 use crate::schema::{self, Connection, Fleet, Tracing};
+use keel::trace_backends;
 
 const PROBE_SECONDS: u64 = 8;
 const CONFIG_LIMIT: usize = 1024 * 1024;
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// List trace stores and local prerequisites without installing anything.
+    Backends {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Preview tracing setup. Apply writes only the specified fleet manifest.
+    Bootstrap(BootstrapOptions),
+    /// Receive OTLP JSON on loopback behind a tailnet proxy. Preview unless --apply.
+    Hub {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect declared tracing, local harness configuration and the primary host.
     Status(Options),
     /// Preview or send one synthetic OTLP trace batch.
@@ -35,6 +54,73 @@ pub enum Command {
     },
 }
 
+#[derive(Args)]
+pub struct BootstrapOptions {
+    #[arg(long)]
+    backend: String,
+    #[arg(long)]
+    host: Option<String>,
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// HTTP(S) origin for a built-in or custom OTLP service.
+    #[arg(long)]
+    endpoint: Option<String>,
+    #[arg(long, value_delimiter = ',')]
+    export_from: Vec<String>,
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long, conflicts_with = "dry_run", requires = "config")]
+    apply: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+fn bootstrap(options: BootstrapOptions, out: &mut impl Write) -> Result<ExitCode> {
+    let config = match options.config {
+        Some(path) => Some(path),
+        None => crate::discover_config()?,
+    };
+    let mut plan = trace_backends::bootstrap_plan_with(
+        &options.backend,
+        options.host.as_deref(),
+        config.as_deref(),
+        options.endpoint.as_deref(),
+        &options.export_from,
+    )?;
+    if options.apply {
+        plan.apply()?;
+    }
+    if options.json || options.apply {
+        crate::json(out, &plan)?;
+    } else {
+        writeln!(
+            out,
+            "Dry run for {} on {}. No commands executed.",
+            plan.backend_id, plan.primary_host
+        )?;
+        writeln!(out, "{}", plan.recipe.description)?;
+        for check in &plan.recipe.prerequisite_checks {
+            writeln!(out, "Check on the primary host: {check}")?;
+        }
+        if !plan.recipe.prerequisites_met {
+            writeln!(
+                out,
+                "Missing on this machine: {}",
+                plan.recipe.missing_prerequisites.join(", ")
+            )?;
+        }
+        for step in &plan.recipe.install_steps {
+            writeln!(out, "  {step}")?;
+        }
+        writeln!(
+            out,
+            "\nTracing preview (config SHA-256 {})\n{}",
+            plan.config_sha256, plan.tracing_yaml
+        )?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 #[derive(Subcommand)]
 pub enum HookCommand {
     /// Emit one OTLP span from an Antigravity PostToolUse or Stop hook payload on stdin.
@@ -46,6 +132,9 @@ pub struct AntigravityHookOptions {
     /// Loopback OTLP redactor base URL (e.g. http://127.0.0.1:5052).
     #[arg(long, default_value = "http://127.0.0.1:5052")]
     pub endpoint: String,
+    /// Send generic OTLP without an MLflow experiment header.
+    #[arg(long, conflicts_with = "experiment_id")]
+    pub otlp: bool,
     /// Target MLflow experiment id header.
     #[arg(long, default_value = "1")]
     pub experiment_id: String,
@@ -115,6 +204,8 @@ pub struct CanaryOptions {
 impl Command {
     pub fn json_requested(&self) -> bool {
         match self {
+            Self::Backends { json } | Self::Hub { json, .. } => *json,
+            Self::Bootstrap(options) => options.json || options.apply,
             Self::Status(options) => options.json,
             Self::Canary(options) => options.options.json,
             Self::Auth { command } => match command {
@@ -124,6 +215,107 @@ impl Command {
             Self::Hook { .. } => true,
         }
     }
+}
+
+// One request per connection, no queue of allocated bodies. A stalled sender
+// gets at most one normal export timeout per blocking read or write.
+const HUB_TIMEOUT: Duration = Duration::from_millis(schema::default_export_timeout() as u64);
+const HUB_HEADER_BYTES: u64 = 8192;
+
+fn receive_json(stream: &mut TcpStream) -> Result<Option<Value>> {
+    let mut reader = BufReader::new(stream);
+    let mut headers = (&mut reader).take(HUB_HEADER_BYTES);
+    let mut line = String::new();
+    headers.read_line(&mut line)?;
+    let health = line == "GET /health HTTP/1.1\r\n";
+    ensure!(
+        health || line == "POST /v1/traces HTTP/1.1\r\n",
+        "expected OTLP POST or health check"
+    );
+    let mut length = None;
+    let mut json = false;
+    loop {
+        line.clear();
+        ensure!(headers.read_line(&mut line)? > 0, "incomplete headers");
+        if line == "\r\n" {
+            break;
+        }
+        let (name, value) = line.split_once(':').context("invalid header")?;
+        match name.to_ascii_lowercase().as_str() {
+            "content-length" => {
+                ensure!(length.is_none(), "ambiguous request length");
+                length = Some(value.trim().parse::<usize>()?);
+            }
+            "content-type" => {
+                json = value
+                    .trim()
+                    .split(';')
+                    .next()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("application/json"))
+            }
+            "transfer-encoding" | "content-encoding" => {
+                anyhow::bail!("send uncompressed OTLP JSON")
+            }
+            _ => {}
+        }
+    }
+    if health {
+        ensure!(length.unwrap_or(0) == 0, "unexpected health check body");
+        return Ok(None);
+    }
+    let length = length.context("missing content length")?;
+    ensure!(
+        json && (1..=crate::input::MESSAGE_BYTES).contains(&length),
+        "invalid body"
+    );
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body)?;
+    Ok(Some(serde_json::from_slice(&body)?))
+}
+
+fn hub(config: &Path, apply: bool, out: &mut impl Write) -> Result<ExitCode> {
+    let fleet = schema::load(config)?;
+    let tracing = fleet.topology.tracing.context("missing topology.tracing")?;
+    ensure!(
+        tracing.backend == schema::TracingBackend::KeelHub
+            && tracing.bind_mode == schema::TracingBindMode::TailnetOnly,
+        "hub requires tailnet-only keel-hub tracing"
+    );
+    ensure!(
+        !apply
+            || matches!(
+                fleet.hosts[&tracing.primary_host].connection,
+                Connection::Local {}
+            ),
+        "run the Hub on its primary with a local connection"
+    );
+    let address = SocketAddr::from(([127, 0, 0, 1], tracing.port));
+    let listener = apply.then(|| TcpListener::bind(address)).transpose()?;
+    writeln!(
+        out,
+        "{}",
+        json!({"applied":apply,"bind":address.to_string(),"protocol":"http/json","path":"/v1/traces","primary_host":tracing.primary_host})
+    )?;
+    out.flush()?;
+    if let Some(listener) = listener {
+        for stream in listener.incoming() {
+            let mut stream = stream?;
+            stream.set_read_timeout(Some(HUB_TIMEOUT))?;
+            stream.set_write_timeout(Some(HUB_TIMEOUT))?;
+            let (status, body) = match receive_json(&mut stream) {
+                Err(_) => ("400 Bad Request", "{}"),
+                Ok(None) => ("200 OK", r#"{"service":"keel-hub","status":"ok"}"#),
+                Ok(Some(raw)) if crate::traces::store_hub_batch(&raw).is_ok() => ("200 OK", "{}"),
+                Ok(Some(_)) => ("503 Service Unavailable", "{}"),
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn declared(path: &Path) -> Result<(Fleet, String)> {
@@ -501,6 +693,46 @@ fn storage_diagnostics(state_dir: &Path, local: bool) -> Value {
 pub fn status(options: Options, out: &mut impl Write) -> Result<ExitCode> {
     let (fleet, endpoint) = declared(&options.config)?;
     let tracing = fleet.topology.tracing.as_ref().context("missing tracing")?;
+    if tracing.backend != schema::TracingBackend::Mlflow {
+        let listing = crate::traces::list_traces(Some(&fleet), 1, None);
+        let status = listing["status"].as_str().unwrap_or("unavailable");
+        let mut warnings = Vec::new();
+        let mut http_status = None;
+        if status != "ok" {
+            warnings.push(format!(
+                "{} trace reader: {status}",
+                tracing.backend.as_str()
+            ));
+        }
+        if tracing.backend == schema::TracingBackend::KeelHub {
+            if matches!(
+                fleet.hosts[&tracing.primary_host].connection,
+                Connection::Local {}
+            ) && crate::traces::hub_healthy(tracing.port)
+            {
+                http_status = Some(200);
+            } else {
+                warnings
+                    .push("Keel Hub unavailable. Check the receiver on its primary host.".into());
+            }
+        }
+        if options.json {
+            // Preserve the collector object shape without claiming probes that
+            // do not exist for reader-only backends.
+            crate::json(
+                out,
+                &json!({"topology":tracing,"reader_status":status,"healthy":warnings.is_empty(),
+                "collector":{"ready":{"http_status":http_status},"health":{"http_status":http_status}},
+                "harnesses":{}, "setup_hint":listing["setup_hint"],"warnings":warnings}),
+            )?;
+        } else {
+            writeln!(out, "{} trace reader: {status}", tracing.backend.as_str())?;
+            for warning in warnings {
+                writeln!(out, "{warning}")?;
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let target_url = target_url(tracing, &endpoint);
     let (harnesses, mut warnings) = harness_alignment(tracing, &target_url)?;
     let host = &fleet.hosts[&tracing.primary_host];
@@ -552,7 +784,7 @@ pub fn status(options: Options, out: &mut impl Write) -> Result<ExitCode> {
     {
         warnings.push("Tailscale Serve services are not both advertised".into());
     }
-    let report = json!({"topology": {"primary_host": tracing.primary_host, "engine": tracing.engine, "port": tracing.port, "redactor_port": tracing.redactor_port, "experiment_id": tracing.experiment_id.as_deref().unwrap_or("1"), "ingest_url": tracing.ingest_url, "ui_url": tracing.ui_url, "export_from": tracing.export_from}, "harnesses": harnesses, "collector": collector, "ui_host_check": ui, "tailscale_serve": serve, "storage_diagnostics": storage, "healthy": warnings.is_empty(), "warnings": warnings});
+    let report = json!({"topology": {"primary_host": tracing.primary_host, "engine": tracing.backend, "port": tracing.port, "redactor_port": tracing.redactor_port, "experiment_id": tracing.experiment_id.as_deref().unwrap_or("1"), "ingest_url": tracing.ingest_url, "ui_url": tracing.ui_url, "export_from": tracing.export_from}, "harnesses": harnesses, "collector": collector, "ui_host_check": ui, "tailscale_serve": serve, "storage_diagnostics": storage, "healthy": warnings.is_empty(), "warnings": warnings});
     if options.json {
         crate::json(out, &report)?;
     } else {
@@ -632,18 +864,26 @@ fn payload() -> Vec<u8> {
     request
 }
 
-fn send_loopback(port: u16, id: &str, body: &[u8]) -> Result<u16> {
+fn send_loopback(port: u16, id: Option<&str>, body: &[u8]) -> Result<u16> {
     send_loopback_timeout(port, id, body, Duration::from_secs(5))
 }
 
-fn send_loopback_timeout(port: u16, id: &str, body: &[u8], timeout: Duration) -> Result<u16> {
+fn send_loopback_timeout(
+    port: u16,
+    id: Option<&str>,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<u16> {
+    let header = id
+        .map(|id| format!("x-mlflow-experiment-id: {id}\r\n"))
+        .unwrap_or_default();
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&address, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     write!(
         stream,
-        "POST /v1/traces HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-protobuf\r\nx-mlflow-experiment-id: {id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /v1/traces HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-protobuf\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
     stream.write_all(body)?;
@@ -660,8 +900,12 @@ fn send_loopback_timeout(port: u16, id: &str, body: &[u8], timeout: Duration) ->
         .parse()?)
 }
 
-fn send_https(url: &str, id: &str, body: &[u8]) -> Result<u16> {
-    let mut child = ProcessCommand::new("curl")
+fn send_https(url: &str, id: Option<&str>, body: &[u8]) -> Result<u16> {
+    let mut command = ProcessCommand::new("curl");
+    if let Some(id) = id {
+        command.args(["-H", &format!("x-mlflow-experiment-id: {id}")]);
+    }
+    let mut child = command
         .args([
             "-sS",
             "--max-time",
@@ -672,8 +916,6 @@ fn send_https(url: &str, id: &str, body: &[u8]) -> Result<u16> {
             "%{http_code}",
             "-H",
             "Content-Type: application/x-protobuf",
-            "-H",
-            &format!("x-mlflow-experiment-id: {id}"),
             "--data-binary",
             "@-",
             url,
@@ -698,11 +940,19 @@ fn send_https(url: &str, id: &str, body: &[u8]) -> Result<u16> {
 fn canary(options: CanaryOptions, out: &mut impl Write) -> Result<ExitCode> {
     let (fleet, endpoint) = declared(&options.options.config)?;
     let tracing = fleet.topology.tracing.as_ref().context("missing tracing")?;
-    let id = tracing.experiment_id.as_deref().unwrap_or("1");
+    ensure!(
+        matches!(
+            tracing.backend,
+            schema::TracingBackend::Mlflow | schema::TracingBackend::Otlp
+        ),
+        "the binary canary requires an MLflow or OTLP collector"
+    );
+    let id = (tracing.backend == schema::TracingBackend::Mlflow)
+        .then(|| tracing.experiment_id.as_deref().unwrap_or("1"));
     let base = target_url(tracing, &endpoint);
     let url = format!("{base}/v1/traces");
     let body = payload();
-    let preview = json!({"target_url": url, "header": format!("x-mlflow-experiment-id: {id}"), "payload_bytes": body.len(), "payload_hex": body.iter().map(|byte| format!("{byte:02x}")).collect::<String>(), "span_name": "keel.tracing.canary", "service_name": "keel-canary"});
+    let preview = json!({"target_url": url, "header": id.map(|id|format!("x-mlflow-experiment-id: {id}")), "payload_bytes": body.len(), "payload_hex": body.iter().map(|byte| format!("{byte:02x}")).collect::<String>(), "span_name": "keel.tracing.canary", "service_name": "keel-canary"});
     let report = if options.apply {
         let host = &fleet.hosts[&tracing.primary_host];
         let target = match &host.connection {
@@ -734,7 +984,9 @@ fn canary(options: CanaryOptions, out: &mut impl Write) -> Result<ExitCode> {
         crate::json(out, &report)?;
     } else {
         writeln!(out, "Canary target: {url}")?;
-        writeln!(out, "Header: x-mlflow-experiment-id: {id}")?;
+        if let Some(id) = id {
+            writeln!(out, "Header: x-mlflow-experiment-id: {id}")?;
+        }
         writeln!(
             out,
             "OTLP payload: {} bytes (one keel.tracing.canary span)",
@@ -754,6 +1006,31 @@ fn canary(options: CanaryOptions, out: &mut impl Write) -> Result<ExitCode> {
 
 pub fn run(command: Command, out: &mut impl Write) -> Result<ExitCode> {
     match command {
+        Command::Backends { json } => {
+            let recipes = trace_backends::catalog();
+            if json {
+                crate::json(out, &recipes)?;
+            } else {
+                for recipe in recipes {
+                    writeln!(
+                        out,
+                        "{} ({}, port {})  {}",
+                        recipe.id, recipe.tier, recipe.default_port, recipe.description
+                    )?;
+                    if !recipe.prerequisites_met {
+                        writeln!(
+                            out,
+                            "  Missing on this machine: {}",
+                            recipe.missing_prerequisites.join(", ")
+                        )?;
+                    }
+                    writeln!(out, "  {}", recipe.bootstrap_command)?;
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Bootstrap(options) => bootstrap(options, out),
+        Command::Hub { config, apply, .. } => hub(&config, apply, out),
         Command::Status(options) => status(options, out),
         Command::Canary(options) => canary(options, out),
         Command::Auth { command } => match command {
@@ -1015,25 +1292,21 @@ fn antigravity_hook(options: AntigravityHookOptions, out: &mut impl Write) -> Re
         .unwrap_or(1_700_000_000_000_000_000);
     let host = local_machine_name();
     let (body, summary) = build_antigravity_otlp(&doc, &host, now_ns);
+    let id = (!options.otlp).then_some(options.experiment_id.as_str());
     if options.dry_run {
         crate::json(
             out,
             &json!({
                 "applied": false,
                 "endpoint": options.endpoint,
-                "experiment_id": options.experiment_id,
+                "experiment_id": id,
                 "span": summary,
             }),
         )?;
         return Ok(ExitCode::SUCCESS);
     }
     if let Some(port) = loopback_port(&options.endpoint) {
-        let _ = send_loopback_timeout(
-            port,
-            &options.experiment_id,
-            &body,
-            Duration::from_millis(1500),
-        );
+        let _ = send_loopback_timeout(port, id, &body, Duration::from_millis(1500));
     }
     writeln!(out, "{{}}")?;
     Ok(ExitCode::SUCCESS)

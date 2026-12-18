@@ -10,26 +10,40 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { getJson, useFleetEvents } from "./api";
+import {
+  getJson,
+  isCertainMissingLeaseError,
+  postJson,
+  useFleetEvents,
+} from "./api";
 import { plural, short, stamp, words } from "./format";
 import {
+  clearCliLease,
+  isWorker,
+  MAX_PINNED_WORKERS,
   persist,
   pinWorker,
+  readCliLeases,
   readPins,
+  sanitizeMilestoneKey,
   stored,
   workerKey,
+  workerState,
+  writeCliLease,
+  type CliLeaseRecord,
   type Row,
   type Worker,
 } from "./model";
 import { harnessName } from "./vocab";
 import { Palette, type PaletteItem } from "./components/Palette";
+import { SetupHubModal } from "./components/SetupHubModal";
 import { SidebarRail, StopBanner, TopBar } from "./components/Strip";
 import { SyncDrawer } from "./components/SyncDrawer";
 import { WorkerDock } from "./components/WorkerDock";
 import { Pill } from "./components/kit";
 import { inFactory, type Api } from "./console/model";
 import {
-  decisionGroups,
+  actionableDecisionGroups,
   decisionTitle,
   jobLive,
   openHost,
@@ -39,27 +53,44 @@ import {
 } from "./console/inspectors";
 import {
   ConsoleProvider,
+  isView,
   useEvidence,
+  useViewDisclosure,
+  VIEW_PREFERENCE_KEY,
   VIEWS,
   type Console,
   type DrawerState,
   type Pane,
+  type SetupHubTab,
   type ViewId,
 } from "./console/store";
 import type { FloorStage } from "./stage/stageEngine";
+import { DecisionsView } from "./views/Decisions";
 import { FloorView } from "./views/Floor";
 import { FlowsView } from "./views/Flows";
 import { MatrixView } from "./views/Matrix";
 import { MethodView } from "./views/Method";
 import { NetworkView } from "./views/Network";
+import { SecurityView } from "./views/Security";
 import { OverviewView } from "./views/Overview";
 import { openProject, ProjectsView, scopedProjects } from "./views/Projects";
 import { inspectMilestone, scopedWorkers, WorkersView } from "./views/Workers";
 
 /** Evidence reload cadence while a guarded job is still running. */
 const JOB_POLL_MS = 15000;
-const isView = (value: string): value is ViewId =>
-  VIEWS.some(([id]) => id === value);
+/** Routes and saved preferences share the same workspace names. */
+function parseView(name: string): ViewId | null {
+  if (name === "tracing") return "flows";
+  if (name === "matrix") return "machines";
+  return isView(name) ? name : null;
+}
+const hashView = () => parseView(location.hash.replace(/^#\/?/, ""));
+const routeName = (view: ViewId) => (view === "flows" ? "tracing" : view);
+
+function replaceViewHash(view: ViewId) {
+  const hash = `#/${routeName(view)}`;
+  if (location.hash !== hash) history.replaceState(history.state, "", hash);
+}
 
 /** One broken panel must not blank the whole console. */
 class Guard extends Component<
@@ -86,17 +117,17 @@ function LiveSummary({ c }: { c: Console }) {
     .filter((entry) => inFactory(c.e, c.factory, entry))
     .filter((entry) => entry.phase?.kind !== "complete");
   const door = c.e.frontDoor;
-  const mechanism = c.e.factories.find((entry) => entry.id === c.factory)
-    ?.ai_dlc?.mechanism;
-  if (!c.e.loops.length && !door?.enabled && !mechanism) return null;
+  if (!loops.length && !door?.enabled) return null;
   return (
     <div className="live-summary" role="status">
-      <span className="eyebrow">{plural(loops.length, "open milestone")}</span>
+      {loops.length > 0 && (
+        <span className="eyebrow">{plural(loops.length, "active task")}</span>
+      )}
       {loops.slice(0, 3).map((entry) => (
         <button
           type="button"
           className="milestone-link"
-          title="View worker pipeline"
+          title="View this task in Workers"
           onClick={() => inspectMilestone(c, entry.milestone_id)}
           key={entry.milestone_id}
         >
@@ -106,13 +137,22 @@ function LiveSummary({ c }: { c: Console }) {
       ))}
       {door?.enabled && (
         <Pill tone={door.relay_process_live ? "good" : "warn"}>
-          Front door ·{" "}
-          {door.relay_process_live ? "relay live" : "relay unavailable"}
+          Remote access · {door.relay_process_live ? "online" : "unavailable"}
         </Pill>
       )}
-      {mechanism && <Pill>{mechanism}</Pill>}
     </div>
   );
+}
+
+/** Calls the drawer callback during a child render so `Guard` catches its errors. */
+function DrawerContent({
+  c,
+  render,
+}: {
+  c: Console;
+  render: DrawerState["render"];
+}) {
+  return <>{render(c)}</>;
 }
 
 function Drawer({ c }: { c: Console }) {
@@ -140,7 +180,7 @@ function Drawer({ c }: { c: Console }) {
       <div className="drawer-body scroll">
         {c.drawer && (
           <Guard key={c.drawer.seq} name="The inspector">
-            {c.drawer.render(c)}
+            <DrawerContent c={c} render={c.drawer.render} />
           </Guard>
         )}
       </div>
@@ -168,9 +208,15 @@ function SearchPalette({
       ...VIEWS.map(([id, label], index) => ({
         id: `view-${id}`,
         label,
-        detail: `Workspace · ${index + 1}`,
+        detail: index < 9 ? `Workspace · key ${index + 1}` : "Workspace",
         run: () => c.show(id),
       })),
+      {
+        id: "method-memory",
+        label: "Memory and sessions",
+        detail: "Method · instructions, skills and recorded sessions",
+        run: () => c.showPane("memory"),
+      },
       ...(floor?.hosts ?? []).map((entry) => ({
         id: `host-${entry.id}`,
         label: entry.title,
@@ -196,7 +242,7 @@ function SearchPalette({
           openProject(latest.current, project);
         },
       })),
-      ...decisionGroups(c).map((group, index) => ({
+      ...actionableDecisionGroups(c).map((group, index) => ({
         id: `decision-${index}`,
         label: decisionTitle(group),
         detail: `Waiting on you · ${group.severity}`,
@@ -205,7 +251,7 @@ function SearchPalette({
       ...sessions.slice(0, 12).map((session) => ({
         id: `session-${session.session_id}`,
         label: `${harnessName(session.harness)} session · ${stamp(session.updated_utc ?? session.last_activity_utc ?? session.started_utc)}`,
-        detail: `L2 session · ${session.session_id}`,
+        detail: `Session · ${session.session_id}`,
         run: () => openSession(latest.current, session.session_id),
       })),
       {
@@ -244,45 +290,222 @@ export default function App() {
   const [tick, setTick] = useState(0);
   const [forcedAt, setForcedAt] = useState(-1);
   const revision = events.revision + tick;
-  const { e, floor, unavailable, sessionsMissing } = useEvidence(
+  const [view, setView] = useState<ViewId>(() => {
+    return (
+      hashView() ?? parseView(stored("keel.view", "overview")) ?? "overview"
+    );
+  });
+  const [palette, setPalette] = useState(false);
+  const [traceFocus, setTraceFocus] = useState<{
+    id: string;
+    seq: number;
+  } | null>(null);
+  // Disclosure reads evidence, and evidence demand reads disclosure. The
+  // demand follows the settled disclosure one render later.
+  const [wide, setWide] = useState(
+    () => stored(VIEW_PREFERENCE_KEY, "") === "all",
+  );
+  const [netState, setNetState] = useState({ revision: 0, force: false });
+  const netForceRef = useRef(false);
+  netForceRef.current = netState.force;
+  const {
+    e,
+    floor,
+    unavailable,
+    sessionsMissing,
+    networkLoading,
+    networkError,
+    decisionsChecking,
+  } = useEvidence(
     revision,
     forcedAt === revision,
+    { view, expanded: wide, searching: palette },
+    netState.revision,
+    netState.force,
   );
-  const [view, setView] = useState<ViewId>(() => {
-    const saved = stored("keel.view", "overview");
-    // The Matrix workspace is now Machines.
-    const migrated = saved === "matrix" ? "machines" : saved;
-    return isView(migrated) ? migrated : "overview";
-  });
+  const disclosure = useViewDisclosure(e);
+  useEffect(() => setWide(disclosure.expanded), [disclosure.expanded]);
+  const networkLoadingRef = useRef(networkLoading);
+  networkLoadingRef.current = networkLoading;
+  const prevAppRevision = useRef(revision);
+  useEffect(() => {
+    if (prevAppRevision.current === revision) return;
+    prevAppRevision.current = revision;
+    if (forcedAt === revision) {
+      setNetState((s) => ({ revision: s.revision + 1, force: true }));
+      return;
+    }
+    // Preserve an in-flight forced /api/network?refresh=1 across unrelated SSE ticks.
+    if (networkLoadingRef.current && netForceRef.current) return;
+    setNetState((s) => ({ revision: s.revision + 1, force: false }));
+  }, [revision, forcedAt]);
+  const prevView = useRef(view);
+  useEffect(() => {
+    if (prevView.current !== view) {
+      prevView.current = view;
+      if (view === "network" && wide && !networkLoadingRef.current) {
+        setNetState((s) => ({ revision: s.revision + 1, force: false }));
+      }
+    }
+  }, [view, wide]);
   const [pane, setPane] = useState<Pane>("skills");
   const [factory, setFactory] = useState(() => stored("keel.factory", ""));
   const [drawer, setDrawer] = useState<DrawerState | null>(null);
-  const [palette, setPalette] = useState(false);
   const [rail, setRail] = useState(false);
   const [sync, setSync] = useState(false);
+  const [setupHubOpen, setSetupHubOpen] = useState(false);
+  const [setupHubTab, setSetupHubTab] = useState<SetupHubTab>("tracing");
+  const [dockWakeSeq, setDockWakeSeq] = useState(0);
   const [host, setHost] = useState("");
   const [theme, setTheme] = useState<"dark" | "light">(
     stored("keel.theme", "dark") === "light" ? "light" : "dark",
   );
-  const [pins, setPins] = useState<Worker[]>(() =>
+  // `--demo` advertises `meta.demo`; its pins live in memory only so demo
+  // workers never leak into, or clobber, live Studio preferences.
+  const demo = e.shell?.meta?.demo === true;
+  const [livePins, setLivePins] = useState<Worker[]>(() =>
     readPins(stored("keel.pins", "[]")),
   );
+  const popout = /^#dock(?:\/\d+(?:,\d+)*)?$/.test(location.hash);
+  const [demoPins, setDemoPins] = useState<Worker[] | null>(null);
+  const demoRef = useRef(demo);
+  demoRef.current = demo;
+  const setPins = useCallback(
+    (next: Worker[]) => (demoRef.current ? setDemoPins : setLivePins)(next),
+    [],
+  );
+  const [pinNotice, setPinNotice] = useState("");
   const [takeover, setTakeover] = useState<{ key: string; sequence: number }>();
   const [handbackReq, setHandbackReq] = useState<{
     key: string;
     sequence: number;
   }>();
-  const [controlled, setControlled] = useState<Record<string, boolean>>({});
+  const takeoverSeq = useRef(0);
+  const handbackSeq = useRef(0);
+  const [leases, setLeases] = useState<Record<string, CliLeaseRecord>>(() =>
+    readCliLeases(),
+  );
+  const leasesRef = useRef(leases);
+  leasesRef.current = leases;
+  const locallyReleasedRef = useRef<Set<string>>(new Set());
+  const [workerError, setWorkerError] = useState<{
+    key: string;
+    message: string;
+    canClearLocal: boolean;
+  } | null>(null);
+  const [dockControl, setDockControl] = useState<Record<string, boolean>>({});
+  const [handedBack, setHandedBack] = useState<Record<string, boolean>>({});
+  const [handbackCompleted, setHandbackCompleted] = useState<
+    Record<string, number>
+  >({});
+  const [busyWorkers, setBusyWorkers] = useState<Record<string, boolean>>({});
+  const busyWorkersRef = useRef<Record<string, boolean>>({});
+  const liveWorkersByKey = useMemo(() => {
+    const map = new Map<string, Worker>();
+    const list = Array.isArray(e.workers?.workers) ? e.workers.workers : [];
+    for (const entry of list) {
+      if (isWorker(entry)) map.set(workerKey(entry), entry);
+    }
+    return map;
+  }, [e.workers]);
+  useEffect(() => {
+    setHandedBack((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const [key, flag] of Object.entries(prev)) {
+        if (!flag) continue;
+        const w = liveWorkersByKey.get(key);
+        if (!w || workerState(w) !== "Human Driving") {
+          delete next[key];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [liveWorkersByKey]);
+  const pins = useMemo(() => {
+    if (!demo) return livePins;
+    if (demoPins || !popout) return demoPins ?? [];
+    const ids = location.hash
+      .slice("#dock/".length)
+      .split(",", MAX_PINNED_WORKERS);
+    const roster = [...liveWorkersByKey.values()];
+    return ids
+      .map((id) => roster.find((w) => String(w.pid) === id))
+      .filter(isWorker);
+  }, [demo, demoPins, livePins, liveWorkersByKey, popout]);
+  const resolvedPins = useMemo(
+    () => pins.map((entry) => liveWorkersByKey.get(workerKey(entry)) ?? entry),
+    [pins, liveWorkersByKey],
+  );
+  const watching = useMemo(() => {
+    const next: Record<string, boolean> = {};
+    for (const w of resolvedPins) next[workerKey(w)] = true;
+    return next;
+  }, [resolvedPins]);
+  const controlled = useMemo(() => {
+    const next: Record<string, boolean> = {};
+    for (const [key, w] of liveWorkersByKey) {
+      if (workerState(w) === "Human Driving") {
+        next[key] = !handedBack[key];
+      }
+    }
+    for (const key of Object.keys(leases)) next[key] = true;
+    for (const [key, active] of Object.entries(dockControl)) {
+      if (active) next[key] = true;
+    }
+    return next;
+  }, [leases, dockControl, liveWorkersByKey, handedBack]);
   const stage = useRef<FloorStage | null>(null);
   const seq = useRef(0);
+  const themeTimer = useRef<number | null>(null);
+
+  const toggleTheme = useCallback(() => {
+    const root = document.documentElement;
+    const reduce =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!reduce) {
+      root.classList.add("is-theme-switching");
+      if (themeTimer.current !== null) window.clearTimeout(themeTimer.current);
+      themeTimer.current = window.setTimeout(() => {
+        root.classList.remove("is-theme-switching");
+        themeTimer.current = null;
+      }, 220);
+    }
+    setTheme((value) => (value === "dark" ? "light" : "dark"));
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (themeTimer.current !== null) window.clearTimeout(themeTimer.current);
+      document.documentElement.classList.remove("is-theme-switching");
+    },
+    [],
+  );
 
   // A layout effect, so the floor engine reads the right palette on mount.
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
     persist("keel.theme", theme);
   }, [theme]);
-  useEffect(() => persist("keel.pins", JSON.stringify(pins)), [pins]);
-  useEffect(() => persist("keel.view", view), [view]);
+  useEffect(() => persist("keel.pins", JSON.stringify(livePins)), [livePins]);
+  useEffect(() => {
+    if (popout) return;
+    persist("keel.view", routeName(view));
+    replaceViewHash(view);
+  }, [view, popout]);
+  useEffect(() => {
+    const follow = () => {
+      const linked = hashView();
+      if (!linked) return;
+      // A legacy link to the current workspace won't trigger the view effect.
+      if (linked === view) replaceViewHash(linked);
+      else setView(linked);
+    };
+    window.addEventListener("hashchange", follow);
+    return () => window.removeEventListener("hashchange", follow);
+  }, [view]);
   const closeRail = useCallback(() => setRail(false), []);
   useEffect(() => persist("keel.factory", factory), [factory]);
   // A saved scope that no longer exists falls back to every factory.
@@ -297,6 +520,161 @@ export default function App() {
     },
     [revision],
   );
+  const refreshNetwork = useCallback(() => {
+    setNetState((s) => ({ revision: s.revision + 1, force: true }));
+  }, []);
+  const readCleanStoredLeases = useCallback((raw = readCliLeases()) => {
+    for (const releasedKey of locallyReleasedRef.current) {
+      if (releasedKey in raw) {
+        clearCliLease(releasedKey);
+        delete raw[releasedKey];
+      }
+    }
+    return raw;
+  }, []);
+  const handleControlChange = useCallback(
+    (key: string, active: boolean) => {
+      setDockControl((prev) =>
+        prev[key] === active ? prev : { ...prev, [key]: active },
+      );
+      if (!active) {
+        setWorkerError((prev) => (prev?.key === key ? null : prev));
+      }
+      setLeases((prev) => {
+        const rawStored = readCliLeases();
+        if (!active && (key in prev || key in rawStored)) {
+          locallyReleasedRef.current.add(key);
+        }
+        const storedLeases = readCleanStoredLeases(rawStored);
+        const next = { ...storedLeases, ...prev };
+        if (!active) delete next[key];
+        return JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
+      });
+    },
+    [readCleanStoredLeases],
+  );
+  const runWorkerControl = useCallback(
+    async (
+      key: string,
+      kind: "takeover" | "handback",
+      payload: Record<string, string>,
+    ): Promise<Row | null> => {
+      if (busyWorkersRef.current[key]) return null;
+      busyWorkersRef.current = { ...busyWorkersRef.current, [key]: true };
+      setBusyWorkers(busyWorkersRef.current);
+      setWorkerError((prev) => (prev?.key === key ? null : prev));
+      try {
+        const nextReceipt = await postJson(
+          `/api/workers/${encodeURIComponent(key)}/${kind}`,
+          payload,
+        );
+        if (kind === "takeover") {
+          if (
+            nextReceipt.write_enabled === true ||
+            nextReceipt.mode === "takeover"
+          ) {
+            const resolvedMilestone =
+              sanitizeMilestoneKey(String(nextReceipt.milestone ?? "")) ??
+              sanitizeMilestoneKey(payload.milestone ?? "") ??
+              "session";
+            const resumeCommand =
+              typeof nextReceipt.resume_command === "string"
+                ? nextReceipt.resume_command
+                : typeof nextReceipt.attach_command === "string"
+                  ? nextReceipt.attach_command
+                  : undefined;
+            const leaseRecord: CliLeaseRecord = {
+              milestone: resolvedMilestone,
+              reservedAt: Date.now(),
+              ...(nextReceipt.write_enabled === true ? {} : { resumeCommand }),
+              ...(payload.reason.trim()
+                ? { reason: payload.reason.trim().slice(0, 240) }
+                : {}),
+            };
+            locallyReleasedRef.current.delete(key);
+            writeCliLease(key, leaseRecord);
+            setLeases((prev) => ({
+              ...readCleanStoredLeases(),
+              ...prev,
+              [key]: leaseRecord,
+            }));
+            setHandedBack((prev) => {
+              if (!prev[key]) return prev;
+              const next = { ...prev };
+              delete next[key];
+              return next;
+            });
+            setPinNotice("");
+            setWorkerError((prev) => (prev?.key === key ? null : prev));
+            if (nextReceipt.write_enabled === true) {
+              setDockControl((prev) =>
+                prev[key] === true ? prev : { ...prev, [key]: true },
+              );
+            }
+          }
+        } else {
+          locallyReleasedRef.current.add(key);
+          clearCliLease(key);
+          setLeases((prev) => {
+            if (!(key in prev)) return prev;
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
+          setDockControl((prev) =>
+            prev[key] === false || !(key in prev)
+              ? prev
+              : { ...prev, [key]: false },
+          );
+          setHandedBack((prev) =>
+            prev[key] ? prev : { ...prev, [key]: true },
+          );
+          setHandbackCompleted((prev) => ({
+            ...prev,
+            [key]: (prev[key] ?? 0) + 1,
+          }));
+          setPinNotice("");
+          setWorkerError((prev) => (prev?.key === key ? null : prev));
+        }
+        return nextReceipt;
+      } finally {
+        const nextBusy = { ...busyWorkersRef.current };
+        delete nextBusy[key];
+        busyWorkersRef.current = nextBusy;
+        setBusyWorkers(nextBusy);
+      }
+    },
+    [readCleanStoredLeases],
+  );
+  const dismissWorkerLease = useCallback((key: string) => {
+    locallyReleasedRef.current.add(key);
+    clearCliLease(key);
+    setLeases((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    setDockControl((prev) =>
+      prev[key] === false || !(key in prev) ? prev : { ...prev, [key]: false },
+    );
+    setHandbackCompleted((prev) => ({
+      ...prev,
+      [key]: (prev[key] ?? 0) + 1,
+    }));
+    setWorkerError((prev) => (prev?.key === key ? null : prev));
+    setPinNotice("");
+  }, []);
+  const consumeTakeover = useCallback((sequence: number) => {
+    setTakeover((prev) =>
+      prev && prev.sequence === sequence ? undefined : prev,
+    );
+  }, []);
+  const consumeHandback = useCallback((sequence: number) => {
+    setHandbackReq((prev) =>
+      prev && prev.sequence === sequence ? undefined : prev,
+    );
+  }, []);
   const running = (e.jobs ?? []).some(jobLive);
   useEffect(() => {
     if (!running) return;
@@ -306,9 +684,63 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [running]);
 
+  const controlledRef = useRef(controlled);
+  controlledRef.current = controlled;
+  const pinsRef = useRef(pins);
+  pinsRef.current = pins;
+  const tryPin = useCallback(
+    (worker: Worker): boolean => {
+      const live = liveWorkersByKey.get(workerKey(worker)) ?? worker;
+      const key = workerKey(live);
+      const current = pinsRef.current;
+      if (current.some((w) => workerKey(w) === key)) {
+        setPinNotice("");
+        setDockWakeSeq((seq) => seq + 1);
+        return true;
+      }
+      const next = pinWorker(
+        current,
+        live,
+        (entry) =>
+          Boolean(controlledRef.current[workerKey(entry)]) ||
+          Boolean(busyWorkersRef.current[workerKey(entry)]),
+      );
+      if (next === current) {
+        setPinNotice("You're controlling 4 agents. Hand one back first.");
+        return false;
+      }
+      setPinNotice("");
+      setPins(next);
+      setDockWakeSeq((seq) => seq + 1);
+      return true;
+    },
+    [liveWorkersByKey, setPins],
+  );
   const pin = useCallback(
-    (worker: Worker) => setPins((current) => pinWorker(current, worker)),
-    [],
+    (worker: Worker) => {
+      tryPin(worker);
+    },
+    [tryPin],
+  );
+  const unpin = useCallback(
+    (worker: Worker) => {
+      const key = workerKey(worker);
+      if (controlledRef.current[key] || busyWorkersRef.current[key]) {
+        setPinNotice("Hand back control before you stop watching this agent.");
+        setDockWakeSeq((seq) => seq + 1);
+        return;
+      }
+      setPinNotice("");
+      setPins(pinsRef.current.filter((entry) => workerKey(entry) !== key));
+    },
+    [setPins],
+  );
+  const updatePins = useCallback(
+    (next: Worker[]) => {
+      setPinNotice("");
+      setPins(next);
+    },
+    [setPins],
   );
   const c = useMemo<Console>(() => {
     const value: Console = {
@@ -332,6 +764,9 @@ export default function App() {
         return open;
       },
       refresh,
+      refreshNetwork,
+      networkLoading,
+      networkError,
       revision,
       connected: events.connected,
       plan: (actionId: string, params?: Row) =>
@@ -339,30 +774,79 @@ export default function App() {
           ? setSync(true)
           : openPlan(value, actionId, params),
       pin,
+      unpin,
+      watching,
       takeover: (worker) => {
-        pin(worker);
-        setTakeover((previous) => ({
-          key: workerKey(worker),
-          sequence: (previous?.sequence ?? 0) + 1,
-        }));
+        const key = workerKey(worker);
+        if (busyWorkersRef.current[key]) return;
+        setWorkerError((prev) => (prev?.key === key ? null : prev));
+        if (!tryPin(worker)) return;
+        takeoverSeq.current += 1;
+        setTakeover({
+          key,
+          sequence: takeoverSeq.current,
+        });
       },
       handback: (worker) => {
-        pin(worker);
-        setHandbackReq((previous) => ({
-          key: workerKey(worker),
-          sequence: (previous?.sequence ?? 0) + 1,
-        }));
+        const key = workerKey(worker);
+        if (busyWorkersRef.current[key]) return;
+        setWorkerError((prev) => (prev?.key === key ? null : prev));
+        if (pinsRef.current.some((entry) => workerKey(entry) === key)) {
+          handbackSeq.current += 1;
+          setHandbackReq({
+            key,
+            sequence: handbackSeq.current,
+          });
+          return;
+        }
+        const milestone =
+          sanitizeMilestoneKey(leasesRef.current[key]?.milestone ?? "") ??
+          sanitizeMilestoneKey(worker.branch ?? "") ??
+          "session";
+        void runWorkerControl(key, "handback", {
+          reason: "Operator handback",
+          milestone,
+          host: worker.host,
+        }).catch((err: unknown) => {
+          setWorkerError({
+            key,
+            message: err instanceof Error ? err.message : "Action failed",
+            canClearLocal:
+              Boolean(leasesRef.current[key]) &&
+              isCertainMissingLeaseError(err),
+          });
+        });
       },
       controlled,
+      leases,
+      busyWorkers,
+      pinNotice,
+      workerError,
+      dismissWorkerLease,
+      decisionsChecking,
       openPalette: () => setPalette(true),
+      openSetupHub: (tab: SetupHubTab = "tracing") => {
+        setSetupHubTab(tab);
+        setSetupHubOpen(true);
+      },
+      openTrace: (traceId: string) => {
+        setTraceFocus((prev) => ({ id: traceId, seq: (prev?.seq ?? 0) + 1 }));
+        setDrawer(null);
+        setView("flows");
+      },
+      traceFocus,
       stage,
       theme,
       sessionsNote: sessionsMissing
-        ? "This server does not serve L2 sessions yet."
+        ? "This server does not serve recorded sessions yet."
         : e.sessions
           ? ""
           : "Reading redacted session metadata…",
       unavailable,
+      expanded: disclosure.expanded,
+      viewPreference: disclosure.preference,
+      signals: disclosure.signals,
+      toggleViews: disclosure.toggle,
     };
     return value;
   }, [
@@ -373,13 +857,30 @@ export default function App() {
     scope,
     drawer,
     refresh,
+    refreshNetwork,
+    networkLoading,
+    networkError,
+    decisionsChecking,
     revision,
     events.connected,
     pin,
+    unpin,
+    tryPin,
+    watching,
     controlled,
+    leases,
+    busyWorkers,
+    pinNotice,
+    workerError,
+    dismissWorkerLease,
     theme,
     sessionsMissing,
     unavailable,
+    disclosure.expanded,
+    disclosure.preference,
+    disclosure.signals,
+    disclosure.toggle,
+    traceFocus,
   ]);
 
   const latest = useRef(c);
@@ -416,14 +917,13 @@ export default function App() {
       }
       if (typing) return;
       const next = VIEWS[Number(event.key) - 1];
-      if (next && /^[1-8]$/.test(event.key)) setView(next[0]);
+      if (next && /^[1-9]$/.test(event.key)) setView(next[0]);
       else if (event.key === "r" || event.key === "R") now.refresh(true);
     };
     document.addEventListener("keydown", handler);
     return () => document.removeEventListener("keydown", handler);
   }, []);
 
-  const popout = new URLSearchParams(location.search).has("dock");
   return (
     <ConsoleProvider value={c}>
       <div className={`console ${popout ? "popout" : ""}`}>
@@ -435,9 +935,7 @@ export default function App() {
               busy={e.probing}
               railOpen={rail}
               onToggleRail={() => setRail((value) => !value)}
-              onTheme={() =>
-                setTheme((value) => (value === "dark" ? "light" : "dark"))
-              }
+              onTheme={toggleTheme}
             />
             <LiveSummary c={c} />
             <main className="workspace">
@@ -456,7 +954,7 @@ export default function App() {
               <Guard name="Workers">
                 <WorkersView host={host} onHost={setHost} />
               </Guard>
-              <Guard name="Flows">
+              <Guard name="Tracing">
                 <FlowsView />
               </Guard>
               <Guard name="Method">
@@ -465,18 +963,31 @@ export default function App() {
               <Guard name="Projects">
                 <ProjectsView />
               </Guard>
+              <Guard name="Decisions">
+                <DecisionsView />
+              </Guard>
+              <Guard name="Security">
+                <SecurityView />
+              </Guard>
               <Drawer c={c} />
             </main>
             <WorkerDock
+              demo={demo}
+              wakeSeq={dockWakeSeq}
               takeover={takeover}
               handback={handbackReq}
-              onControlChange={(key, active) =>
-                setControlled((prev) =>
-                  prev[key] === active ? prev : { ...prev, [key]: active },
-                )
-              }
-              workers={pins}
-              onWorkers={setPins}
+              onTakeoverConsumed={consumeTakeover}
+              onHandbackConsumed={consumeHandback}
+              onWorkerControl={runWorkerControl}
+              busyWorkers={busyWorkers}
+              leases={leases}
+              handedBack={handedBack}
+              handbackCompleted={handbackCompleted}
+              pinNotice={pinNotice}
+              session={e.session}
+              onControlChange={handleControlChange}
+              workers={resolvedPins}
+              onWorkers={updatePins}
               revision={revision}
             />
           </div>
@@ -485,6 +996,13 @@ export default function App() {
           <SearchPalette c={c} open={palette} onOpenChange={setPalette} />
         </Guard>
         <SyncDrawer open={sync} onOpenChange={setSync} />
+        <SetupHubModal
+          open={setupHubOpen}
+          initialTab={setupHubTab}
+          onOpenChange={setSetupHubOpen}
+          interactive={e.session?.interactive === true}
+          onApplied={() => refresh(true)}
+        />
       </div>
     </ConsoleProvider>
   );

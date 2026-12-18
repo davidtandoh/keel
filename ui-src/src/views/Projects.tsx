@@ -1,10 +1,10 @@
 // Workspace 5: the workshop bench, one dense card per repository.
 import { useRef, useState } from "react";
-import { plural, runTone, stamp, words } from "../format";
+import { plural, runTone, shellWord, stamp, words } from "../format";
 import { harnessName } from "../vocab";
 import {
   catalogCoverage,
-  needsAttention,
+  projectHealth,
   projectKinds,
   repoPath,
   scoreTone,
@@ -12,37 +12,163 @@ import {
   type Api,
 } from "../console/model";
 import { useConsole, type Console } from "../console/store";
+import { BrandMark } from "../components/BrandMark";
+import { ChipGroup } from "../components/ChipGroup";
+import { DomainIcon } from "../components/icons";
 import {
   Banner,
   Checks,
   Command,
-  copyText,
   GaugeRow,
+  InfoTip,
+  MarkRow,
   Pill,
   Tags,
   Values,
 } from "../components/kit";
+import { RunAction } from "../components/RunAction";
+import { StatusIcon } from "../components/TraceStatus";
 
-const CATALOG_INIT = "keel catalog init";
+function catalogInitCommand(repo: unknown, apply: boolean): string {
+  const target = shellWord(String(repo || "."));
+  return `keel catalog init --repo ${target} ${apply ? "--apply" : "--dry-run"}`;
+}
+const projectsCommand = "keel projects --json";
 const FILTERS: [string, string][] = [
   ["all", "All"],
-  ["context_hub", "Context Hubs"],
-  ["member_repo", "Member Repos"],
-  ["unlinked", "Unlinked"],
-  ["attention", "Needs Attention"],
+  ["attention", "Needs attention"],
+  ["context_hub", "Context hubs"],
+  ["member_repo", "Linked repos"],
+  ["unlinked", "No context hub"],
 ];
+const needsAttention = (project: Api) => projectHealth(project)[1] !== "good";
+const INACTIVE = ["scratch", "archived"];
+const hasCatalog = (project: Api) => catalogCoverage(project)[0] !== "Unlinked";
 const lifecycleOf = (project: Api): string =>
   project.catalog?.lifecycle ?? project.lifecycle ?? "unspecified";
 
-const BranchPills = ({ delivery }: { delivery: Api }) => (
+const BranchPills = ({
+  delivery,
+  showWorktrees = true,
+}: {
+  delivery: Api;
+  showWorktrees?: boolean;
+}) => (
   <>
-    <Pill>{delivery.branch || "detached"}</Pill>
+    <Pill icon={<DomainIcon name="branch" />}>
+      {delivery.branch || "detached"}
+    </Pill>
     {delivery.dirty && <Pill tone="warn">Dirty</Pill>}
-    {delivery.worktree_count > 1 && (
-      <Pill>{plural(delivery.worktree_count, "worktree")}</Pill>
+    {showWorktrees && delivery.worktree_count > 1 && (
+      <Pill icon={<DomainIcon name="worktree" />}>
+        {plural(delivery.worktree_count, "worktree")}
+      </Pill>
     )}
   </>
 );
+
+function uniqueStack(delivery: Api): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of delivery.stack ?? []) {
+    const text = String(item ?? "").trim();
+    if (!text) continue;
+    if (delivery.worktree_count > 1 && /^\d+\s+worktrees?$/i.test(text))
+      continue;
+    if (!seen.has(text)) {
+      seen.add(text);
+      out.push(text);
+    }
+  }
+  return out;
+}
+
+/** What a server proposal means, in plain words. Its codes stay in the tooltip. */
+function proposalWords(project: Api, proposal: Api): [string, string] {
+  if (proposal.kind === "context_hub")
+    return project.kind === "context_hub"
+      ? [
+          "Finish the context hub",
+          `${proposal.detail}. The checklist below shows which ones.`,
+        ]
+      : [
+          "Link this repo to a context hub",
+          "Add a line that starts with Context hub: to AGENTS.md or CLAUDE.md.",
+        ];
+  if (proposal.kind === "stage_0")
+    return [
+      "Set up the project basics",
+      "Agents work better with a short instructions file, one check script, structure tests and a lockfile.",
+    ];
+  if (proposal.kind === "docs")
+    return ["Fix the project docs", `Found ${proposal.detail}.`];
+  return [proposal.title, proposal.detail];
+}
+const urgency: Record<string, string> = {
+  1: "Do first",
+  2: "Do next",
+  3: "When you can",
+};
+
+const CATALOG_SLUG = /^[A-Za-z0-9_-]{1,64}$/;
+const canPlanCatalogInit = (c: Console, project: Api): boolean =>
+  c.e.session?.interactive === true &&
+  typeof project?.name === "string" &&
+  CATALOG_SLUG.test(project.name);
+
+function startCatalogInit(c: Console, project: Api) {
+  if (canPlanCatalogInit(c, project)) {
+    c.plan("catalog.init", { project: project.name });
+  } else {
+    openCatalogGuide(c, project);
+  }
+}
+
+function openCatalogGuide(c: Console, project: Api) {
+  c.open("Catalog entry", project.name, (current) => {
+    const fresh =
+      current.e.projects?.projects?.find(
+        (entry: Api) => entry.path === project.path,
+      ) ?? project;
+    if (hasCatalog(fresh))
+      return (
+        <p className="proj-state">
+          <StatusIcon tone="good" />
+          {project.name} has a catalog entry.
+        </p>
+      );
+    return (
+      <>
+        <p>
+          A catalog entry is a small file that says who owns this repo and which
+          system it belongs to.
+        </p>
+        <Values
+          rows={[
+            ["File", "catalog-info.yaml"],
+            ["Folder", project.path],
+          ]}
+        />
+        <p className="hint">
+          Open Studio directly on loopback to create this file in-app, or run
+          the two commands on this machine and check again.
+        </p>
+        <details className="proj-commands">
+          <summary>Show commands</summary>
+          <span className="hint">1. Preview the file</span>
+          <Command text={catalogInitCommand(project.path, false)} />
+          <span className="hint">2. Create it</span>
+          <Command text={catalogInitCommand(project.path, true)} />
+        </details>
+        <RunAction
+          label="Check again"
+          source="projects"
+          command={projectsCommand}
+        />
+      </>
+    );
+  });
+}
 
 function DispatchField({ c, project }: { c: Console; project: Api }) {
   const prompt = useRef<HTMLTextAreaElement>(null);
@@ -72,7 +198,8 @@ function DispatchField({ c, project }: { c: Console; project: Api }) {
               else prompt.current?.focus();
             }}
           >
-            Dispatch {harnessName(agent)} Worker (Plan → Confirm)
+            <BrandMark id={agent} size={14} />
+            {`Start ${harnessName(agent)} worker`}
           </button>
         ))}
       </Tags>
@@ -81,10 +208,24 @@ function DispatchField({ c, project }: { c: Console; project: Api }) {
 }
 
 export function openProject(c: Console, project: Api) {
-  c.open("Project inspector", project.name, (c) => {
+  c.open("Project", project.name, (c) => {
+    // The open drawer follows a refreshed report.
+    project =
+      c.e.projects?.projects?.find(
+        (entry: Api) => entry.path === project.path,
+      ) ?? project;
     const { stage_0: stage, delivery, hub_audit: hub, catalog } = project;
+    // An older or partial hub audit may omit either list.
+    const hubSections: Api[] = Array.isArray(hub?.sections) ? hub.sections : [];
+    const hubMissing: unknown[] = Array.isArray(hub?.missing_sections)
+      ? hub.missing_sections.filter(
+          (name: unknown) =>
+            !hubSections.some((entry: Api) => entry?.section === name),
+        )
+      : [];
     const [label, tone] = projectKinds[project.kind] ?? [project.kind, ""];
     const [coverage, coverageTone] = catalogCoverage(project);
+    const [reason, healthTone] = projectHealth(project);
     const review = delivery.semantic_eval;
     const nested = String(project.name).includes("/");
     const proposals: Api[] = [...(project.proposals ?? [])].sort(
@@ -92,34 +233,59 @@ export function openProject(c: Console, project: Api) {
     );
     return (
       <>
+        <p className="proj-state">
+          <StatusIcon tone={healthTone} />
+          {reason}
+        </p>
         <Tags>
-          <Pill tone={tone}>{label}</Pill>
-          <Pill tone={scoreTone(project.health_score)}>
-            Health {project.health_score}
-          </Pill>
-          {(delivery.stack ?? []).map((stack: string) => (
+          {project.kind !== "unlinked" && <Pill tone={tone}>{label}</Pill>}
+          {uniqueStack(delivery).map((stack: string) => (
             <Pill key={stack}>{stack}</Pill>
           ))}
         </Tags>
         <Values
           rows={[
-            ["Path", project.path],
+            ["Folder", project.path],
+            ["Health score", `${project.health_score} of 100`],
+            [
+              "Worktrees",
+              delivery.worktree_count > 1 ? delivery.worktree_count : null,
+            ],
             [
               "Instruction file",
               stage.instruction_file
-                ? `${stage.instruction_file} · ${stage.instruction_lines} lines`
+                ? `${stage.instruction_file}, ${stage.instruction_lines} lines`
                 : "None",
             ],
           ]}
         />
         <Tags>
-          <BranchPills delivery={delivery} />
+          <BranchPills delivery={delivery} showWorktrees={false} />
         </Tags>
-        <h3>Catalog</h3>
-        <Tags>
-          <Pill tone={coverageTone}>{coverage}</Pill>
-        </Tags>
-        {catalog ? (
+        {proposals.length > 0 && <h3>What to improve</h3>}
+        {proposals.map((proposal, index) => {
+          const [title, detail] = proposalWords(project, proposal);
+          return (
+            <article key={index} className="card">
+              <div className="proj-proposal">
+                <h4>{title}</h4>
+                <InfoTip
+                  label={`About: ${title}`}
+                  text={`${proposal.title}. Priority P${proposal.priority}, ${words(proposal.kind)}. Suggested skill: ${proposal.suggested_skill}.`}
+                />
+                <span className="hint">
+                  {urgency[proposal.priority] ?? "When you can"}
+                </span>
+              </div>
+              <span className="hint">{detail}</span>
+            </article>
+          );
+        })}
+        <h3>
+          <DomainIcon name="catalog" className="inline-icon" />
+          Catalog entry
+        </h3>
+        {catalog && (
           <Values
             rows={[
               ["Kind", catalog.kind],
@@ -129,68 +295,88 @@ export function openProject(c: Console, project: Api) {
               ["Depends on", catalog.depends_on?.join(", ") || "None"],
             ]}
           />
+        )}
+        {hasCatalog(project) ? (
+          <Tags>
+            <Pill tone={coverageTone}>{coverage}</Pill>
+          </Tags>
         ) : (
           <>
-            <p className="hint">
-              No catalog entity describes this repository. Preview one with the
-              command below.
-            </p>
-            <Command text={CATALOG_INIT} />
+            <span className="hint">
+              No catalog entry yet, so this repo has no listed owner or system.
+            </span>
+            <RunAction
+              label="Create catalog entry"
+              icon="catalog"
+              onOpen={() => startCatalogInit(c, project)}
+              command={catalogInitCommand(project.path, false)}
+            />
           </>
         )}
         {project.kind === "context_hub" ? (
           <>
-            <h3>Context hub checklist · {hub.sections.length} sections</h3>
+            <h3>
+              <DomainIcon name="hub" className="inline-icon" />
+              Context hub checklist · {hubSections.length} sections
+            </h3>
             <Checks
               className="col"
-              rows={hub.sections.map(({ section, present }: Api) => [
+              rows={hubSections.map(({ section, present }: Api) => [
                 section,
                 present,
               ])}
             />
-            {hub.placeholder_count > 0 && (
-              <p className="hint warn">
-                {plural(hub.placeholder_count, "placeholder")} still to fill.
-              </p>
+            {hubMissing.length > 0 && (
+              <span className="hint warn">
+                Missing: {hubMissing.map(String).join(", ")}
+              </span>
+            )}
+            {Number(hub?.placeholder_count) > 0 && (
+              <span className="hint warn">
+                {plural(Number(hub.placeholder_count), "placeholder")}{" "}
+                remaining.
+              </span>
             )}
           </>
         ) : (
           <>
-            <h3>Context hub pointer</h3>
+            <h3>
+              <DomainIcon name="hub" className="inline-icon" />
+              Context hub
+            </h3>
             {project.context_hub ? (
-              <Values rows={[["Context hub:", project.context_hub]]} />
+              <Values rows={[["Linked to", project.context_hub]]} />
             ) : (
-              <Banner tone="warn" title="No Context hub: pointer">
-                Add a line that starts with Context hub: to AGENTS.md or
-                CLAUDE.md, naming the product family's hub.
+              <Banner tone="warn" title="Not linked yet">
+                A context hub is the shared home for a product family's docs and
+                decisions. Agents read it first.
               </Banner>
             )}
           </>
         )}
-        <h3>Stage 0 foundations</h3>
+        <div className="subhead-row">
+          <DomainIcon name="check" />
+          <h3>Project basics</h3>
+          <InfoTip
+            label="Project basics"
+            text="The Stage 0 foundations: what a repo needs before agents can work in it safely."
+          />
+        </div>
         <Checks
           className="col"
           rows={[
             ...stageRows(stage),
-            ["no duplicate headings", !stage.duplicate_headings],
+            ["No duplicate headings", !stage.duplicate_headings],
           ]}
         />
-        <h3>Proposals · {proposals.length}</h3>
-        {proposals.map((proposal, index) => (
-          <article key={index} className="card">
-            <Tags>
-              <Pill>P{proposal.priority}</Pill>
-              <Pill>{words(proposal.kind)}</Pill>
-              <Pill tone="good">skill · {proposal.suggested_skill}</Pill>
-            </Tags>
-            <h4>{proposal.title}</h4>
-            <p className="hint">{proposal.detail}</p>
-          </article>
-        ))}
-        {!proposals.length && (
-          <p className="hint">No deterministic proposals.</p>
-        )}
-        <h3>Semantic eval</h3>
+        <div className="subhead-row">
+          <DomainIcon name="eval" />
+          <h3>Semantic eval</h3>
+          <InfoTip
+            label="Semantic audit scope"
+            text="Evaluates top-level workspace projects after you review what will run."
+          />
+        </div>
         {review ? (
           <>
             <Tags>
@@ -207,7 +393,7 @@ export function openProject(c: Console, project: Api) {
             </pre>
           </>
         ) : (
-          <p className="hint">No cached semantic audit for this project.</p>
+          <span className="hint">No cached semantic audit.</span>
         )}
         <button
           type="button"
@@ -215,38 +401,155 @@ export function openProject(c: Console, project: Api) {
           disabled={nested}
           onClick={() => c.plan("project.evaluate", { project: project.name })}
         >
-          Run Semantic Audit (Plan → Confirm)
+          <DomainIcon name="eval" />
+          Run semantic audit
         </button>
-        {nested && (
-          <p className="hint">
-            The audit action accepts top-level workspace projects only.
-          </p>
-        )}
-        <h3>Dispatch worker</h3>
+        <h3>
+          <DomainIcon name="worker" className="inline-icon" />
+          Dispatch worker
+        </h3>
         <DispatchField c={c} project={project} />
-        <h3>Check from the CLI</h3>
-        <Command text="keel projects --json" />
+        <h3>Refresh this report</h3>
+        <RunAction
+          label="Check again"
+          source="projects"
+          command={projectsCommand}
+        />
       </>
     );
   });
 }
 
-function CopyInit() {
-  const [state, setState] = useState("Copy");
+function ProjectCard({ c, project }: { c: Console; project: Api }) {
+  const [details, setDetails] = useState(false);
+  const [reason, tone] = projectHealth(project);
+  const [label] = projectKinds[project.kind] ?? [project.kind];
+  const [leaf, group] = String(project.name).split("/").reverse();
+  const { system } = project.catalog ?? {};
+  const lifecycle = lifecycleOf(project);
+  const stack = uniqueStack(project.delivery);
+  const open = () => openProject(c, project);
   return (
-    <span className="command catalog-init">
-      <code>{CATALOG_INIT}</code>
-      <button
-        type="button"
-        aria-label={`Copy ${CATALOG_INIT}`}
-        onClick={async (event) => {
-          event.stopPropagation();
-          setState((await copyText(CATALOG_INIT)) ? "Copied" : "Select text");
-        }}
-      >
-        {state}
-      </button>
-    </span>
+    <article className={`proj edge-${tone}`} onClick={open}>
+      <StatusIcon tone={tone} />
+      <div className="proj-main">
+        <button
+          type="button"
+          className="proj-name"
+          onClick={(event) => {
+            event.stopPropagation();
+            open();
+          }}
+        >
+          <DomainIcon
+            name={project.kind === "context_hub" ? "hub" : "repo"}
+            className="inline-icon"
+          />
+          {group && <span className="hint">{group}/</span>}
+          {leaf}
+        </button>
+        <p className={`proj-reason ${tone === "good" ? "" : tone}`}>{reason}</p>
+      </div>
+      <MarkRow ids={stack} label={`Stack: ${stack.join(", ")}`} />
+      {/* Controls on the card act on their own; only the card opens the drawer. */}
+      <div className="proj-foot" onClick={(event) => event.stopPropagation()}>
+        <button
+          type="button"
+          className="proj-toggle"
+          aria-expanded={details}
+          aria-label={`Details for ${project.name}`}
+          onClick={() => setDetails(!details)}
+        >
+          Details
+        </button>
+        {!hasCatalog(project) && (
+          <button
+            type="button"
+            aria-label={`Create catalog entry for ${project.name}`}
+            onClick={() => startCatalogInit(c, project)}
+          >
+            <DomainIcon name="catalog" />
+            Create catalog entry
+          </button>
+        )}
+      </div>
+      {details && (
+        <div className="proj-details">
+          <GaugeRow
+            label="Health score"
+            value={`${project.health_score} of 100`}
+            gauge={{
+              ratio: project.health_score / 100,
+              tone: scoreTone(project.health_score),
+            }}
+          />
+          <Checks className="col" rows={stageRows(project.stage_0)} />
+          <Tags>
+            {project.kind !== "unlinked" && <Pill>{label}</Pill>}
+            {system && <Pill>{system}</Pill>}
+            {lifecycle !== "unspecified" && <Pill>{lifecycle}</Pill>}
+            {stack.map((name) => (
+              <Pill key={name}>{name}</Pill>
+            ))}
+            <BranchPills delivery={project.delivery} />
+          </Tags>
+        </div>
+      )}
+    </article>
+  );
+}
+
+/** Three folders, one with a health mark: what Keel looks for. */
+const FoldersSketch = () => (
+  <svg className="folders-sketch" viewBox="0 0 264 72" aria-hidden="true">
+    {[8, 96, 184].map((x) => (
+      <path
+        key={x}
+        className={x === 96 ? "is-found" : undefined}
+        d={`M${x} 22a6 6 0 0 1 6-6h18l7 8h27a6 6 0 0 1 6 6v24a6 6 0 0 1-6 6h-52a6 6 0 0 1-6-6z`}
+      />
+    ))}
+    <path className="sketch-accent" d="M121 43L127 49L138 37" />
+  </svg>
+);
+
+// The server audits this folder unless its report names another one.
+const DEFAULT_WORKSPACE = "~/workspace";
+
+function NoProjects({ c }: { c: Console }) {
+  const report = c.e.projects;
+  if (!report && (c.e.probing || c.e.overviewChecking))
+    return <p className="empty">Looking for projects…</p>;
+  const folder = String(report?.workspace_root ?? DEFAULT_WORKSPACE).replace(
+    /^\/(Users|home)\/[^/]+(?=\/|$)/,
+    "~",
+  );
+  const scoped = Boolean(c.factory && report?.projects?.length);
+  return (
+    <div className="roster-empty bench-empty">
+      <FoldersSketch />
+      <h3>
+        {scoped
+          ? "No projects in this factory"
+          : `No projects found in ${folder}`}
+      </h3>
+      <p>
+        Projects shows which repos are ready for agents and what each one needs
+        next.
+      </p>
+      <p>
+        {scoped
+          ? "None of the repos this factory lists are in the workspace folder."
+          : report
+            ? "Keel looks for Git repositories in that folder and one level below it. Clone one there, then look again."
+            : "Keel could not read that folder. Create it, clone a Git repository into it, then look again."}
+      </p>
+      <RunAction
+        label="Look again"
+        source="projects"
+        command={projectsCommand}
+      />
+    </div>
   );
 }
 
@@ -257,16 +560,28 @@ export function scopedProjects(c: Console): Api[] {
     ...(scope?.repos ?? []).map(repoPath),
     scope?.context_hub,
   ].filter(Boolean);
-  return (c.e.projects?.projects ?? []).filter(
-    (project: Api) =>
+  return (c.e.projects?.projects ?? []).filter((project: Api) => {
+    const pathStr = String(project.path ?? "");
+    const nameStr = String(project.name ?? "");
+    if (
+      project.kind !== "context_hub" &&
+      (/(^|\/)(keel-workers|\.treehouse|\.no-mistakes\/worktrees)(\/|$)/.test(
+        pathStr,
+      ) ||
+        /(^|\/)(keel-workers|wt-[^/]+)$/.test(nameStr))
+    ) {
+      return false;
+    }
+    return (
       !scope ||
       paths.some(
         (path) =>
           project.path === path ||
-          String(project.path).endsWith(`/${path.replace(/^\.\//, "")}`) ||
+          pathStr.endsWith(`/${path.replace(/^\.\//, "")}`) ||
           project.name === path,
-      ),
-  );
+      )
+    );
+  });
 }
 
 export function ProjectsView() {
@@ -282,6 +597,9 @@ export function ProjectsView() {
     (filter === "attention"
       ? needsAttention(project)
       : project.kind === filter);
+  const inactiveCount = all.filter((project) =>
+    INACTIVE.includes(lifecycleOf(project)),
+  ).length;
   const lifecycles = [...new Set(all.map(lifecycleOf))].sort();
   const shown = all
     .filter(matches(kind))
@@ -289,8 +607,8 @@ export function ProjectsView() {
       (project) =>
         // Scratch and archived work stays off the bench until it is asked for.
         (inactive ||
-          ["scratch", "archived"].includes(lifecycle) ||
-          !["scratch", "archived"].includes(lifecycleOf(project))) &&
+          INACTIVE.includes(lifecycle) ||
+          !INACTIVE.includes(lifecycleOf(project))) &&
         (lifecycle === "all" || lifecycleOf(project) === lifecycle),
     )
     .filter(
@@ -314,122 +632,80 @@ export function ProjectsView() {
     >
       <article className="sheet" aria-labelledby="bench-title">
         <header className="sheet-head">
-          <h2 id="bench-title">Workshop bench</h2>
-          <div className="chips" role="group" aria-label="Filter projects">
-            {FILTERS.map(([value, label]) => (
-              <button
-                key={value}
-                type="button"
-                aria-pressed={kind === value}
-                onClick={() => setKind(value)}
+          <span className="title-with-tip">
+            <h2 id="bench-title">Projects</h2>
+            <InfoTip
+              label="About projects"
+              text="The workshop bench: every repo in your workspace, how ready it is for agents, and what to fix first."
+            />
+          </span>
+          {all.length > 0 && (
+            <>
+              <ChipGroup role="group" aria-label="Filter projects">
+                {FILTERS.map(([value, label]) => {
+                  const count = all.filter(matches(value)).length;
+                  return (
+                    (count > 0 || kind === value) && (
+                      <button
+                        key={value}
+                        type="button"
+                        aria-pressed={kind === value}
+                        onClick={() => setKind(value)}
+                      >
+                        {label} · {count}
+                      </button>
+                    )
+                  );
+                })}
+              </ChipGroup>
+              <select
+                aria-label="Lifecycle"
+                value={lifecycle}
+                onChange={(event) => setLifecycle(event.target.value)}
               >
-                {label} · {all.filter(matches(value)).length}
-              </button>
-            ))}
-          </div>
-          <select
-            aria-label="Lifecycle"
-            value={lifecycle}
-            onChange={(event) => setLifecycle(event.target.value)}
-          >
-            <option value="all">All lifecycles</option>
-            {lifecycles.map((value) => (
-              <option key={value}>{value}</option>
-            ))}
-          </select>
-          <button
-            type="button"
-            aria-pressed={inactive}
-            onClick={() => setInactive(!inactive)}
-          >
-            Show scratch and archived
-          </button>
-          <label className="sr-only" htmlFor="bench-search">
-            Filter projects
-          </label>
-          <input
-            id="bench-search"
-            type="search"
-            placeholder="Filter projects"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-          />
-          <p className="hint mono" role="status">
-            {c.e.projects
-              ? `${shown.length} of ${plural(all.length, "repo")} · ${plural(c.e.projects.hubs ?? 0, "context hub")}`
-              : c.e.probing
-                ? "Auditing workspace…"
-                : "No workspace audit"}
-          </p>
+                <option value="all">All lifecycles</option>
+                {lifecycles.map((value) => (
+                  <option key={value}>{value}</option>
+                ))}
+              </select>
+              {inactiveCount > 0 && (
+                <button
+                  type="button"
+                  aria-pressed={inactive}
+                  onClick={() => setInactive(!inactive)}
+                >
+                  Show scratch and archived
+                </button>
+              )}
+              <label className="sr-only" htmlFor="bench-search">
+                Filter projects
+              </label>
+              <input
+                id="bench-search"
+                type="search"
+                placeholder="Filter projects"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+              />
+              <span className="hint" role="status">
+                {shown.length === all.length
+                  ? plural(all.length, "project")
+                  : `${shown.length} of ${plural(all.length, "project")}`}
+              </span>
+            </>
+          )}
         </header>
         <div className="bench scroll">
-          {shown.map((project) => {
-            const [label, tone] = projectKinds[project.kind] ?? [
-              project.kind,
-              "",
-            ];
-            const [leaf, group] = String(project.name).split("/").reverse();
-            const { system } = project.catalog ?? {};
-            const [coverage, coverageTone] = catalogCoverage(project);
-            const open = () => openProject(c, project);
-            return (
-              <article
-                key={project.path ?? project.name}
-                className={`proj edge-${scoreTone(project.health_score)}`}
-                onClick={open}
-              >
-                <span className="row-top">
-                  <button
-                    type="button"
-                    className="proj-name"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      open();
-                    }}
-                  >
-                    {group && <span className="hint">{group}/</span>}
-                    {leaf}
-                  </button>
-                  <Tags>
-                    <Pill tone={tone}>{label}</Pill>
-                    {system && <Pill>{system}</Pill>}
-                    {lifecycleOf(project) !== "unspecified" && (
-                      <Pill>{lifecycleOf(project)}</Pill>
-                    )}
-                  </Tags>
-                </span>
-                <GaugeRow
-                  label="Health"
-                  value={`${project.health_score} / 100`}
-                  gauge={{
-                    ratio: project.health_score / 100,
-                    tone: scoreTone(project.health_score),
-                  }}
-                />
-                <Tags>
-                  {(project.delivery.stack ?? []).map((stack: string) => (
-                    <Pill key={stack}>{stack}</Pill>
-                  ))}
-                  <BranchPills delivery={project.delivery} />
-                </Tags>
-                <Checks className="leds" rows={stageRows(project.stage_0)} />
-                <Tags className="coverage">
-                  {coverage !== label && (
-                    <Pill tone={coverageTone}>{coverage}</Pill>
-                  )}
-                  {coverage === "Unlinked" && <CopyInit />}
-                </Tags>
-              </article>
-            );
-          })}
-          {!shown.length && (
-            <p className="empty">
-              {c.e.projects
-                ? "No project matches this filter."
-                : c.e.probing
-                  ? "Auditing workspace…"
-                  : "Workspace audit unavailable."}
-            </p>
+          {shown.map((project) => (
+            <ProjectCard
+              key={project.path ?? project.name}
+              c={c}
+              project={project}
+            />
+          ))}
+          {!all.length && <NoProjects c={c} />}
+          {all.length > 0 && !shown.length && (
+            <p className="empty">No project matches this filter.</p>
           )}
         </div>
       </article>

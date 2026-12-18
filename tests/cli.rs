@@ -233,7 +233,11 @@ exec sh -c "$2"
         assert!(!success);
         assert_eq!(doctor["checks"][0]["id"], "fleet_config");
         assert_eq!(doctor["checks"][0]["outcome"], "fail");
-        assert_eq!(doctor["checks"].as_array().unwrap().len(), 1);
-        assert_eq!(doctor["host_checks"], serde_json::json!([]));
+        let checks = doctor["checks"].as_array().unwrap();
+        for id in ["git", "free_disk", "swap", "governor", "isolation_posture"] {
+            assert!(checks.iter().any(|check| check["id"] == id), "{doctor}");
+        }
+        assert_eq!(doctor["host_checks"].as_array().unwrap().len(), 1);
+        assert_eq!(doctor["host_checks"][0]["host"], "local");
     }
 }

@@ -11,80 +11,157 @@ pub enum ShellKind {
     Fish,
 }
 
-fn choices(command: &Command) -> Vec<String> {
-    let mut words = vec!["--help".to_owned(), "-h".to_owned()];
-    for arg in command.get_arguments().filter(|arg| !arg.is_hide_set()) {
-        words.extend(arg.get_long().map(|long| format!("--{long}")));
-        words.extend(arg.get_short().map(|short| format!("-{short}")));
+// Use a single public command tree for all three shells. A transition either
+// selects the canonical child (including via an alias) or consumes a value.
+#[derive(Default)]
+struct CompletionTree {
+    transitions: String,
+    candidates: String,
+}
+
+impl CompletionTree {
+    fn visit(&mut self, shell: ShellKind, node: &str, command: &Command) {
+        let mut choices = vec!["--help".to_owned(), "-h".to_owned()];
+        if command.get_version().is_some() {
+            choices.extend(["--version".into(), "-V".into()]);
+        }
+        for arg in command.get_arguments().filter(|arg| !arg.is_hide_set()) {
+            let longs = arg
+                .get_long()
+                .into_iter()
+                .chain(arg.get_visible_aliases().into_iter().flatten());
+            let shorts = arg
+                .get_short()
+                .into_iter()
+                .chain(arg.get_visible_short_aliases().into_iter().flatten());
+            for flag in longs
+                .map(|name| format!("--{name}"))
+                .chain(shorts.map(|name| format!("-{name}")))
+            {
+                if arg.get_action().takes_values() {
+                    self.transition(shell, node, &flag, None);
+                }
+                choices.push(flag);
+            }
+        }
+        for child in command.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+            let next = format!("{node}/{}", child.get_name());
+            for name in std::iter::once(child.get_name()).chain(child.get_visible_aliases()) {
+                self.transition(shell, node, name, Some(&next));
+                choices.push(name.to_owned());
+            }
+            self.visit(shell, &next, child);
+        }
+        choices.sort_unstable();
+        choices.dedup();
+        let words = choices.join(" ");
+        match shell {
+            ShellKind::Fish => {
+                let _ = writeln!(
+                    self.candidates,
+                    "    case '{node}'\n      printf '%s\\n' {words}"
+                );
+            }
+            _ => {
+                let _ = writeln!(self.candidates, "    '{node}') choices='{words}' ;;");
+            }
+        }
     }
-    words.extend(
-        command
-            .get_subcommands()
-            .filter(|sub| !sub.is_hide_set())
-            .map(|sub| sub.get_name().to_owned()),
-    );
-    words.sort_unstable();
-    words.dedup();
-    words
+
+    fn transition(&mut self, shell: ShellKind, node: &str, word: &str, next: Option<&str>) {
+        let (var, value) = next.map_or(("skip", "1"), |child| ("node", child));
+        match shell {
+            ShellKind::Fish => {
+                let _ = writeln!(
+                    self.transitions,
+                    "      case '{node}:{word}'\n        set {var} '{value}'"
+                );
+            }
+            _ => {
+                let _ = writeln!(
+                    self.transitions,
+                    "      '{node}:{word}') {var}='{value}' ;;"
+                );
+            }
+        }
+    }
 }
 
 pub fn render_completions(shell: ShellKind) -> String {
-    let command = crate::Cli::command();
-    let top = choices(&command).join(" ");
-    let mut script = String::new();
-    match shell {
-        ShellKind::Bash => {
-            let _ = writeln!(
-                script,
-                "_keel_complete() {{\n  local word choices='{top}'\n  if (( COMP_CWORD > 1 )); then\n    case \"${{COMP_WORDS[1]}}\" in"
-            );
-        }
-        ShellKind::Zsh => {
-            let _ = writeln!(
-                script,
-                "#compdef keel\n_keel() {{\n  local choices='{top}'\n  if (( CURRENT > 2 )); then\n    case \"$words[2]\" in"
-            );
-        }
-        ShellKind::Fish => {
-            fish_choices(&mut script, "__fish_use_subcommand", choices(&command));
-        }
+    let mut tree = CompletionTree::default();
+    tree.visit(shell, "keel", &crate::Cli::command());
+    let CompletionTree {
+        transitions,
+        candidates,
+    } = tree;
+    if matches!(shell, ShellKind::Fish) {
+        return format!(
+            r#"function __keel_complete
+  set -l node keel
+  set -l skip 0
+  set -l tokens (commandline -opc)
+  for token in $tokens[2..-1]
+    if test "$token" = --
+      return
+    end
+    if test $skip = 1
+      set skip 0
+      continue
+    end
+    switch "$node:$token"
+{transitions}    end
+  end
+  test $skip = 0; or return
+  switch "$node"
+{candidates}  end
+end
+complete -c keel -f -a '(__keel_complete)'
+"#
+        );
     }
-    for sub in command.get_subcommands().filter(|sub| !sub.is_hide_set()) {
-        let name = sub.get_name();
-        let options = choices(sub).join(" ");
-        match shell {
-            ShellKind::Bash | ShellKind::Zsh => {
-                let _ = writeln!(script, "      {name}) choices='{options}' ;;");
-            }
-            ShellKind::Fish => {
-                let condition = format!("__fish_seen_subcommand_from {name}");
-                fish_choices(&mut script, &condition, choices(sub));
-            }
-        }
-    }
-    match shell {
-        ShellKind::Bash => script.push_str(
-            "    esac\n  fi\n  COMPREPLY=()\n  while IFS= read -r word; do COMPREPLY+=(\"$word\"); done < <(compgen -W \"$choices\" -- \"${COMP_WORDS[COMP_CWORD]}\")\n}\ncomplete -F _keel_complete keel\n",
-        ),
-        ShellKind::Zsh => script.push_str(
-            "    esac\n  fi\n  compadd -- ${=choices}\n}\nif [[ $zsh_eval_context == *:file ]]; then\n  compdef _keel keel\nelse\n  _keel \"$@\"\nfi\n",
-        ),
-        ShellKind::Fish => {}
-    }
-    script
-}
 
-fn fish_choices(script: &mut String, condition: &str, choices: Vec<String>) {
-    for word in choices {
-        let (kind, value) = if let Some(flag) = word.strip_prefix("--") {
-            ("-l", flag)
-        } else if let Some(flag) = word.strip_prefix('-') {
-            ("-s", flag)
-        } else {
-            ("-a", word.as_str())
-        };
-        let _ = writeln!(script, "complete -c keel -n '{condition}' {kind} {value}");
-    }
+    let (start, finish) = if matches!(shell, ShellKind::Bash) {
+        (
+            r#"_keel_complete() {
+  COMPREPLY=()
+  local i node=keel skip=0 token choices
+  for ((i=1; i<COMP_CWORD; i++)); do
+    token="${COMP_WORDS[i]}"
+"#,
+            r#"  while IFS= read -r token; do COMPREPLY+=("$token"); done < <(compgen -W "$choices" -- "${COMP_WORDS[COMP_CWORD]}")
+}
+complete -F _keel_complete keel
+"#,
+        )
+    } else {
+        (
+            r#"#compdef keel
+_keel() {
+  local i node=keel skip=0 token choices
+  for ((i=2; i<CURRENT; i++)); do
+    token="$words[i]"
+"#,
+            r#"  compadd -- ${=choices}
+}
+if [[ $ZSH_EVAL_CONTEXT == *:file ]]; then
+  compdef _keel keel
+else
+  _keel "$@"
+fi
+"#,
+        )
+    };
+    format!(
+        r#"{start}    [[ "$token" == -- ]] && return 0
+    if (( skip )); then skip=0; continue; fi
+    case "$node:$token" in
+{transitions}    esac
+  done
+  (( skip )) && return 0
+  case "$node" in
+{candidates}  esac
+{finish}"#
+    )
 }
 
 #[cfg_attr(

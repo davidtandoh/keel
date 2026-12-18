@@ -10,15 +10,20 @@ use serde_json::{Value, json};
 
 use crate::{process::Target, schema};
 
+// Existing installations and component lockfiles can still use this binary name.
+pub const LEGACY_PROGRAM: &str = "grok-bot";
 const PROBE_SECONDS: u64 = 4;
 const PROBE: &str = r#"
 import datetime, itertools, json, os, pathlib, sqlite3, subprocess, sys
 home = pathlib.Path(os.environ.get('KEEL_TEST_HOME') or os.environ['HOME'])
-root = home / '.local/state/firstmate-grokbot-relay'
 def safe(path):
     for part in (path, *path.parents):
         if part.is_symlink(): raise ValueError('refusing symlink')
+root = home / '.local/state/external-relay'
 safe(root)
+if not root.exists():
+    root = home / '.local/state/firstmate-grokbot-relay'
+    safe(root)
 live = False
 try:
     proc = subprocess.Popen(['ps','-axo','pid=,comm=,args='], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -29,7 +34,7 @@ try:
         parts = line.split(maxsplit=2)
         if len(parts) < 3 or parts[0] == str(os.getpid()).encode(): continue
         comm, args = parts[1], parts[2]
-        if b'grokbot-relay' in comm or (b' -c ' not in args and any(token == b'relay.py' or token.endswith(b'/relay.py') for token in args.split())):
+        if comm.endswith(b'external-relay') or b'grokbot-relay' in comm or (b' -c ' not in args and any(token == b'relay.py' or token.endswith(b'/relay.py') for token in args.split())):
             live = True; break
 except (OSError, subprocess.TimeoutExpired): pass
 counts = {'pending':0,'delivered':0,'failed':0}; last = None; db_found = False
@@ -106,9 +111,7 @@ pub fn status(fleet: Option<&schema::Fleet>) -> Value {
     let declaration = fleet.and_then(|fleet| fleet.front_door.as_ref());
     let configured = declaration.is_some();
     let enabled = declaration.is_some_and(|door| door.enabled);
-    let adapter = declaration.map(|door| match door.adapter {
-        schema::FrontDoorAdapter::GrokBot => "grok-bot",
-    });
+    let adapter = declaration.map(|door| &door.adapter);
     let host = fleet.and_then(|fleet| {
         fleet
             .topology

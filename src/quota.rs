@@ -22,7 +22,7 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 // Bound CLI fallback so the quota read stays interactive.
-const TIMEOUT_SECONDS: u64 = 4;
+const TIMEOUT_SECONDS: u64 = 7;
 // Keep the live Kiro refresh within the interactive quota probe budget.
 const KIRO_TIMEOUT_SECONDS: u64 = 3;
 // Providers run concurrently. Leave time for credential reads in the UI probe budget.
@@ -309,14 +309,35 @@ fn merge_provider(summary: &mut Summary, row: Provider) {
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "exported for Wave 2A UI normalization")
+)]
+pub fn provider_display_name(provider: &str) -> &str {
+    match provider {
+        "agy" => "Antigravity",
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "cursor" => "Cursor",
+        "kiro" => "Kiro",
+        other => other,
+    }
+}
+
 fn probe(program: &OsStr) -> Summary {
+    probe_with_refresh(
+        program,
+        program == QUOTA_AXI && std::env::var_os("KEEL_TEST_HOME").is_none(),
+    )
+}
+
+fn probe_with_refresh(program: &OsStr, allow_provider_refresh: bool) -> Summary {
     let mut command = Command::new(program);
     command
         .args(["--json", "--no-credential-refresh"])
-        // Keep cache and transient helper writes disabled while leaving the
-        // operator's credential and configuration paths available for reads.
+        // Keep cache writes disabled on the cold pass while leaving TMPDIR
+        // and the operator's credential/configuration paths intact.
         .env("XDG_CACHE_HOME", "/dev/null")
-        .env("TMPDIR", "/dev/null")
         .env_remove("QUOTA_AXI_MAX_AGE");
     let output = crate::process::bounded_output_status(&mut command, TIMEOUT_SECONDS);
     let Some(mut result) = output.ok().and_then(probe_report) else {
@@ -334,7 +355,6 @@ fn probe(program: &OsStr) -> Summary {
         let mut retry = Command::new(program);
         retry
             .args(["--json", "--no-credential-refresh"])
-            .env("TMPDIR", "/dev/null")
             .env_remove("QUOTA_AXI_MAX_AGE");
         if let Some(retry) = crate::process::bounded_output_status(&mut retry, TIMEOUT_SECONDS)
             .ok()
@@ -345,8 +365,7 @@ fn probe(program: &OsStr) -> Summary {
             }
         }
     }
-    if program == QUOTA_AXI
-        && std::env::var_os("KEEL_TEST_HOME").is_none()
+    if allow_provider_refresh
         && result
             .providers
             .iter()
@@ -363,6 +382,27 @@ fn probe(program: &OsStr) -> Summary {
                     .providers
                     .into_iter()
                     .find(|row| row.provider == "kiro" && has_evidence(row.status))
+            })
+        {
+            merge_provider(&mut result, row);
+        }
+    }
+    if allow_provider_refresh
+        && result
+            .providers
+            .iter()
+            .any(|row| row.provider == "agy" && row.windows.is_empty())
+    {
+        let mut refresh = Command::new(program);
+        refresh.args(["--provider", "agy", "--json"]);
+        refresh.env_remove("QUOTA_AXI_MAX_AGE");
+        if let Some(row) = crate::process::bounded_output_status(&mut refresh, TIMEOUT_SECONDS)
+            .ok()
+            .and_then(probe_report)
+            .and_then(|summary| {
+                summary.providers.into_iter().find(|row| {
+                    row.provider == "agy" && (has_evidence(row.status) || !row.windows.is_empty())
+                })
             })
         {
             merge_provider(&mut result, row);
@@ -975,5 +1015,57 @@ mod tests {
             credits: None,
         };
         assert_eq!(window_evidence(&row), (None, 1));
+    }
+
+    #[test]
+    fn probe_does_not_poison_tmpdir_and_parses_agy_windows_via_provider_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        assert_eq!(TIMEOUT_SECONDS, 7);
+        assert_eq!(provider_display_name("agy"), "Antigravity");
+        assert_eq!(provider_display_name("cursor"), "Cursor");
+
+        let dir = std::env::temp_dir().join(format!(
+            "keel-quota-unit-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp_log = dir.join("tmpdir.log");
+        let script = dir.join("quota-axi");
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"${{TMPDIR:-unset}}\" >> {}\nif [ \"${{TMPDIR:-}}\" = \"/dev/null\" ]; then exit 2; fi\ncase \"$*\" in\n  *\"--provider agy\"*)\n    printf '%s\\n' '{{\"providers\":[{{\"provider\":\"agy\",\"status\":\"ok\",\"windows\":[{{\"id\":\"gemini_5h\",\"percentRemaining\":82}},{{\"id\":\"gemini_weekly\",\"percentRemaining\":64}},{{\"id\":\"claude_gpt_5h\",\"percentRemaining\":91}},{{\"id\":\"claude_gpt_weekly\",\"percentRemaining\":55}}]}}]}}'\n    ;;\n  *)\n    printf '%s\\n' '{{\"providers\":[{{\"provider\":\"agy\",\"status\":\"ok\",\"windows\":[{{\"id\":\"model_placeholder_1\",\"percentRemaining\":100}}]}}]}}'\n    ;;\nesac\n",
+            tmp_log.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let summary = probe_with_refresh(script.as_os_str(), true);
+        let logged = std::fs::read_to_string(&tmp_log).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(!logged.lines().any(|line| line == "/dev/null"), "{logged}");
+        assert_eq!(summary.status, "ok");
+        assert_eq!(summary.providers.len(), 1);
+        let agy = &summary.providers[0];
+        assert_eq!(agy.provider, "agy");
+        assert_eq!(agy.status, "ok");
+        assert_eq!(agy.remaining_percent, Some(55));
+        let ids: Vec<(&str, u8)> = agy
+            .windows
+            .iter()
+            .map(|w| (w.id, w.remaining_percent))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("gemini_5h", 82),
+                ("gemini_weekly", 64),
+                ("claude_gpt_5h", 91),
+                ("claude_gpt_weekly", 55),
+            ]
+        );
     }
 }

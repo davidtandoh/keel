@@ -1,11 +1,12 @@
 # 07 · Isolated method experiments
 
-Status — approved for offline planning only. On 2026-12-12 the owner chose
-“Approve offline planning only”. Run, report, adapters and pilots are proposals.
-The approval does not allow running any experiment.
+Status — Implemented
+
+Only the offline planner shipped under ADR-0008. On 2026-12-12 the owner chose
+“Approve offline planning only”. [Spec 41](41-paired-ablation-and-benchmark-runner.md)
+covers the separate runner. This approval does not authorize experiments.
 The [current inspector](../method-impact.md) reads operator-supplied results.
-ADR-0008 explains the
-boundary. This extends [spec 06](06-skill-evidence-and-public-release.md).
+This extends [spec 06](06-skill-evidence-and-public-release.md).
 
 ## Question
 

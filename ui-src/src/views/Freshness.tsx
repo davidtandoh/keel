@@ -93,7 +93,7 @@ export function Freshness({
     <div className="sheet freshness">
       <header className="sheet-head">
         <button type="button" onClick={onClose}>
-          ← Live workers
+          ← Machines
         </button>
         <h2>Fleet freshness</h2>
         <span className="hint">All workers · Recorded checks only</span>
@@ -215,7 +215,10 @@ export function Freshness({
               <span className="hint">
                 Inspect the selected checkout locally before syncing.
               </span>
-              <Command text="git status --short --branch" />
+              <details>
+                <summary>Show command</summary>
+                <Command text="git status --short --branch" />
+              </details>
             </div>
           </>
         )}

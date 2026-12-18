@@ -16,8 +16,13 @@ export excludes `target/`, `node_modules/` and Git metadata.
 The full checkout keeps the links to decision records in the roadmap tables
 for its records checker. The exporter clears those cells in the copy and
 runs `./scripts/verify-public-ready.sh --standalone`. Every relative Markdown
-link must stay inside the exported tree. The destination receives the copy
-after all checks pass.
+link must stay inside the exported tree.
+
+Both export modes include the tracked [install skill](../SKILL.md) at the
+repository root. The gate rejects a missing, linked or empty `SKILL.md`.
+The destination receives the copy after all checks pass. Export does not
+publish it. After publication, check that the raw skill URL in the
+[quick start](../README.md) serves the exported file.
 
 Review the exported contents for private data and check that the
 [MIT license](../LICENSE) and required third-party notices are present.

@@ -1,5 +1,7 @@
 # 12 · Knowledge-base proposal status
 
+Status — Implemented
+
 The owner requested this read-only view under ADR-0013.
 Show the result of the last PAK check in Method JSON, the terminal and
 Studio. Do not require a fleet file, Firstmate or an installed KB.

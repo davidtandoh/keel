@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
@@ -7,8 +7,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-
-use crate::schema::valid_ssh;
 
 // Give waitpid time to reap a probe after terminating its process group.
 pub(crate) const REAP_GRACE: Duration = Duration::from_secs(1);
@@ -108,40 +106,7 @@ impl<'a> Target<'a> {
                 command.args(&argv[1..]).env("LC_ALL", "C");
                 command
             }
-            Some(identity) => {
-                ensure!(valid_ssh(identity), "invalid SSH destination");
-                let mut command = Command::new("ssh");
-                command
-                    .args([
-                        "-o",
-                        "BatchMode=yes",
-                        "-o",
-                        "ConnectTimeout=5",
-                        "-o",
-                        "StrictHostKeyChecking=yes",
-                        "-o",
-                        "UpdateHostKeys=no",
-                        "-o",
-                        "ControlPath=none",
-                        "-o",
-                        "PermitLocalCommand=no",
-                        "-o",
-                        "ClearAllForwardings=yes",
-                        "-o",
-                        "ForwardAgent=no",
-                        "-o",
-                        "ProxyCommand=none",
-                        "-o",
-                        "ProxyJump=none",
-                        "-o",
-                        "RemoteCommand=none",
-                        "-T",
-                        "--",
-                        identity,
-                    ])
-                    .arg(remote_command(argv));
-                command
-            }
+            Some(identity) => keel::ssh::ssh_command(identity, 5, &remote_command(argv))?,
         };
         Ok(command)
     }
@@ -228,6 +193,62 @@ pub fn bounded_output_with_diagnostic(
     seconds: u64,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     capture_output(command, Stdio::null(), seconds, true)
+}
+
+pub fn bounded_output_with_stderr(
+    command: &mut Command,
+    seconds: u64,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    capture_output(command, Stdio::null(), seconds, true)
+}
+
+pub fn bounded_output_with_stdin_bytes(
+    command: &mut Command,
+    input: &[u8],
+    seconds: u64,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .context("start probe command")?;
+    let pid = child.id();
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let stdout = child.stdout.take().context("probe stdout handle missing")?;
+    let out_rx = read_pipe(stdout);
+    let err_rx = child.stderr.take().map(read_pipe);
+    let stdin = child.stdin.take();
+    let (exit_tx, exit_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = exit_tx.send(child.wait());
+    });
+    if let Some(mut stdin) = stdin {
+        let input = input.to_vec();
+        thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+    }
+    let result = (|| {
+        let (status, output) = wait_for_probe(deadline, seconds, &out_rx, &exit_rx)?;
+        let diagnostic = match err_rx {
+            Some(rx) => rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .context("wait for probe stderr")??,
+            None => Vec::new(),
+        };
+        ensure!(diagnostic.len() <= MAX_OUTPUT, "probe stderr exceeds 4 MiB");
+        Ok((status, output, diagnostic))
+    })();
+    match result {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            let _ = keel::job_wait::signal_group(pid, "-KILL");
+            let _ = exit_rx.recv_timeout(REAP_GRACE);
+            Err(error)
+        }
+    }
 }
 
 fn capture_output(
@@ -334,5 +355,16 @@ mod tests {
         let command = remote_command(&["printf", "%s", hostile_as_data]);
         let output = Target::local().shell(&command, &[], 3).unwrap();
         assert_eq!(output, hostile_as_data.as_bytes());
+    }
+
+    #[test]
+    fn bounded_output_with_stdin_bytes_honors_timeout_when_child_stalls() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 5"]);
+        let payload = vec![b'x'; 256 * 1024];
+        let started = Instant::now();
+        let err = bounded_output_with_stdin_bytes(&mut command, &payload, 1).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(err.to_string().contains("timed out"), "{err:#}");
     }
 }

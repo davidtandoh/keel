@@ -1,0 +1,266 @@
+/* Workers. Pipeline, activity strip and live table. */
+.view-workers {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  align-content: start;
+}
+.view-workers:has(.pipeline-sheet),
+.view-workers:has(.tl-strip) {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.view-workers:has(.pipeline-sheet):has(.tl-strip) {
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
+.view-workers .tl-strip {
+  max-height: clamp(8.5rem, 26vh, 14rem);
+  overflow: hidden;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.view-workers .tl-lanes {
+  overflow-y: auto;
+  min-height: 0;
+}
+.view-workers > .sheet:not(.pipeline-sheet) {
+  display: flex;
+  flex-direction: column;
+  align-self: start;
+  min-height: 7.5rem;
+  max-height: 100%;
+}
+.view-workers .sheet-head {
+  flex: none;
+  padding: 10px 12px;
+}
+.view-workers .sheet-head :is(button, .pill),
+.worker-table :is(th, button, .pill) {
+  font: 500 12px/16px var(--sans);
+}
+.worker-table {
+  width: 100%;
+  border-collapse: collapse;
+  font: 400 13px/18px var(--sans);
+}
+.worker-table :is(th, td) {
+  padding: 10px 12px;
+  text-align: start;
+  vertical-align: middle;
+}
+.worker-table th {
+  position: sticky;
+  top: 0;
+  background: var(--card);
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+.worker-table td {
+  border-top: 1px solid var(--hair);
+}
+.worker-table :is(td:nth-child(2), td:nth-child(3)) {
+  min-width: 10rem;
+  overflow-wrap: anywhere;
+}
+.worker-table :is(th, td):is(:first-child, :nth-child(4), :last-child) {
+  width: 1%;
+  white-space: nowrap;
+}
+.worker-table .tags {
+  flex-wrap: nowrap;
+}
+.worker-table .worker-agent {
+  padding: 0;
+  border: 0;
+  font: 500 13px/18px var(--sans);
+  overflow-wrap: anywhere;
+}
+.worker-agent span:last-child {
+  color: var(--ink-muted);
+  font: 400 12px/16px var(--sans);
+}
+.worker-table .worker-agent:hover {
+  background: none;
+  color: var(--accent);
+}
+.worker-table .worker-agent:focus-visible {
+  outline-offset: 3px;
+}
+.worker-table tbody tr:hover {
+  background: var(--raised);
+}
+
+/* Empty roster: sample agent cards, one sentence and one action. */
+.agent-cards {
+  width: min(100%, 360px);
+  margin-bottom: 6px;
+}
+.agent-card {
+  fill: var(--raised);
+  stroke: var(--rule);
+}
+.agent-cards .good .agent-card {
+  fill: var(--card);
+  stroke: color-mix(in srgb, var(--status-good) 45%, var(--rule));
+}
+.agent-dot {
+  fill: var(--ink-muted);
+}
+.agent-cards .good .agent-dot {
+  fill: var(--status-good);
+}
+.agent-cards .warn .agent-dot {
+  fill: var(--status-warn);
+}
+.agent-name {
+  fill: color-mix(in srgb, var(--ink) 45%, var(--card));
+}
+.agent-line {
+  fill: color-mix(in srgb, var(--ink) 16%, var(--card));
+}
+.roster-empty .run-action {
+  justify-items: center;
+  margin-top: 10px;
+  width: min(100%, 22rem);
+}
+.roster-empty .run-action details {
+  width: 100%;
+}
+.roster-empty summary {
+  margin-inline: auto;
+}
+
+/* Start a worker form, shown in the inspector drawer. */
+.start-worker {
+  display: grid;
+  gap: 14px;
+}
+.start-worker label {
+  display: grid;
+}
+.start-worker .start-label {
+  display: block;
+  margin-bottom: 5px;
+  color: var(--ink-soft);
+  font: 500 12px/16px var(--sans);
+}
+.start-worker :is(input, textarea) {
+  width: 100%;
+  min-height: 2.2rem;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--rule);
+  background: var(--card);
+  font: 400 13px/18px var(--sans);
+}
+.start-worker textarea {
+  resize: vertical;
+}
+
+/* Milestones: one row each, with the current stage highlighted. */
+.pipeline-sheet {
+  grid-template-rows: auto auto;
+}
+.pipeline-none {
+  color: var(--ink-muted);
+  font: 400 13px/18px var(--sans);
+}
+.ms-scroll {
+  max-height: 30vh;
+  padding: 10px 14px 12px;
+}
+.ms-row {
+  display: grid;
+  grid-template-columns: minmax(7rem, 14rem) minmax(26rem, 1fr) 9.5rem;
+  align-items: center;
+  gap: 4px 16px;
+}
+.ms-list {
+  padding: 0;
+  list-style: none;
+}
+.ms-list .ms-row {
+  min-height: 34px;
+  border-top: 1px solid var(--hair);
+}
+.ms-track {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 4px;
+}
+.ms-track > span {
+  height: 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink) 10%, var(--card));
+}
+.ms-track > .is-done {
+  background: color-mix(in srgb, var(--ink) 38%, var(--card));
+}
+.ms-track.good > .is-current {
+  background: var(--status-good);
+}
+.ms-track.warn > .is-current {
+  background: var(--status-warn);
+}
+.ms-stages button,
+.ms-name {
+  min-height: 1.6rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  overflow: hidden;
+  text-align: start;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ms-stages button {
+  color: var(--ink-muted);
+  font: 500 12px/16px var(--sans);
+}
+.ms-name {
+  font: 500 13px/18px var(--sans);
+}
+.ms-state {
+  color: var(--ink-muted);
+  font: 500 12px/16px var(--sans);
+}
+.ms-state.good {
+  color: var(--status-good);
+}
+.ms-state.warn {
+  color: var(--status-warn);
+}
+
+/* Workers: the whole row is a watch trigger. */
+.worker-table .worker-row {
+  cursor: pointer;
+}
+.worker-table .worker-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.worker-table .worker-row.watching {
+  background: var(--accent-tint);
+}
+.worker-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.status-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ink-muted);
+}
+.status-dot.good {
+  background: var(--status-good);
+}
+.status-dot.warn {
+  background: var(--status-warn);
+}
+.status-dot.bad {
+  background: var(--status-bad);
+}
+.worker-table button.watching {
+  border-color: var(--accent);
+  color: var(--accent);
+}

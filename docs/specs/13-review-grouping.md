@@ -1,5 +1,7 @@
 # 13 · Measure review grouping on synthetic findings
 
+Status — Implemented
+
 The owner requested a test with the existing API credential on 13 December
 2026. ADR-0014 limits this
 approval to the standalone study of duplicate review findings described below.

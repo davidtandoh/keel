@@ -70,6 +70,11 @@ def destination(text, start):
 
 
 def check(root, standalone):
+    if standalone:
+        skill = root / "SKILL.md"
+        if skill.is_symlink() or not skill.is_file() or not skill.stat().st_size:
+            print("Expected a nonempty SKILL.md at the export root", file=sys.stderr)
+            return 1
     files = 0
     failures = 0
     for path in sorted(root.rglob("*.md")):

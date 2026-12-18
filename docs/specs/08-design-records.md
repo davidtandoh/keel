@@ -1,7 +1,8 @@
 # 08 · Preserve the design before implementation
 
-Status — process requested by the owner. ADR-0009
-records the decision. The repository check belongs to the parent hub.
+Status — Implemented
+
+The parent hub enforces the record check requested by the owner under ADR-0009.
 
 ## Before the first implementation edit
 
@@ -15,9 +16,10 @@ records the decision. The repository check belongs to the parent hub.
 
 ## Local preflight
 
-From the infra root run `python3 scripts/check_keel_records.py --before 07`
-for the experiment runner. Replace 07 for another capability. An approved
-spec has an Approved or Accepted roadmap status and an Accepted ADR.
+Before a new implementation, run `python3 scripts/check_keel_records.py --before NN`
+from the infra root. Replace `NN` with the two-digit spec number. This check
+requires an Approved or Accepted roadmap status and an Accepted ADR.
+Implemented records describe existing work and do not approve new scope.
 Record the owner's approval reference before updating the roadmap. A
 passing check alone cannot grant approval. Existing fixes within scope
 can cite their records directly.

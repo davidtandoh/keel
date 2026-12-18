@@ -12,7 +12,8 @@ use crate::input::open_regular;
 use crate::probe::{System, probe_local};
 use crate::schema::{self, GIB, Resources};
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Profile {
     Laptop,
     Station,
@@ -30,15 +31,26 @@ impl Profile {
 }
 
 #[derive(Args)]
+#[command(
+    after_help = "Examples:\n  keel init                          Preview YAML without writing\n  keel init --write                  Create your user config\n  keel init --output ./fleet.yaml --apply"
+)]
 pub struct Options {
-    #[arg(long)]
+    /// Choose laptop, station or worker.
+    #[arg(long, hide_possible_values = true, default_value = "laptop")]
     profile: Profile,
+    /// Create the user config without overwriting it.
+    #[arg(long, conflicts_with_all = ["output", "apply", "force"])]
+    write: bool,
+    /// Select a separate file. Add --apply to write it.
     #[arg(long)]
     output: Option<PathBuf>,
+    /// Write the file selected by --output.
     #[arg(long, requires = "output")]
     apply: bool,
+    /// Replace an existing --output file when applying.
     #[arg(long, requires = "apply")]
     force: bool,
+    /// Include hardware, tools and YAML in a JSON receipt.
     #[arg(long)]
     pub json: bool,
 }
@@ -128,19 +140,110 @@ fn apply(path: &Path, force: bool, yaml: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn run(options: Options, out: &mut impl Write) -> Result<ExitCode> {
+fn validate_new_user_config_path() -> Result<PathBuf> {
+    let path = crate::user_config_path()?
+        .context("keel init --write requires an absolute XDG_CONFIG_HOME or HOME")?;
+    let parent = path.parent().context("missing config directory")?;
+    let uid = crate::config_uid()?;
+    for ancestor in parent.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(dir) => ensure!(
+                crate::trusted_config_directory(&dir, uid),
+                "untrusted config directory: {} ({}). Set XDG_CONFIG_HOME to an absolute, user-owned directory with mode 0700 and no symlink parents, or use `keel init --output ./fleet.yaml --apply`.",
+                ancestor.display(),
+                if dir.is_symlink() {
+                    "symlink"
+                } else {
+                    "check ownership and write permissions"
+                }
+            ),
+            Err(err) if err.kind() == ErrorKind::NotFound => (),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if fs::symlink_metadata(&path).is_ok() {
+        anyhow::bail!("fleet config already exists at {}", path.display());
+    }
+    Ok(path)
+}
+
+fn new_user_config() -> Result<PathBuf> {
+    let path = validate_new_user_config_path()?;
+    let parent = path.parent().context("missing config directory")?;
+    crate::managed_fs::create_private_directory(parent)?;
+    Ok(path)
+}
+
+#[cfg_attr(
+    not(feature = "ui"),
+    expect(dead_code, reason = "used by guarded Studio fleet.init action")
+)]
+pub(crate) fn preview_user_config(profile: Profile) -> Result<(PathBuf, Resources, String)> {
+    let path = validate_new_user_config_path()?;
     let system = probe_local(true)?;
-    let resources = planned_resources(&budgets(&system));
+    let limits = budgets(&system);
+    let resources = planned_resources(&limits);
+    let yaml = manifest(profile, &resources)?;
+    Ok((path, limits, yaml))
+}
+
+#[cfg_attr(
+    not(feature = "ui"),
+    expect(dead_code, reason = "used by guarded Studio fleet.init action")
+)]
+pub(crate) fn apply_user_config(expected_path: &Path, yaml: &str) -> Result<()> {
+    schema::parse(yaml)?;
+    let path = new_user_config()?;
+    ensure!(
+        path == expected_path,
+        "fleet config path changed since preview, replan"
+    );
+    write_new(&path, yaml)
+}
+
+pub fn run(mut options: Options, out: &mut impl Write) -> Result<ExitCode> {
+    let system = probe_local(options.json)?;
+    let limits = budgets(&system);
+    let resources = planned_resources(&limits);
     let yaml = manifest(options.profile, &resources)?;
+    if options.write {
+        options.output = Some(new_user_config()?);
+        options.apply = true;
+    }
     if options.apply {
         let path = options
             .output
             .as_deref()
             .context("--apply requires --output")?;
         apply(path, options.force, &yaml)?;
+        if !options.json {
+            let path = crate::terminal(&path.to_string_lossy());
+            writeln!(out, "Wrote {path}")?;
+            writeln!(
+                out,
+                "Profile   {}   Up to {} workers",
+                options.profile.fleet_shape().1,
+                limits.max_concurrent_workers
+            )?;
+            writeln!(
+                out,
+                "Limits    {}% RAM   {} MiB swap   {} GiB minimum free disk",
+                limits.max_ram_used_percent, limits.max_swap_mb, limits.min_free_disk_gb
+            )?;
+            if options.write {
+                writeln!(out, "Next      keel status")?;
+            } else {
+                writeln!(
+                    out,
+                    "Next      keel status --config {}",
+                    crate::process::shell_word(&path)
+                )?;
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
     }
-    if options.json || options.apply {
-        crate::json(
+    if options.json {
+        keel::json_value(
             out,
             &json!({
                 "applied": options.apply,

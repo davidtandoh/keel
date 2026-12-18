@@ -55,70 +55,28 @@ fn run_keel(args: &[&str], home: Option<&PathBuf>) -> (std::process::Output, Str
 }
 
 #[test]
-fn root_help_shows_aliases_day0_order_and_start_here_summary() {
+fn core_and_fleet_help_show_their_respective_aliases() {
     let (output, help) = run_keel(&["--help"], None);
-    assert!(
-        output.status.success(),
-        "keel --help failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    for needle in ["cleanup", "inbox", "skill-review", "Start here"] {
-        assert!(
-            help.contains(needle),
-            "expected `{needle}` in `keel --help`:\n{help}"
-        );
+    assert!(output.status.success());
+    assert!(help.contains("cleanup") && help.contains("housekeep"));
+    let (output, full) = run_keel(&["help-all"], None);
+    assert!(output.status.success());
+    for alias in ["inbox", "skill-review"] {
+        assert!(!help.contains(alias));
+        assert!(full.contains(alias));
     }
-
-    let commands_section = help
-        .split_once("Commands:\n")
-        .and_then(|(_, rest)| rest.split_once("\nOptions:"))
-        .expect("Commands section in `keel --help`")
-        .0;
-    let listed: Vec<&str> = commands_section
-        .lines()
-        .filter_map(|line| line.split_whitespace().next())
-        .collect();
-
-    let day0 = [
-        "init",
-        "governor",
-        #[cfg(feature = "ui")]
-        "ui",
-        "workers",
-        "doctor",
-        "housekeep",
-        "decisions",
-        "proposals",
-        "mcp",
-        "demo",
-    ];
-    let mut positions = Vec::with_capacity(day0.len());
-    for cmd in day0 {
-        let pos = listed
-            .iter()
-            .position(|item| *item == cmd)
-            .unwrap_or_else(|| panic!("missing Day-0 command `{cmd}` in `keel --help`"));
-        positions.push(pos);
-    }
-    assert!(
-        positions.windows(2).all(|w| w[0] < w[1]),
-        "Day-0 commands not in expected order: {listed:?}"
-    );
-    let last_day0 = *positions.last().unwrap();
-    let first_advanced = listed
-        .iter()
-        .position(|item| *item == "accounts")
-        .expect("missing `accounts` command");
-    assert!(
-        last_day0 < first_advanced,
-        "Day-0 commands should precede advanced commands: {listed:?}"
-    );
 }
 
 #[test]
 fn thin_aliases_help_exits_cleanly() {
-    for alias in ["cleanup", "inbox", "skill-review"] {
+    for alias in [
+        "cleanup",
+        "housekeep",
+        "inbox",
+        "skill-review",
+        "proposals",
+        "decisions",
+    ] {
         let (output, stdout) = run_keel(&[alias, "--help"], None);
         assert!(
             output.status.success(),

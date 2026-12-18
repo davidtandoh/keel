@@ -253,7 +253,7 @@ pub struct Options {
 enum Command {
     Hygiene(HygieneOptions),
     Dataset(DatasetOptions),
-    /// Preview or record findings from recent MLflow traces.
+    /// Preview or record findings from recent traces.
     IngestTraces(IngestTraceOptions),
     Ratchet {
         #[arg(long)]
@@ -283,9 +283,14 @@ struct IngestTraceOptions {
 
 #[derive(Args)]
 struct DatasetOptions {
+    /// Export only minimized frozen eval cases, including when the ledger is empty.
+    #[arg(long, conflicts_with_all = ["input","harness","holdout","min_turns"])]
+    frozen_findings: bool,
+    #[arg(long, requires = "frozen_findings")]
+    expected_sha256: Option<String>,
     #[arg(long)]
     input: Option<PathBuf>,
-    #[arg(long, value_parser = ["claude", "codex", "antigravity"])]
+    #[arg(long, value_parser = ["claude", "codex", "antigravity", "cursor", "kiro"])]
     harness: Option<String>,
     #[arg(long, default_value_t = 0.15)]
     holdout: f64,
@@ -824,6 +829,9 @@ pub fn run(options: Options, out: &mut impl Write) -> Result<()> {
         Some(Command::Eval { .. }) => return crate::json(out, &crate::ratchet::eval()?),
         None => {}
     }
+    if options.traces.is_none() && options.skills_dir.is_none() {
+        return crate::json(out, &crate::ratchet::eval()?);
+    }
     let traces = options
         .traces
         .as_deref()
@@ -920,13 +928,16 @@ fn run_ingest_traces(options: IngestTraceOptions, json: bool, out: &mut impl Wri
         crate::traces::list_traces(Some(&fleet), options.limit, options.project.as_deref());
     ensure!(
         traces["status"] == "ok",
-        "MLflow trace listing: {}",
+        "trace listing: {}",
         traces["status"].as_str().unwrap_or("unavailable")
     );
-    let rows = traces["traces"]
-        .as_array()
-        .context("missing MLflow trace list")?;
-    let report = crate::ratchet::ingest_traces(rows, options.apply)?;
+    let rows = traces["traces"].as_array().context("missing trace list")?;
+    let report = crate::ratchet::ingest_traces(
+        rows,
+        crate::traces::backend(Some(&fleet)),
+        options.apply,
+        None,
+    )?;
     if json || options.json || options.apply {
         return crate::json(out, &report);
     }
@@ -951,6 +962,8 @@ fn run_ingest_traces(options: IngestTraceOptions, json: bool, out: &mut impl Wri
 
 const DATASET_FILE_BYTES: usize = 1024 * 1024;
 const DATASET_FILES: usize = 64;
+const LOCAL_TRANSCRIPT_BYTES: usize = 64 * 1024;
+const LOCAL_TRANSCRIPT_ENTRIES: usize = 2048;
 const DATASET_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Serialize)]
@@ -1062,47 +1075,67 @@ fn transcript_content(value: &Value) -> Option<String> {
     }
 }
 
-fn dataset_line(value: &Value, fallback_id: &str) -> Result<Option<(String, DatasetMessage)>> {
-    let direct = value
-        .get("role")
-        .and_then(Value::as_str)
-        .zip(value.get("text").and_then(Value::as_str).map(str::to_owned));
+fn dataset_line(value: &Value) -> Result<Option<DatasetMessage>> {
     let message = value.get("message").or_else(|| value.get("payload"));
-    let nested = message.and_then(|message| {
-        message
-            .get("role")
-            .and_then(Value::as_str)
-            .zip(message.get("content").and_then(transcript_content))
-    });
-    let typed = value
-        .get("type")
-        .and_then(Value::as_str)
-        .and_then(|kind| matches!(kind, "user" | "assistant").then_some(kind))
-        .and_then(|role| {
-            message.and_then(|message| {
-                message
-                    .get("content")
-                    .and_then(transcript_content)
-                    .map(|text| (role, text))
-            })
+    let role = value["role"]
+        .as_str()
+        .or_else(|| message?["role"].as_str())
+        .or_else(|| {
+            value["type"]
+                .as_str()
+                .filter(|kind| matches!(*kind, "user" | "assistant"))
         });
-    let Some((role, text)) = direct.or(nested).or(typed) else {
+    let Some(role) = role else { return Ok(None) };
+    // Native logs also contain developer instructions and non-conversation events.
+    if !matches!(role, "user" | "assistant" | "system" | "tool") {
         return Ok(None);
+    }
+    let content = |row: &Value| {
+        row["text"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| transcript_content(&row["content"]))
     };
-    let session_id = value
-        .get("session_id")
-        .and_then(Value::as_str)
-        .or_else(|| value.get("sessionId").and_then(Value::as_str))
-        .unwrap_or(fallback_id);
-    ensure!(
-        !session_id.is_empty() && session_id.len() <= 256,
-        "invalid session ID"
-    );
-    reject_secrets(session_id)?;
-    Ok(Some((session_id.into(), dataset_message(role, &text)?)))
+    content(value)
+        .or_else(|| message.and_then(content))
+        .map(|text| dataset_message(role, &text))
+        .transpose()
 }
 
-fn dataset_input(path: &Path) -> Result<BTreeMap<String, Vec<DatasetMessage>>> {
+fn dataset_row(
+    sessions: &mut BTreeMap<String, Vec<DatasetMessage>>,
+    value: &Value,
+    fallback: &str,
+    harness: Option<&str>,
+) -> Result<()> {
+    let matches = |row: &Value| {
+        harness.is_none_or(|selected| row["harness"].as_str().is_none_or(|name| name == selected))
+    };
+    if !matches(value) {
+        return Ok(());
+    }
+    let id = value["session_id"]
+        .as_str()
+        .or_else(|| value["sessionId"].as_str())
+        .unwrap_or(fallback);
+    let turns = value["messages"]
+        .as_array()
+        .or_else(|| value["turns"].as_array())
+        .map_or_else(|| std::slice::from_ref(value), Vec::as_slice);
+    for turn in turns.iter().filter(|turn| matches(turn)) {
+        if let Some(message) = dataset_line(turn)? {
+            ensure!(!id.is_empty() && id.len() <= 256, "invalid session ID");
+            reject_secrets(id)?;
+            sessions.entry(id.into()).or_default().push(message);
+        }
+    }
+    Ok(())
+}
+
+fn dataset_input(
+    path: &Path,
+    harness: Option<&str>,
+) -> Result<BTreeMap<String, Vec<DatasetMessage>>> {
     use crate::managed_fs;
     let path = managed_fs::absolute(path)?;
     let files = if managed_fs::regular_file(&path)?.is_some() {
@@ -1119,7 +1152,7 @@ fn dataset_input(path: &Path) -> Result<BTreeMap<String, Vec<DatasetMessage>>> {
         );
         entries.into_iter().map(|entry| entry.path()).collect()
     };
-    let mut sessions = BTreeMap::<String, Vec<DatasetMessage>>::new();
+    let mut sessions = BTreeMap::new();
     for file in files {
         ensure!(
             managed_fs::regular_file(&file)?.is_some(),
@@ -1136,22 +1169,94 @@ fn dataset_input(path: &Path) -> Result<BTreeMap<String, Vec<DatasetMessage>>> {
             }
             let value: Value = serde_json::from_str(line)
                 .with_context(|| format!("invalid JSONL at {}:{}", file.display(), index + 1))?;
-            if let Some((id, turn)) = dataset_line(&value, fallback)? {
-                sessions.entry(id).or_default().push(turn);
-            }
+            dataset_row(&mut sessions, &value, fallback, harness)?;
         }
     }
     Ok(sessions)
 }
 
+// Match Method telemetry's native roots. The sessions command only knows the
+// other three harnesses. Share a traversal budget across each harness's roots.
+fn dataset_transcripts(home: &Path, harness: &str) -> Result<Vec<PathBuf>> {
+    let roots: &[&str] = match harness {
+        "cursor" => &[".cursor/projects"],
+        "kiro" => &[".kiro/sessions", ".kiro/spec-sessions", ".kiro/logs"],
+        _ => return Ok(Vec::new()),
+    };
+    let mut pending: Vec<_> = roots
+        .iter()
+        .rev()
+        .map(|root| (home.join(root), 3))
+        .collect();
+    let mut files = Vec::new();
+    let mut remaining = LOCAL_TRANSCRIPT_ENTRIES;
+    while let Some((dir, depth)) = pending.pop() {
+        if remaining == 0 {
+            break;
+        }
+        let entries = crate::managed_fs::bounded_entries(&dir, remaining)?;
+        remaining -= entries.len();
+        for entry in entries {
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() && depth > 0 {
+                pending.push((path, depth - 1));
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
+                files.push((std::cmp::Reverse(entry.metadata()?.modified()?), path));
+            }
+        }
+    }
+    files.sort_unstable();
+    Ok(files
+        .into_iter()
+        .take(DATASET_FILES)
+        .map(|(_, path)| path)
+        .collect())
+}
+
 fn dataset_local(harness: Option<&str>) -> Result<(BTreeMap<String, Vec<DatasetMessage>>, usize)> {
-    let home = crate::sessions::home()?;
-    let summaries = crate::sessions::list(&home, harness, None, 100)?;
+    let home = crate::managed_fs::absolute(&crate::sessions::home()?)?;
     let mut sessions = BTreeMap::new();
     let mut truncated_sessions = 0;
+    for name in ["cursor", "kiro"]
+        .into_iter()
+        .filter(|name| harness.is_none_or(|h| h == *name))
+    {
+        let mut native = BTreeMap::new();
+        for file in dataset_transcripts(&home, name)? {
+            let mut bytes = crate::managed_fs::read_prefix(&file, LOCAL_TRANSCRIPT_BYTES + 1)?;
+            if bytes.len() > LOCAL_TRANSCRIPT_BYTES {
+                truncated_sessions += 1;
+                bytes.truncate(
+                    bytes[..LOCAL_TRANSCRIPT_BYTES]
+                        .iter()
+                        .rposition(|&b| b == b'\n')
+                        .unwrap_or(0),
+                );
+            }
+            // Different projects often use the same transcript filename.
+            let fallback =
+                dataset_digest(file.strip_prefix(&home)?.as_os_str().as_encoded_bytes())?;
+            for line in bytes.split(|&b| b == b'\n') {
+                if let Ok(row) = serde_json::from_slice(line) {
+                    dataset_row(&mut native, &row, &fallback, Some(name))?;
+                }
+            }
+        }
+        sessions.extend(
+            native
+                .into_iter()
+                .map(|(id, turns)| (format!("{name}:{id}"), turns)),
+        );
+    }
+    if matches!(harness, Some("cursor" | "kiro")) {
+        return Ok((sessions, truncated_sessions));
+    }
+    let summaries = crate::sessions::list(&home, harness, None, 100)?;
     for summary in summaries {
         reject_secrets(&summary.session_id)?;
-        let read = crate::sessions::read(&home, &summary.session_id, 0, None, 64 * 1024)?;
+        let read =
+            crate::sessions::read(&home, &summary.session_id, 0, None, LOCAL_TRANSCRIPT_BYTES)?;
         if read.truncated {
             truncated_sessions += 1;
         }
@@ -1199,6 +1304,11 @@ fn run_dataset(options: DatasetOptions, out: &mut impl Write) -> Result<()> {
     } else {
         None
     };
+    if options.frozen_findings {
+        let report =
+            crate::ratchet::eval_dataset(out_dir.as_deref(), options.expected_sha256.as_deref())?;
+        return crate::json(out, &report);
+    }
     if let Some(dir) = &out_dir {
         managed_fs::check_directory(dir)?;
         for name in ["train.jsonl", "holdout.jsonl", "post-train.manifest.json"] {
@@ -1206,7 +1316,7 @@ fn run_dataset(options: DatasetOptions, out: &mut impl Write) -> Result<()> {
         }
     }
     let (sessions, truncated_sessions) = match &options.input {
-        Some(path) => (dataset_input(path)?, 0),
+        Some(path) => (dataset_input(path, options.harness.as_deref())?, 0),
         None => dataset_local(options.harness.as_deref())?,
     };
     let mut plan = DatasetPlan {

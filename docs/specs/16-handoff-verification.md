@@ -1,6 +1,8 @@
 # 16 · Explain a recorded handoff
 
-Status — accepted by owner on 2026-12-14. ADR-0017
+Status — Implemented
+
+The owner accepted this change on 2026-12-14. ADR-0017
 extends the Fleet freshness view. A clean checkout can be on the wrong
 revision. A checkout at the remote tip can have edits. Show the check
 that the producer made before anyone relies on the checkout.

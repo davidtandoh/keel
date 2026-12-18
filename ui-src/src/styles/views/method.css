@@ -1,0 +1,539 @@
+/* Method. Skill shelves, heatmap and coordinator sheets. */
+.exp-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(22rem, 100%), 1fr));
+  gap: 0.75rem;
+  padding: 0.75rem;
+}
+.exp-card,
+.ph-card {
+  display: grid;
+  gap: 0.55rem;
+  align-content: start;
+  padding: 0.85rem;
+  background: var(--raised);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-control);
+  min-width: 0;
+}
+.exp-card-head,
+.ph-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.exp-card-head h3,
+.ph-card-head h3 {
+  margin: 0;
+  font: 500 0.92rem/1.25 var(--sans);
+  color: var(--ink);
+}
+.exp-svg {
+  width: 100%;
+  max-width: 440px;
+  height: auto;
+  display: block;
+}
+.exp-svg-label {
+  fill: var(--ink-soft, var(--ink-muted));
+  font: 500 12px/1 var(--sans);
+}
+.exp-svg-stat {
+  fill: var(--ink);
+  font: 500 12px/1 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.exp-track {
+  fill: color-mix(in srgb, var(--ink) 10%, var(--card));
+}
+.exp-fill-a {
+  fill: var(--ink-muted);
+}
+.exp-fill-b {
+  fill: var(--accent);
+}
+.exp-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.9rem;
+}
+.exp-runner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.65rem;
+  padding: 0.65rem 0.75rem;
+  border-top: 1px solid var(--hair);
+  background: var(--raised);
+}
+.exp-runner-field {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 11rem;
+}
+.exp-runner-path {
+  flex: 1 1 16rem;
+}
+.exp-runner-field :is(select, input) {
+  min-height: 2rem;
+  padding: 0.3rem 0.55rem;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-control);
+  background: var(--card);
+  color: var(--ink);
+  font: 400 12.5px/1.3 var(--mono);
+}
+.exp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.ph-list {
+  display: grid;
+  gap: 0.65rem;
+  padding: 0.75rem;
+}
+.ph-affected {
+  display: grid;
+  gap: 0.3rem;
+}
+.ph-history {
+  padding-top: 0.25rem;
+  border-top: 1px solid var(--hair);
+}
+.ph-commands {
+  display: grid;
+  gap: 0.4rem;
+}
+.shelves {
+  display: grid;
+  align-content: start;
+  gap: 0.5rem 0.9rem;
+  padding: 0.5rem 0.75rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr));
+}
+.shelf {
+  display: grid;
+  align-content: start;
+  gap: 0.3rem;
+  min-width: 0;
+}
+.shelf h3 {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding-bottom: 0.15rem;
+  font: 500 0.78rem var(--sans);
+}
+.shelf-tiles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.skill {
+  min-height: 1.55rem;
+  max-width: 100%;
+  padding: 2px 7px;
+  border-radius: var(--r-tile, 3px);
+  border: 1px solid transparent;
+  background: var(--paper-2);
+  box-shadow: none;
+  font: 0.75rem/1.35 var(--mono);
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.shelf-toggle {
+  justify-self: start;
+  min-height: 1.5rem;
+  padding: 2px 8px;
+  font-size: 0.75rem;
+}
+.skill.heat-1 {
+  background: color-mix(
+    in srgb,
+    var(--heat, var(--ink-muted)) 16%,
+    var(--card)
+  );
+}
+.skill.heat-2 {
+  background: color-mix(
+    in srgb,
+    var(--heat, var(--ink-muted)) 32%,
+    var(--card)
+  );
+}
+.skill.heat-3 {
+  background: color-mix(
+    in srgb,
+    var(--heat, var(--ink-muted)) 52%,
+    var(--card)
+  );
+}
+.skill.heat-4 {
+  background: color-mix(
+    in srgb,
+    var(--heat, var(--ink-muted)) 78%,
+    var(--card)
+  );
+  color: var(--paper);
+}
+.skill.is-match {
+  border-color: var(--ink);
+}
+/* Method stage diagrams stay at least 12px rendered; narrow frames scroll. */
+.view-method .dia-frame:has(> .fan),
+.view-method .dia-frame:has(> .conveyor) {
+  overflow-x: auto;
+}
+.dia.fan {
+  min-width: 460px;
+}
+.dia.fan .node-title {
+  font-size: 15px;
+}
+.dia.fan .node-status,
+.dia.fan .node-caption {
+  font-size: 14.7px;
+}
+.dia.conveyor {
+  min-width: 730px;
+}
+.dia.conveyor .node-title {
+  font-size: 17.5px;
+}
+.dia.conveyor .gate-label,
+.dia.conveyor .tap-label,
+.dia.conveyor .node-caption {
+  font-size: 16.6px;
+}
+.mates {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(21rem, 1fr);
+  gap: 0.75rem;
+  min-height: 0;
+  overflow: auto;
+}
+.mate-body {
+  overflow: auto;
+}
+.mate-body h3 {
+  margin-top: 0.2rem;
+  color: var(--ink-muted);
+  font: 500 12px/16px var(--sans);
+}
+@media (max-width: 860px) {
+  .shelves {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.retro-ledger {
+  display: grid;
+  gap: 0.55rem;
+  padding: 0.6rem 0.8rem;
+  min-width: 0;
+}
+.retro-findings {
+  width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+.retro-findings th {
+  text-align: left;
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+button.link {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--accent);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+/* Method: attribution chips grouped by kind. */
+.chip-groups {
+  display: grid;
+  gap: 6px;
+}
+.chip-group {
+  display: grid;
+  grid-template-columns: 6.5rem minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+.chip-group-label {
+  font: 500 11.5px/16px var(--sans);
+  color: var(--ink-muted);
+}
+
+/* Method: the Memory tab. */
+.memory-pane {
+  display: grid;
+  gap: 0.75rem;
+  min-width: 0;
+  container: memory-pane / inline-size;
+}
+button.search-sessions {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: 0.4rem;
+  min-height: 1.65rem;
+  text-decoration: none;
+}
+.search-sessions kbd {
+  margin: 0;
+}
+.memory {
+  display: grid;
+  grid-template-columns: minmax(15rem, 0.8fr) repeat(3, minmax(0, 1fr));
+  min-height: 0;
+}
+.tier-col {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 0.35rem;
+  min-width: 0;
+  min-height: 0;
+  padding: 0.5rem 0.75rem;
+  border-left: 1px solid var(--hair);
+}
+.tier-col h3 {
+  font: 500 0.82rem var(--sans);
+}
+.tier-tag {
+  display: inline-block;
+  margin-right: 0.3rem;
+  padding: 0 0.35rem;
+  border-radius: 4px;
+  background: var(--ink);
+  color: var(--paper);
+  font: 500 0.75rem/1.5 var(--mono);
+}
+.tier-body {
+  display: grid;
+  align-content: start;
+  gap: 0.4rem;
+  min-height: 0;
+  overflow: auto;
+}
+.memory .dia-frame {
+  height: 15rem;
+}
+.memory .tier-name {
+  font-size: 13px;
+}
+.memory .tier-note {
+  font-size: 12px;
+}
+.sess {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  min-height: 0;
+}
+.sess > div {
+  display: grid;
+  grid-auto-rows: max-content;
+  align-content: start;
+  min-width: 0;
+  gap: 0;
+  padding: 0.35rem 0;
+}
+.sess > div + div {
+  border-left: 1px solid var(--hair);
+}
+.sess h3 {
+  padding: 0.2rem 0.6rem;
+  color: var(--ink);
+  font: 500 0.9375rem var(--sans);
+  letter-spacing: -0.015em;
+}
+.slug {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+  font: 0.75rem var(--mono);
+}
+.sess .slug {
+  padding: 0.2rem 0.6rem;
+}
+.slug > :last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slug > .slug-action {
+  flex: none;
+  margin-left: auto;
+  min-height: 1.35rem;
+  padding: 0 0.45rem;
+  font: 500 12px var(--sans);
+}
+/* Beside an inspector, pair the tiers; on a phone, stack them. */
+@container memory-pane (max-width: 62rem) {
+  .memory {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .tier-col:nth-child(n + 3) {
+    border-top: 1px solid var(--hair);
+  }
+  .tier-col:nth-child(odd) {
+    border-left: 0;
+  }
+}
+@container memory-pane (max-width: 38rem) {
+  .memory,
+  .sess {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .tier-col,
+  .sess > div + div {
+    border-left: 0;
+    border-top: 1px solid var(--hair);
+  }
+}
+
+/* Method: guarded actions sit apart from the tabs and status. */
+.view-method > .subbar > :last-child {
+  margin-left: auto;
+}
+
+/* Method: the Health popover. */
+.method-health {
+  position: relative;
+}
+.method-health > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.method-health > button .status-icon {
+  width: 14px;
+  height: 14px;
+}
+.health-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 40;
+  width: min(21rem, calc(100vw - 2.5rem));
+  padding: 0.25rem 0.85rem;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-control);
+  background: var(--card);
+  box-shadow: var(--overlay-shadow);
+}
+.health-reading {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.15rem 0.6rem;
+  padding: 0.65rem 0;
+}
+.health-reading + .health-reading {
+  border-top: 1px solid var(--hair);
+}
+.health-reading strong {
+  font-weight: 500;
+}
+.health-reading > span {
+  font-size: 0.86rem;
+}
+.health-reading p {
+  grid-column: 2 / -1;
+  color: var(--ink-muted);
+  font-size: 0.86rem;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .health-pop {
+    transform-origin: top left;
+    animation: health-pop-in 140ms var(--ease-out);
+  }
+}
+@keyframes health-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+}
+
+/* Method: empty states and their sketches. */
+.method-empty {
+  grid-column: 1 / -1;
+  display: grid;
+  justify-items: center;
+  align-content: start;
+  gap: 0.6rem;
+  padding: 1.25rem 1rem;
+  text-align: center;
+}
+.method-empty > h3 {
+  font: 500 16px/21px var(--sans);
+}
+.method-empty > p {
+  max-width: 28rem;
+  color: var(--ink-soft);
+}
+.method-empty details {
+  max-width: 28rem;
+}
+.method-empty details p {
+  margin-top: 0.4rem;
+  color: var(--ink-muted);
+  font-size: 0.86rem;
+}
+.method-empty .run-action {
+  justify-items: center;
+}
+.mates > .method-empty {
+  padding-block: 3rem;
+}
+.diagram-empty {
+  place-self: center;
+  max-width: 30rem;
+  padding: 1.5rem 1rem;
+  text-align: center;
+}
+.method-sketch {
+  width: min(240px, 100%);
+  height: auto;
+}
+.sketch-card {
+  fill: var(--raised);
+  stroke: var(--rule);
+}
+.sketch-card.is-lead {
+  stroke: color-mix(in srgb, var(--accent) 55%, var(--card));
+}
+.sketch-wire {
+  fill: none;
+  stroke: var(--ink-muted);
+  stroke-opacity: 0.6;
+  stroke-width: 1.5px;
+}
+.sketch-track {
+  fill: color-mix(in srgb, var(--ink) 12%, var(--card));
+}
+.sketch-fill,
+.sketch-dot {
+  fill: var(--ink-muted);
+}
+.sketch-lead {
+  fill: var(--accent);
+}
+/* A list of cards keeps its buttons quiet. */
+:is(.exp-card, .ph-card) .run-action .primary {
+  border-color: var(--rule);
+  background: var(--card);
+  color: var(--ink);
+}

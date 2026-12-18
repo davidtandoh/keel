@@ -1,6 +1,12 @@
 {
-  "brotli_total": 211064,
+  "brotli_total": 271976,
   "files": [
+    {
+      "file": "assets/TerminalSurface-BNh5Y2I1.js",
+      "raw": 334336,
+      "brotli": 71581,
+      "gzip": 84200
+    },
     {
       "file": "assets/TerminalSurface-DDGTF8rc.css",
       "raw": 3621,
@@ -8,28 +14,22 @@
       "gzip": 990
     },
     {
-      "file": "assets/TerminalSurface-DmiUqGcg.js",
-      "raw": 334336,
-      "brotli": 71603,
-      "gzip": 84199
+      "file": "assets/index-CsnsWY42.css",
+      "raw": 111445,
+      "brotli": 19622,
+      "gzip": 22616
     },
     {
-      "file": "assets/index-9czG1EtE.css",
-      "raw": 66790,
-      "brotli": 12200,
-      "gzip": 13811
-    },
-    {
-      "file": "assets/index-DWUdSact.js",
-      "raw": 433197,
-      "brotli": 124319,
-      "gzip": 144106
+      "file": "assets/index-Lt27OREq.js",
+      "raw": 638783,
+      "brotli": 177831,
+      "gzip": 209631
     },
     {
       "file": "index.html",
       "raw": 396,
       "brotli": 165,
-      "gzip": 264
+      "gzip": 269
     },
     {
       "file": "legacy/app.webmanifest",

@@ -154,7 +154,7 @@ fn preflight<'a>(
     );
     let action = match (component, host.profile, system.os.as_str()) {
         (Component::Firstmate, _, _) => Action::Firstmate(
-            host.firstmate_checkout
+            host.coordinator_checkout
                 .as_deref()
                 .unwrap_or(DEFAULT_CHECKOUT),
         ),

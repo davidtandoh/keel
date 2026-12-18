@@ -6,7 +6,7 @@
 //! transcript-stream fallback for unmanaged processes.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::TcpStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -18,7 +18,10 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::schema::{Connection, Fleet, SessionBackendKind};
-use crate::session_backend::{FRAME_QUEUE_LIMIT, PTY_RING_BYTES, REX_DATA};
+use crate::session_backend::{
+    FRAME_QUEUE_LIMIT, PTY_RING_BYTES, REX_DATA, RexDiscovery, discover_rex,
+    parse_loopback_http_or_ws,
+};
 use crate::workers;
 
 pub const MAX_TERMINAL_SOCKETS: usize = 8;
@@ -547,6 +550,46 @@ fn backend_preference(host: &str, fleet: Option<&Fleet>) -> (SessionBackendKind,
     (kind, rex_url)
 }
 
+struct BackendSession<'a> {
+    connection: &'a Connection,
+    host: &'a str,
+    pid: u32,
+    tx: &'a SyncSender<BackendEvent>,
+    ctrl_rx: &'a Receiver<ControlEvent>,
+    stop: &'a Arc<AtomicBool>,
+}
+
+fn try_discovered_rex_proxy(
+    configured_url: Option<&str>,
+    rex_target: &RexTarget,
+    discovered: Option<&RexDiscovery>,
+    session: &BackendSession<'_>,
+) -> bool {
+    let env_server = matches!(session.connection, Connection::Local {})
+        .then(|| std::env::var("REX_SERVER").ok())
+        .flatten();
+    let candidates = [
+        configured_url,
+        rex_target.server_url.as_deref(),
+        discovered.and_then(RexDiscovery::loopback_url),
+        env_server.as_deref(),
+    ];
+    for url in candidates.into_iter().flatten() {
+        if try_rex_proxy(
+            url,
+            session.connection,
+            session.host,
+            session.pid,
+            session.tx,
+            session.ctrl_rx,
+            session.stop,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 fn run_backend(
     host: &str,
     pid: u32,
@@ -559,14 +602,37 @@ fn run_backend(
         let _ = tx.send(BackendEvent::Closed(format!("unknown host '{host}'")));
         return;
     };
+    let session = BackendSession {
+        connection: &connection,
+        host,
+        pid,
+        tx,
+        ctrl_rx,
+        stop,
+    };
     let (pref, rex_url) = backend_preference(host, fleet);
+    let rex_target = if matches!(pref, SessionBackendKind::Rex | SessionBackendKind::Auto) {
+        resolve_rex_target(&connection, pid)
+    } else {
+        RexTarget::default()
+    };
+    let has_worker_rex = rex_target.has_rex_origin
+        && (rex_target.block_id.is_some() || rex_target.session_id.is_some());
 
-    // 1. Explicit REx preference first when configured.
-    if pref == SessionBackendKind::Rex
-        && let Some(url) = rex_url.as_deref()
-        && try_rex_proxy(url, &connection, host, pid, tx, ctrl_rx, stop)
-    {
-        return;
+    // 1. Explicit REx preference or Auto mode when the worker itself runs inside an identified REx block/session.
+    if matches!(pref, SessionBackendKind::Rex | SessionBackendKind::Auto) && has_worker_rex {
+        let discovered = discover_rex(&connection);
+        if try_discovered_rex_proxy(
+            rex_url.as_deref(),
+            &rex_target,
+            discovered.as_ref(),
+            &session,
+        ) {
+            return;
+        }
+        if stream_rex_capture(&session, &rex_target, discovered.as_ref()) {
+            return;
+        }
     }
 
     // 2. Herdr live PTY stream (default in auto or explicit herdr).
@@ -577,38 +643,8 @@ fn run_backend(
         return;
     }
 
-    // 3. Auto fallback to REx if rex_url is configured.
-    if pref == SessionBackendKind::Auto
-        && let Some(url) = rex_url.as_deref()
-        && try_rex_proxy(url, &connection, host, pid, tx, ctrl_rx, stop)
-    {
-        return;
-    }
-
-    // 4. Unmanaged process fallback: live ANSI watch stream of worker activity.
+    // 3. Unmanaged process fallback: live ANSI watch stream of worker activity.
     stream_activity_fallback(host, pid, fleet, tx, ctrl_rx, stop);
-}
-
-fn parse_loopback_rex_addr(url: &str) -> Option<(SocketAddr, String)> {
-    let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("ws://"))?;
-    let authority = rest.split('/').next()?;
-    if let Ok(addr) = authority.parse::<SocketAddr>() {
-        return addr
-            .ip()
-            .is_loopback()
-            .then(|| (addr, authority.to_owned()));
-    }
-    let (host, port_str) = authority.rsplit_once(':')?;
-    if host != "localhost" {
-        return None;
-    }
-    let port = port_str.parse::<u16>().ok()?;
-    Some((
-        SocketAddr::from(([127, 0, 0, 1], port)),
-        authority.to_owned(),
-    ))
 }
 
 /// Connect to a loopback REx WebSocket server (`rex.data.terminal.v1`) and relay
@@ -621,7 +657,7 @@ fn proxy_rex_loopback(
     ctrl_rx: &Receiver<ControlEvent>,
     stop: &Arc<AtomicBool>,
 ) -> bool {
-    let Some((addr, authority)) = parse_loopback_rex_addr(rex_url) else {
+    let Some((addr, authority)) = parse_loopback_http_or_ws(rex_url) else {
         return false;
     };
     let Ok(mut upstream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
@@ -722,7 +758,7 @@ fn try_rex_proxy(
     match connection {
         Connection::Local {} => proxy_rex_loopback(rex_url, host, pid, tx, ctrl_rx, stop),
         Connection::Ssh { identity } => {
-            let Some((remote_addr, _)) = parse_loopback_rex_addr(rex_url) else {
+            let Some((remote_addr, _)) = parse_loopback_http_or_ws(rex_url) else {
                 return false;
             };
             let Ok(probe_listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
@@ -858,20 +894,13 @@ fn spawn_remote_or_local(
             .spawn(),
         Connection::Ssh { identity } => {
             let mut cmd = Command::new("ssh");
-            cmd.args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=5",
-                "--",
-                identity,
-            ]);
+            crate::ssh::apply_strict_options_for(&mut cmd, 5, true, Some(identity));
             let mut remote = shell_escape(program);
             for arg in args {
                 remote.push(' ');
                 remote.push_str(&shell_escape(arg));
             }
-            cmd.arg(remote)
+            cmd.args(["--", identity, &remote])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -937,6 +966,359 @@ fn resolve_herdr_pane(connection: &Connection, pid: u32) -> Option<String> {
     }
     let pane = output.trim();
     valid_pane_id(pane).then(|| pane.to_owned())
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RexTarget {
+    pub has_rex_origin: bool,
+    pub block_id: Option<String>,
+    pub session_id: Option<String>,
+    pub server_url: Option<String>,
+}
+
+const RESOLVE_REX_TARGET_PY: &str = r#"
+import json, os, re, selectors, subprocess, sys, time
+
+pid = int(sys.argv[1])
+result = {"has_rex_origin": False, "block_id": None, "session_id": None, "server_url": None}
+safe_id = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_:-]{0,127}$")
+safe_url = re.compile(r"^(?:https?|wss?)://[A-Za-z0-9.\[\]:-]{1,128}$")
+MAX_PS_BYTES = 32768
+is_omnigent = False
+
+def record_kv(key, val):
+    global is_omnigent
+    if key == "OMNIGENT_SESSION" and val:
+        is_omnigent = True
+    elif key == "REX_BLOCK" and safe_id.match(val):
+        result["has_rex_origin"] = True
+        result["block_id"] = val
+    elif key == "REX_SESSION" and safe_id.match(val):
+        result["has_rex_origin"] = True
+        result["session_id"] = val
+    elif key == "REX_SERVER" and safe_url.match(val):
+        result["server_url"] = val
+
+def read_ps_bounded(args, timeout_s):
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    sel = selectors.DefaultSelector()
+    buf = bytearray()
+    deadline = time.monotonic() + timeout_s
+    try:
+        sel.register(proc.stdout, selectors.EVENT_READ)
+        while len(buf) < MAX_PS_BYTES:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                return ""
+            events = sel.select(remaining)
+            if not events:
+                proc.kill()
+                return ""
+            chunk = os.read(proc.stdout.fileno(), MAX_PS_BYTES - len(buf))
+            if not chunk:
+                break
+            buf.extend(chunk)
+        if len(buf) >= MAX_PS_BYTES:
+            proc.kill()
+        proc.wait(timeout=0.2)
+        return buf.decode("utf-8", "ignore")
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return ""
+    finally:
+        sel.close()
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+
+if sys.platform.startswith("linux"):
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as fh:
+            raw = fh.read(32768)
+        for item in raw.split(b"\0"):
+            if b"=" in item:
+                k, v = item.split(b"=", 1)
+                ks = k.decode("ascii", "ignore")
+                if ks in ("OMNIGENT_SESSION", "REX_BLOCK", "REX_SESSION", "REX_SERVER"):
+                    record_kv(ks, v.decode("utf-8", "ignore"))
+    except OSError:
+        pass
+    cur = pid
+    for _ in range(6):
+        try:
+            with open(f"/proc/{cur}/stat", "rb") as fh:
+                stat_txt = fh.read(1024).decode("utf-8", "ignore")
+            rparen = stat_txt.rfind(")")
+            if rparen < 0:
+                break
+            after = stat_txt[rparen + 2:].split()
+            ppid = int(after[1]) if len(after) > 1 else 0
+            with open(f"/proc/{cur}/cmdline", "rb") as fh:
+                cmd = fh.read(1024).replace(b"\0", b" ").decode("utf-8", "ignore")
+            if re.search(r"(?:^|/|\s)omnigent(?:\s|$)", cmd):
+                is_omnigent = True
+                break
+            if "rex-login" in cmd or re.search(r"(?:^|/|\s)rex(?:\s|$)", cmd):
+                result["has_rex_origin"] = True
+                break
+            if ppid <= 1 or ppid == cur:
+                break
+            cur = ppid
+        except Exception:
+            break
+else:
+    raw_env = read_ps_bounded(["ps", "eww", "-p", str(pid), "-o", "command="], 0.4)
+    for m in re.finditer(r"\b(OMNIGENT_SESSION|REX_BLOCK|REX_SESSION|REX_SERVER)=([^\s]+)", raw_env):
+        record_kv(m.group(1), m.group(2))
+    cur = pid
+    for _ in range(6):
+        out = read_ps_bounded(["ps", "-p", str(cur), "-o", "ppid=,ucomm=,command="], 0.3).strip()
+        parts = out.split(None, 2)
+        if len(parts) < 2:
+            break
+        try:
+            ppid = int(parts[0])
+        except ValueError:
+            break
+        ucomm = parts[1]
+        cmd = parts[2] if len(parts) > 2 else ""
+        if ucomm == "omnigent" or re.search(r"(?:^|/|\s)omnigent(?:\s|$)", cmd):
+            is_omnigent = True
+            break
+        if ucomm == "rex" or "rex-login" in cmd:
+            result["has_rex_origin"] = True
+            break
+        if ppid <= 1 or ppid == cur:
+            break
+        cur = ppid
+
+if is_omnigent:
+    result["has_rex_origin"] = False
+    result["block_id"] = None
+    result["session_id"] = None
+
+print(json.dumps(result))
+"#;
+
+fn valid_rex_target_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+}
+
+pub fn parse_rex_target_output(raw: &str) -> RexTarget {
+    let Ok(val) = serde_json::from_str::<Value>(raw.trim()) else {
+        return RexTarget::default();
+    };
+    RexTarget {
+        has_rex_origin: val
+            .get("has_rex_origin")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        block_id: val
+            .get("block_id")
+            .and_then(Value::as_str)
+            .filter(|id| valid_rex_target_id(id))
+            .map(str::to_owned),
+        session_id: val
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|id| valid_rex_target_id(id))
+            .map(str::to_owned),
+        server_url: val
+            .get("server_url")
+            .and_then(Value::as_str)
+            .filter(|url| parse_loopback_http_or_ws(url).is_some())
+            .map(str::to_owned),
+    }
+}
+
+pub fn build_rex_capture_args(target: &RexTarget, discovery: Option<&RexDiscovery>) -> Vec<String> {
+    let mut args = vec!["capture".to_owned()];
+    if let Some(block) = target.block_id.as_deref() {
+        args.push("-b".to_owned());
+        args.push(block.to_owned());
+    } else if let Some(session) = target.session_id.as_deref() {
+        args.push("-s".to_owned());
+        args.push(session.to_owned());
+    } else if let Some(block) = discovery.and_then(|d| d.block_id.as_deref()) {
+        args.push("-b".to_owned());
+        args.push(block.to_owned());
+    } else if let Some(session) = discovery.and_then(|d| d.session_id.as_deref()) {
+        args.push("-s".to_owned());
+        args.push(session.to_owned());
+    }
+    args.extend([
+        "--format=vt".to_owned(),
+        "--trim".to_owned(),
+        "--autostart=false".to_owned(),
+    ]);
+    args
+}
+
+fn read_bounded_child(mut child: Child, timeout: Duration, max_bytes: usize) -> Option<Vec<u8>> {
+    let stdout = child.stdout.take()?;
+    let child_pid = child.id();
+    let (out_tx, out_rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = stdout
+            .take(max_bytes as u64 + 1)
+            .read_to_end(&mut buf)
+            .map(|_| buf);
+        let _ = out_tx.send(res);
+    });
+    let (exit_tx, exit_rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = exit_tx.send(child.wait());
+    });
+    let deadline = Instant::now() + timeout;
+    let output = match out_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(buf)) if buf.len() <= max_bytes => buf,
+        _ => {
+            let _ = crate::job_wait::signal_group(child_pid, "-KILL");
+            let _ = exit_rx.recv_timeout(Duration::from_millis(200));
+            return None;
+        }
+    };
+    let status = match exit_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(status)) => status,
+        _ => {
+            let _ = crate::job_wait::signal_group(child_pid, "-KILL");
+            let _ = exit_rx.recv_timeout(Duration::from_millis(200));
+            return None;
+        }
+    };
+    status.success().then_some(output)
+}
+
+fn resolve_rex_target(connection: &Connection, pid: u32) -> RexTarget {
+    let pid_str = pid.to_string();
+    let Ok(child) = spawn_remote_or_local(
+        connection,
+        "python3",
+        &["-IBS", "-c", RESOLVE_REX_TARGET_PY, &pid_str],
+    ) else {
+        return RexTarget::default();
+    };
+    let Some(bytes) = read_bounded_child(child, Duration::from_secs(2), 2048) else {
+        return RexTarget::default();
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return RexTarget::default();
+    };
+    parse_rex_target_output(text)
+}
+
+fn capture_rex_frame(connection: &Connection, args: &[&str]) -> Option<Vec<u8>> {
+    if let Ok(child) = spawn_remote_or_local(connection, "rex", args)
+        && let Some(bytes) = read_bounded_child(child, Duration::from_secs(2), PTY_RING_BYTES)
+    {
+        return Some(bytes);
+    }
+    if matches!(connection, Connection::Local {}) {
+        for fallback in ["/opt/homebrew/bin/rex", "/usr/local/bin/rex"] {
+            if std::path::Path::new(fallback).is_file()
+                && let Ok(child) = spawn_remote_or_local(connection, fallback, args)
+                && let Some(bytes) =
+                    read_bounded_child(child, Duration::from_secs(2), PTY_RING_BYTES)
+            {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+fn stream_rex_capture(
+    session: &BackendSession<'_>,
+    target: &RexTarget,
+    discovery: Option<&RexDiscovery>,
+) -> bool {
+    // Only use the worker's own REx target (`block_id`/`session_id`), never a global `discovery` session.
+    let owned_args = build_rex_capture_args(target, None);
+    let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+    let Some(first_frame) = capture_rex_frame(session.connection, &arg_refs) else {
+        return false;
+    };
+
+    let detail = discovery.and_then(|d| d.https_url.as_deref()).map_or_else(
+        || {
+            format!(
+                "REx capture ({}/{}) · input locked",
+                session.host, session.pid
+            )
+        },
+        |url| {
+            format!(
+                "REx capture ({}/{} · {url}) · input locked",
+                session.host, session.pid
+            )
+        },
+    );
+    if session
+        .tx
+        .send(BackendEvent::Mode {
+            write_enabled: false,
+            backend: "rex",
+            detail,
+        })
+        .is_err()
+    {
+        return true;
+    }
+
+    let mut last_frame = first_frame;
+    let mut initial_out = Vec::with_capacity(last_frame.len() + 16);
+    initial_out.extend_from_slice(b"\x1b[2J\x1b[H");
+    initial_out.extend_from_slice(&last_frame);
+    for chunk in initial_out.chunks(16 * 1024) {
+        if session
+            .tx
+            .send(BackendEvent::Output(chunk.to_vec()))
+            .is_err()
+        {
+            return true;
+        }
+    }
+
+    let mut last_poll = Instant::now();
+    while !session.stop.load(Ordering::Acquire) {
+        if last_poll.elapsed() >= ACTIVITY_POLL {
+            last_poll = Instant::now();
+            if let Some(frame) = capture_rex_frame(session.connection, &arg_refs)
+                && frame != last_frame
+            {
+                last_frame = frame;
+                let mut payload = Vec::with_capacity(last_frame.len() + 16);
+                payload.extend_from_slice(b"\x1b[2J\x1b[H");
+                payload.extend_from_slice(&last_frame);
+                for chunk in payload.chunks(16 * 1024) {
+                    if session
+                        .tx
+                        .send(BackendEvent::Output(chunk.to_vec()))
+                        .is_err()
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        let remaining = ACTIVITY_POLL.saturating_sub(last_poll.elapsed());
+        match session.ctrl_rx.recv_timeout(remaining) {
+            Ok(ControlEvent::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+            Ok(ControlEvent::Resize { .. }) | Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+    true
 }
 
 fn stream_herdr_pane(

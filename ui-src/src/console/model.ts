@@ -1,10 +1,11 @@
 // Pure view models for the console. Each function turns API evidence into the
 // words and ratios a panel or mechanism draws. Nothing here touches the DOM.
-import { GIB, MIB, gib, plural, short, storage } from "../format";
+import { GIB, MIB, gib, plural, short, words } from "../format";
 import { harnessName, roleNames } from "../vocab";
 import {
   clamp,
   type ConduitModel,
+  type ConduitNode,
   type FloorAlert,
   type FloorLink,
   type FloorModel,
@@ -15,6 +16,7 @@ import {
   type ProviderView,
   type StackEntry,
 } from "../stage/stageEngine";
+import { conduitIssues, type ConduitIssue } from "./conduit";
 
 // API payloads are read against the published contract; views sit behind an error boundary.
 export type Api = any;
@@ -27,6 +29,9 @@ export interface Evidence {
   toolMatrix: Api | null;
   inspect: Api | null;
   probing: boolean;
+  overviewChecking?: boolean;
+  machinesChecking?: boolean;
+  workersChecking?: boolean;
   quota: Api | null;
   tracing: Api | null;
   advise: Api | null;
@@ -49,6 +54,23 @@ export interface Evidence {
   jobs: Api[] | null;
   session: Api | null;
   network: Api | null;
+  /** `/api/retro` ratchet ledger and skill attribution, when served. */
+  retro?: Api | null;
+  /** `/api/security` posture, findings, watchdog and sensors, when served. */
+  security?: Api | null;
+  /** `/api/doctor` local readiness checks, when requested. */
+  doctor?: Api | null;
+}
+
+/** Explicit gaps trump an empty decision list, including on a scoped view. */
+export function incompleteDecisionCoverage(report: Api) {
+  return (
+    [report?.account_evidence, report?.coordinator_evidence].some(
+      (value) => value != null && value !== "available",
+    ) ||
+    (Array.isArray(report?.pressure_coverage) &&
+      report.pressure_coverage.some((row: Api) => row.status !== "measured"))
+  );
 }
 
 export const HARNESS_TOOLS = ["claude", "codex", "agy", "kiro-cli"];
@@ -87,22 +109,179 @@ export interface Gauge {
   reference: string;
 }
 
+export type DispatchStatus = "open" | "paused" | "unknown";
+
+export interface DispatchState {
+  status: DispatchStatus;
+  /** False while `/api/control` has not answered or is incomplete; unknown is never paused. */
+  known: boolean;
+  paused: boolean;
+  label: string;
+}
+
+/**
+ * The operator stop switch from `/api/control`. `paused` and `block_new` both
+ * block new dispatch (`ControlState::blocks_new_dispatch`). `pause_dispatch`
+ * is read tolerantly for servers that report it. Only explicit open flags
+ * (`paused === false && block_new === false && pause_dispatch !== true`)
+ * report `"Dispatch open"`; missing or empty control reports `"Dispatch unknown"`.
+ */
+export function dispatchState(control: Api | null | undefined): DispatchState {
+  if (control == null || typeof control !== "object" || Array.isArray(control))
+    return {
+      status: "unknown",
+      known: false,
+      paused: false,
+      label: "Dispatch unknown",
+    };
+  if (control.paused === true || control.pause_dispatch === true)
+    return {
+      status: "paused",
+      known: true,
+      paused: true,
+      label: "Dispatch paused",
+    };
+  if (control.block_new === true)
+    return {
+      status: "paused",
+      known: true,
+      paused: true,
+      label: "New dispatch blocked",
+    };
+  if (
+    control.paused === false &&
+    control.block_new === false &&
+    control.pause_dispatch !== true
+  )
+    return {
+      status: "open",
+      known: true,
+      paused: false,
+      label: "Dispatch open",
+    };
+  return {
+    status: "unknown",
+    known: false,
+    paused: false,
+    label: "Dispatch unknown",
+  };
+}
+
+/** The governor's spawn rule, matching `governor::evaluate`. */
+export const GOVERNOR_SPAWN_RULE =
+  "GREEN allows background spawns. YELLOW allows them only below the configured Yellow worker cap while RAM and disk stay healthy. RED always holds them.";
+
+/** What the governor reports for background spawns, in plain words. */
+export function spawnWords(governor: Api | null | undefined): string {
+  if (!governor) return "";
+  const allowed =
+    typeof governor.allow_background_spawns === "boolean"
+      ? governor.allow_background_spawns
+      : governor.state === "GREEN";
+  if (governor.state === "YELLOW")
+    return allowed
+      ? "Background spawns allowed under the Yellow worker cap"
+      : "Background spawns held at YELLOW";
+  return allowed ? "Background spawns allowed" : "Background spawns held";
+}
+
 // Every bar fills towards its RED limit, and the tones use the governor
 // thresholds. A full bar always means the limit is reached.
-export function hardware(host: Api, meta: Api): Gauge[] {
+export function hardware(host: Api, meta: Api, governor?: Api | null): Gauge[] {
   const {
     ram_used_bytes: ramUsed,
     ram_total_bytes: ramTotal,
     swap_used_bytes: swap,
+    swap_total_bytes: swapTotal,
     free_disk_bytes: disk,
+    active_memory_pressure: activePressure,
+    swap_attribution: swapAttribution,
   } = host.data.metrics;
-  const limits = meta.resources;
+  const limits = meta.resources ?? {};
   const floor = limits.min_free_disk_gb * GIB;
   const diskRed =
     limits.red_free_disk_gb == null ? floor / 2 : limits.red_free_disk_gb * GIB;
-  const swapRed =
-    meta.swap_red_bytes ?? (limits.red_swap_mb ?? limits.max_swap_mb * 3) * MIB;
   const ram = ramUsed == null || !ramTotal ? null : ramUsed / ramTotal;
+  const ramHealthy =
+    ram != null && ram * 100 < (limits.max_ram_used_percent ?? 100);
+  const diskHealthy = disk != null && disk >= floor;
+  const activePressureFlag =
+    activePressure === true || swapAttribution?.cause === "active_pressure";
+  const explicitNoPressure =
+    !activePressureFlag &&
+    activePressure === false &&
+    ramHealthy &&
+    diskHealthy;
+  const baseSwapRed =
+    meta.swap_red_bytes ??
+    (limits.red_swap_mb != null
+      ? limits.red_swap_mb * MIB
+      : limits.swap_red_gib != null
+        ? limits.swap_red_gib * GIB
+        : limits.swap_red_gb != null
+          ? limits.swap_red_gb * GIB
+          : meta.swap_red_gb != null
+            ? meta.swap_red_gb * GIB
+            : (limits.max_swap_mb ?? 1024) * 3 * MIB);
+  const configuredColdCeiling =
+    meta.cold_swap_ceiling_bytes ??
+    (limits.cold_swap_ceiling_mb != null
+      ? limits.cold_swap_ceiling_mb * MIB
+      : limits.cold_swap_ceiling_gib != null
+        ? limits.cold_swap_ceiling_gib * GIB
+        : limits.cold_swap_ceiling_gb != null
+          ? limits.cold_swap_ceiling_gb * GIB
+          : null);
+  const swapPartitionRatio =
+    swap != null && swapTotal && swap <= swapTotal ? swap / swapTotal : null;
+  let swapRatio = swap == null ? 0 : swap / baseSwapRed;
+  let swapIsRed =
+    swap != null &&
+    swap > baseSwapRed &&
+    governor?.state !== "YELLOW" &&
+    governor?.state !== "GREEN";
+  let swapIsYellow = swap != null && swap > (limits.max_swap_mb ?? 1024) * MIB;
+  let swapLabels = ["Swap RED", "Swap high"];
+  let swapReference = `${Math.round(baseSwapRed / MIB)} MiB RED limit`;
+
+  if (swapPartitionRatio != null && swapPartitionRatio >= 0.85) {
+    swapRatio = swapPartitionRatio;
+    swapIsRed = swapPartitionRatio >= 0.95;
+    swapIsYellow = !swapIsRed;
+    swapLabels = ["Swap RED", "Swap high"];
+    swapReference = swapIsRed
+      ? "95% swap partition limit"
+      : "85% swap partition warn";
+  } else if (activePressureFlag) {
+    swapRatio =
+      swap == null
+        ? 0.6
+        : Math.max(0.5, clamp(swap / Math.max(baseSwapRed, 1)));
+    swapIsRed =
+      (swap != null && swap > baseSwapRed) || governor?.state === "RED";
+    swapIsYellow = !swapIsRed;
+    swapLabels = ["Pressure RED", "Pressure"];
+    swapReference = "Active OS memory pressure";
+  } else if (explicitNoPressure) {
+    if (configuredColdCeiling != null) {
+      swapRatio = swap == null ? 0 : swap / configuredColdCeiling;
+      swapIsRed =
+        swap != null &&
+        swap > configuredColdCeiling &&
+        governor?.state !== "YELLOW" &&
+        governor?.state !== "GREEN";
+      swapIsYellow = false;
+      swapReference = `${Math.round(configuredColdCeiling / MIB)} MiB cold-swap ceiling`;
+    } else {
+      swapRatio =
+        swap == null
+          ? 0
+          : Math.min(0.45, clamp(swap / Math.max(ramTotal ?? 16 * GIB, 1)));
+      swapIsRed = false;
+      swapIsYellow = false;
+      swapReference = "Cold swap telemetry (no active pressure)";
+    }
+  }
   const gauge = (
     key: string,
     name: string,
@@ -141,7 +320,7 @@ export function hardware(host: Api, meta: Api): Gauge[] {
       (ram ?? 0) / (limits.red_ram_used_percent / 100),
       (ram ?? 0) * 100 >= limits.red_ram_used_percent,
       (ram ?? 0) * 100 >= limits.max_ram_used_percent,
-      ["RAM RED", "RAM high"],
+      ["RAM critical", "RAM high"],
       `${limits.red_ram_used_percent}% RED limit`,
     ),
     gauge(
@@ -149,11 +328,11 @@ export function hardware(host: Api, meta: Api): Gauge[] {
       "Swap",
       gib(swap),
       swap ?? null,
-      swap / swapRed,
-      swap > swapRed,
-      swap > limits.max_swap_mb * MIB,
-      ["Swap RED", "Swap high"],
-      `${Math.round(swapRed / MIB)} MiB RED limit`,
+      swapRatio,
+      swapIsRed,
+      swapIsYellow,
+      swapLabels,
+      swapReference,
     ),
     gauge(
       "disk",
@@ -226,7 +405,10 @@ export function hostIssues(e: Evidence, id: string): HostIssue[] {
 export function hostView(e: Evidence, host: Api, meta: Api): HostView {
   const tracing = e.shell.topology.tracing;
   const governor = e.governor;
-  const gauges = host.data ? hardware(host, meta) : [];
+  const local = meta.connection_kind === "local";
+  const gauges = host.data
+    ? hardware(host, meta, local ? governor : undefined)
+    : [];
   const red0 = gauges.find(({ tone }) => tone === "bad");
   const [health, tone]: Line =
     !host.data && !host.error
@@ -236,22 +418,28 @@ export function hostView(e: Evidence, host: Api, meta: Api): HostView {
         : red0
           ? [red0.word, "bad"]
           : ["Online", "good"];
-  const local = meta.connection_kind === "local";
   const state = local ? governor?.state : null;
-  const red = state === "RED" || Boolean(red0);
+  const red = local && state ? state === "RED" : Boolean(red0);
   const alerts = gauges
     .filter((gauge) => ["warn", "bad"].includes(gauge.tone))
     .map((gauge) => gauge.word);
   if (state === "YELLOW" || (state === "RED" && !alerts.length))
     alerts.push(`Governor ${state}`);
-  if (red) alerts.push("Dispatch paused");
+  // Resource pressure holds admission; only the stop switch pauses dispatch.
+  if (red) alerts.push("Admission held");
+  const dispatch = dispatchState(e.control);
+  if (local && dispatch.status === "paused") alerts.push(dispatch.label);
   const profile: string = meta.profile ?? "No profile";
   const roles: string[] = (meta.roles ?? []).map(
     (role: string) => roleNames[role] ?? role,
   );
   const capabilities: string[] = meta.capabilities ?? [];
   const open: boolean | null =
-    local && governor ? governor.allow_background_spawns : null;
+    local && governor
+      ? typeof governor.allow_background_spawns === "boolean"
+        ? governor.allow_background_spawns
+        : governor.state === "GREEN"
+      : null;
   const slots: number = meta.resources.max_concurrent_workers;
   const redactor = tracing?.redactor_port ?? null;
   const {
@@ -421,24 +609,28 @@ export function mapLinks(e: Evidence, views: HostView[]): FloorLink[] {
   const local = views.find(
     ({ offline, id }) => metadata[id].connection_kind === "local" && !offline,
   );
+  const stop = dispatchState(e.control);
   for (const { id, profile, red } of views) {
     if (
       local &&
       metadata[id].connection_kind === "ssh" &&
       profile !== "laptop"
     ) {
-      const paused = local.red || red;
+      const held = local.red || red;
+      const paused = held || stop.status === "paused";
+      const reason = stop.status === "paused" ? stop.label : "Admission held";
+      const dispatchNote = paused
+        ? reason
+        : stop.status === "open"
+          ? "Dispatch open"
+          : stop.label;
       links.push({
         from: local.id,
         to: id,
         type: "ssh",
         paused,
-        label: paused ? "SSH exec · Dispatch paused" : "SSH exec",
-        tip: [
-          "SSH execution, one way",
-          `${local.id} → ${id}`,
-          paused ? "Dispatch paused" : "Dispatch open",
-        ],
+        label: paused ? `SSH exec · ${reason}` : "SSH exec",
+        tip: ["SSH execution, one way", `${local.id} → ${id}`, dispatchNote],
       });
     }
   }
@@ -647,137 +839,219 @@ export function floorModel(e: Evidence): FloorModel | null {
   };
 }
 
+/** Display names for known trace backends; unknown ids pass through. */
+export const BACKEND_LABELS: Record<string, string> = {
+  local: "Local",
+  "keel-hub": "Keel Hub",
+  langfuse: "Langfuse",
+  phoenix: "Phoenix",
+  mlflow: "MLflow",
+  otlp: "OTLP",
+};
+export const backendLabel = (id: string) => BACKEND_LABELS[id] ?? id;
+
+/**
+ * Backends without a managed collector (Local, Keel Hub, Langfuse, Phoenix)
+ * return `{topology, reader_status, healthy, warnings}` and no `collector`.
+ */
+export function readerOnlyBackend(report: Api | null): string | null {
+  if (!report || report.status || report.collector) return null;
+  if (report.reader_status == null) return null;
+  return String(report.topology?.engine ?? "trace reader");
+}
+
 export function tracingState(tracing: Api | null): [string, string, string] {
   if (!tracing) return ["Checking…", "pending", "Trace pipeline"];
   if (tracing.status === "unconfigured")
     return ["Unconfigured", "pending", "No trace store declared"];
   if (tracing.status)
     return ["Unavailable", "bad", "Tracing status probe failed"];
+  const reader = readerOnlyBackend(tracing);
+  const warnings = Array.isArray(tracing.warnings) ? tracing.warnings : [];
+  if (reader) {
+    const mode = `Reader-only mode (${backendLabel(reader)})`;
+    return tracing.healthy
+      ? ["Healthy", "good", mode]
+      : [
+          "Degraded",
+          "warn",
+          `${mode} · reader ${words(String(tracing.reader_status))}`,
+        ];
+  }
   return tracing.healthy
     ? ["Healthy", "good", "Pipeline delivering"]
-    : ["Degraded", "warn", plural(tracing.warnings.length, "warning")];
+    : ["Degraded", "warn", plural(warnings.length, "warning")];
 }
 
 export function conduitModel(e: Evidence): ConduitModel & {
   report: Api | null;
   topology: Api | null;
+  readerOnly: string | null;
+  issues: Record<string, ConduitIssue[]>;
 } {
-  const declared = e.shell?.topology.tracing;
+  const declared = e.shell?.topology?.tracing;
   const report = e.tracing && !e.tracing.status ? e.tracing : null;
+  const readerOnly = readerOnlyBackend(report);
+  const readerOk = report?.reader_status === "ok";
   const topology = report?.topology ?? declared ?? null;
-  const harnesses: Record<string, Api> = report?.harnesses ?? {
-    claude: null,
-    codex: null,
-  };
-  const sources = Object.entries(harnesses).map(([name, state]) => {
-    const [sub, tone] = !state
-      ? ["Not probed", ""]
-      : state.aligned
-        ? ["Aligned", "good"]
-        : state.present
-          ? ["Misaligned", "warn"]
-          : ["No config", "bad"];
+  const issues = conduitIssues(report);
+  // A part with no reading is either unset or simply not checked yet.
+  const unread: [string, string] = [
+    topology ? "Not checked" : "Not set up",
+    "",
+  ];
+  const unset: [string, string] = ["Not set up", ""];
+  const rawHarnesses: Record<string, Api> = report?.harnesses ?? {};
+  const orderedKeys = ["claude", "codex", "antigravity"];
+  const allKeys = [
+    ...orderedKeys,
+    ...Object.keys(rawHarnesses).filter((k) => !orderedKeys.includes(k)),
+  ];
+  const part = (
+    id: string,
+    title: string,
+    term: string,
+    [sub, tone]: [string, string],
+    live: boolean,
+    caption?: string,
+  ): ConduitNode => {
+    const flagged = tone === "good" && issues[id]?.length;
     return {
-      id: `harness:${name}`,
-      title: harnessName(name),
-      sub,
-      tone,
-      live: Boolean(state?.aligned),
+      id,
+      title,
+      term,
+      sub: flagged ? "Has warnings" : sub,
+      tone: flagged ? "warn" : tone,
+      live,
+      caption,
+      optional: sub === unset[0],
     };
+  };
+  const sources = allKeys.map((name) => {
+    const state = rawHarnesses[name] ?? null;
+    return part(
+      `harness:${name}`,
+      harnessName(name),
+      "Agent that sends traces",
+      !state
+        ? unread
+        : state.status === "auth_required"
+          ? ["Signed out", "warn"]
+          : state.aligned
+            ? ["Connected", "good"]
+            : state.present
+              ? ["Out of sync", "warn"]
+              : unset,
+      Boolean(state?.aligned),
+    );
   });
   const flowing = sources.some(({ live }) => live);
   const port = topology?.redactor_port;
   const serve = report?.tailscale_serve;
-  const ready = report?.collector.ready.http_status === 200;
-  const health = report?.collector.health ?? {};
-  const count = (value: number | null) => Number(value ?? 0).toLocaleString();
+  const ready = report?.collector?.ready?.http_status === 200;
+  // Backends without a collector still report through their trace reader.
+  const direct =
+    Boolean(readerOnly) ||
+    (readerOk &&
+      report?.healthy === true &&
+      report?.collector?.ready?.http_status == null);
   const ingest = Boolean(serve?.ingest_advertised);
   const check = report?.ui_host_check?.http_status;
-  const counters: Line[] =
-    health.delivered_batches != null
-      ? [
-          [`accepted ${count(health.accepted_batches)}`, ""],
-          [`delivered ${count(health.delivered_batches)}`, "good"],
-          [
-            `dropped ${count(health.dropped_batches)}`,
-            health.dropped_batches ? "bad" : "",
-          ],
-        ]
-      : [];
-  const through = flowing && ingest && ready;
+  const delivered = report?.collector?.health?.delivered_batches;
+  const signIn: [string, string] = ["Signed out", "warn"];
+  const remote = part(
+    "manifold",
+    "Remote access",
+    "Tailnet manifold (Tailscale Serve ingest)",
+    !serve
+      ? unread
+      : ingest
+        ? ["Connected", "good"]
+        : issues.manifold
+          ? ["Not shared", "warn"]
+          : unset,
+    flowing && ingest,
+    "Tailscale",
+  );
+  const through =
+    flowing && ready && (ingest || Boolean(serve && remote.optional));
   const hops = [
-    {
-      id: "valve",
-      glyph: "valve",
-      title: "Redactor filter valve",
-      sub: port != null ? `127.0.0.1:${port}` : "Not declared",
-      tone: !topology ? "" : port != null ? "good" : "warn",
-      live: flowing,
-      redacts: port != null,
-      stamp: port != null ? "[REDACTED]" : "",
-    },
-    {
-      id: "manifold",
-      glyph: "manifold",
-      title: "Tailnet manifold",
-      sub: !serve
-        ? "Ingest VIP"
-        : ingest
-          ? "Ingest VIP advertised"
-          : "Ingest VIP not advertised",
-      tone: !serve ? "" : ingest ? "good" : "warn",
-      live: flowing && ingest,
-    },
-    {
-      id: "collector",
-      glyph: "collector",
-      title: "Collector",
-      sub: !report ? "Not probed" : ready ? "Ready" : "Not ready",
-      tone: !report ? "" : ready ? "good" : "bad",
-      live: through,
-      // Counters appear only when the collector reports them.
-      badges: counters,
-    },
+    part(
+      "valve",
+      "Privacy filter",
+      `Redactor filter valve${port != null ? ` · 127.0.0.1:${port}` : ""}`,
+      port != null
+        ? ["On", "good"]
+        : !topology || direct
+          ? unset
+          : ["Off", "warn"],
+      flowing,
+      "Hides secrets",
+    ),
+    remote,
+    part(
+      "collector",
+      direct ? "Trace reader" : "Trace collector",
+      direct ? "Reader-only mode" : "OTLP collector",
+      !report
+        ? unread
+        : direct
+          ? readerOk
+            ? ["Healthy", "good"]
+            : report.reader_status === "auth_required"
+              ? signIn
+              : ["No response", "warn"]
+          : ready
+            ? ["Healthy", "good"]
+            : ["No response", "bad"],
+      direct ? readerOk : through,
+      delivered != null
+        ? `${Number(delivered).toLocaleString()} delivered`
+        : "Receives runs",
+    ),
   ];
-  const store = report?.storage_diagnostics;
-  const storeTones: Record<string, string> = {
-    healthy: "good",
-    watch: "warn",
-    oversized: "bad",
+  const storeStates: Record<string, [string, string]> = {
+    healthy: ["Healthy", "good"],
+    watch: ["Getting large", "warn"],
+    oversized: ["Too large", "bad"],
   };
-  const sized: Line[] =
-    store?.db_bytes != null ? [[storage(store.db_bytes), ""]] : [];
-  const checked: Line[] =
-    check != null
-      ? [[`Host check ${check}`, [200, 401].includes(check) ? "good" : "warn"]]
-      : [];
   const branches = [
-    {
-      id: "store",
-      glyph: "store",
-      title: "Trace store",
-      sub: topology
-        ? `${topology.engine === "otlp" ? "OTLP" : "MLflow"} · :${topology.port}`
-        : "Not declared",
-      tone: store ? (storeTones[store.status] ?? "") : "",
-      live: through,
-      badges: sized,
-    },
-    {
-      id: "ui",
-      glyph: "screen",
-      title: "Trace UI",
-      sub: !serve
-        ? "UI VIP"
-        : serve.ui_advertised
-          ? "UI VIP advertised"
-          : "UI VIP not advertised",
-      tone: !serve ? "" : serve.ui_advertised ? "good" : "warn",
-      live: through && [200, 401].includes(check),
-      badges: checked,
-    },
+    part(
+      "store",
+      "Trace store",
+      `Trace store${topology?.port != null ? ` · port ${topology.port}` : ""}`,
+      e.traces?.status === "auth_required"
+        ? signIn
+        : (storeStates[report?.storage_diagnostics?.status] ??
+            // A store that just listed traces is answering.
+            (topology && e.traces?.status === "ok"
+              ? storeStates.healthy
+              : unread)),
+      direct ? readerOk : through,
+      topology
+        ? backendLabel(String(topology.engine ?? "mlflow"))
+        : "Keeps runs",
+    ),
+    part(
+      "ui",
+      "Trace viewer",
+      "Trace UI",
+      check === 403
+        ? ["Blocked", "warn"]
+        : check != null && ![200, 401].includes(check)
+          ? ["No response", "warn"]
+          : issues.ui
+            ? ["Not shared", "warn"]
+            : check != null || serve?.ui_advertised
+              ? ["Healthy", "good"]
+              : report && !topology?.ui_url
+                ? unset
+                : unread,
+      through && [200, 401].includes(check),
+      "Web page",
+    ),
   ];
-  return { sources, hops, branches, report, topology };
+  return { sources, hops, branches, report, topology, readerOnly, issues };
 }
 
 export type StackComponent = StackEntry & Api;
@@ -794,6 +1068,7 @@ export function stackEntries(e: Evidence): StackComponent[] {
       layer: "visibility",
       choice: "OpenTelemetry",
       status: topology.tracing ? "configured" : "disabled",
+      live_status: topology.tracing ? "configured" : "disabled",
       description:
         "Collect traces from the declared exporters at the primary trace store.",
       safety_invariant:
@@ -808,12 +1083,12 @@ export function stackEntries(e: Evidence): StackComponent[] {
       layer: "guardrails",
       choice: "keel",
       status: "configured",
+      live_status: governor ? "ready" : "configured",
       description:
         "Evaluate local worker admission from resource measurements.",
-      safety_invariant:
-        "Background spawns are allowed only when the local governor is GREEN.",
+      safety_invariant: GOVERNOR_SPAWN_RULE,
       detail: governor
-        ? `${governor.state} · Background spawns ${governor.allow_background_spawns ? "allowed" : "paused"} · Worker idle timeout ${governor.recommended_worker_idle_timeout_s} s.`
+        ? `${governor.state} · ${spawnWords(governor)} · Worker idle timeout ${governor.recommended_worker_idle_timeout_s} s.`
         : e.probing
           ? "Waiting for local resource measurements…"
           : "Local governor unavailable.",
@@ -825,6 +1100,7 @@ export function stackEntries(e: Evidence): StackComponent[] {
       layer: "runtime",
       choice: meta.config_loaded ? `Rung ${meta.rung}` : null,
       status: meta.config_loaded ? "configured" : "disabled",
+      live_status: meta.config_loaded ? "ready" : "disabled",
       description:
         "Run workers on the declared hosts within each host's resource limits.",
       safety_invariant:
@@ -837,6 +1113,7 @@ export function stackEntries(e: Evidence): StackComponent[] {
       layer: "runtime",
       choice: "launchd / systemd",
       status: schedules.length ? "configured" : "disabled",
+      live_status: schedules.length ? "configured" : "disabled",
       description:
         "Describe native timers for maintenance and resource checks.",
       safety_invariant:
@@ -930,24 +1207,87 @@ export const repoPath = (repo: Api): string =>
   typeof repo === "string" ? repo : String(repo?.path ?? "");
 
 export const projectKinds: Record<string, Line> = {
-  context_hub: ["Context hub", "good"],
-  member_repo: ["Member repo", ""],
-  unlinked: ["Unlinked", "warn"],
+  context_hub: ["Context hub", ""],
+  member_repo: ["Linked repo", ""],
+  unlinked: ["No context hub", "warn"],
 };
 export const scoreTone = (score: number) =>
   score >= 75 ? "good" : score >= 50 ? "warn" : "bad";
-export const needsAttention = (project: Api) =>
-  project.health_score < 50 ||
-  project.stage_0.broken_doc_links > 0 ||
-  project.hub_audit.missing_sections.length > 0;
+/** The repo checks in plain words. Scores below 75 surface the first gap. */
 export const stageRows = (stage: Api): [string, boolean][] => [
-  ["<100 ln", stage.under_100_lines],
-  ["rules", stage.has_path_rules],
-  ["gate", stage.has_gate_script],
-  ["conformance", stage.has_conformance_tests],
-  ["lockfile", stage.has_lockfile],
-  [`${stage.broken_doc_links} broken`, stage.broken_doc_links === 0],
+  ["Short instructions file", stage.under_100_lines],
+  ["Path-scoped rules", stage.has_path_rules],
+  ["One check script", stage.has_gate_script],
+  ["Structure tests", stage.has_conformance_tests],
+  ["Lockfile", stage.has_lockfile],
+  [
+    stage.broken_doc_links > 0
+      ? plural(stage.broken_doc_links, "broken doc link")
+      : "No broken doc links",
+    !stage.broken_doc_links,
+  ],
 ];
+/** One status tone and the single most useful reason for a repository. */
+export function projectHealth(project: Api): Line {
+  const { stage_0: stage, hub_audit: hub, health_score: score } = project;
+  const missing = hub?.missing_sections?.length ?? 0;
+  const tone = scoreTone(score);
+  const reason =
+    project.kind === "unlinked"
+      ? "Needs context hub"
+      : missing
+        ? `Context hub is missing ${plural(missing, "section")}`
+        : stage.broken_doc_links > 0
+          ? plural(stage.broken_doc_links, "broken doc link")
+          : tone === "good"
+            ? ""
+            : stage.has_gate_script === false
+              ? "Needs a check script"
+              : stage.has_conformance_tests === false
+                ? "Needs structure tests"
+                : stage.has_lockfile === false
+                  ? "Needs a lockfile"
+                  : stage.under_100_lines === false
+                    ? "Instructions file is missing or too long"
+                    : "Needs project basics";
+  return reason
+    ? [reason, tone === "bad" ? "bad" : "warn"]
+    : ["Healthy", "good"];
+}
+/** Pending MCP proposals surfaced via `/api/decisions` or `/api/method-evidence`. */
+export function pendingMcpProposals(source: Api | null | undefined): Api[] {
+  const list: Api[] = Array.isArray(source?.mcp_proposals)
+    ? source.mcp_proposals
+    : [];
+  const seen = new Set<string>();
+  return list.filter((item) => {
+    const id = String(item?.proposal_id ?? "");
+    if (!id || seen.has(id)) return false;
+    seen.add(id);
+    const status = String(item?.status ?? "pending_review");
+    return status === "pending_review" || status === "pending";
+  });
+}
+
+/** Pending MCP proposals on `/api/decisions` not already represented in `items`. */
+export function extraDecisionMcpProposals(
+  decisions: Api | null | undefined,
+  items: Api[],
+): Api[] {
+  const covered = new Set<string>();
+  for (const item of items) {
+    const paramId = item?.action_params?.proposal_id;
+    if (typeof paramId === "string" && paramId) covered.add(paramId);
+    const rawId = typeof item?.id === "string" ? item.id : "";
+    if (rawId.startsWith("mcp_proposal:")) {
+      covered.add(rawId.slice("mcp_proposal:".length));
+    }
+  }
+  return pendingMcpProposals(decisions).filter(
+    (item) => !covered.has(String(item.proposal_id)),
+  );
+}
+
 /** Catalog coverage needs explicit evidence; a repository name never implies an override. */
 export function catalogCoverage(project: Api): Line {
   const source = String(

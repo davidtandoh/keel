@@ -61,6 +61,8 @@ pub struct Metrics {
     pub ram_total_bytes: Option<u64>,
     pub ram_used_bytes: Option<u64>,
     pub swap_used_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swap_total_bytes: Option<u64>,
     pub free_disk_bytes: Option<u64>,
     pub load_1m: Option<f64>,
     pub cpu_cores: Option<u32>,
@@ -98,6 +100,22 @@ pub struct Tool {
     pub origin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest_parity: Option<bool>,
+}
+
+/// Include the pressure signals used for cold-swap admission, without sampling
+/// individual processes or invoking installed tools for their versions.
+pub fn local_snapshot(need_worker_count: bool) -> Result<System> {
+    read_diagnostic(
+        Target::local(),
+        if need_worker_count {
+            &["--memory"]
+        } else {
+            &["--memory", "--skip-workers"]
+        },
+        LOCAL_CHECK_TIMEOUT_S,
+        false,
+        false,
+    )
 }
 
 pub fn probe_local(with_tools: bool) -> Result<System> {
@@ -141,13 +159,7 @@ pub fn tailscale_running() -> bool {
 }
 
 pub fn tailnet_address(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [first, second, ..] = ip.octets();
-            first == 100 && (64..=127).contains(&second)
-        }
-        IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
-    }
+    keel::discover::tailnet_address(ip)
 }
 
 fn private_listener_address(ip: IpAddr) -> bool {
@@ -366,6 +378,15 @@ fn parse_system_with_sample_and_extra(
         let (present, version) = match value {
             "" => (false, None),
             "present" => (true, None),
+            banner
+                if name == "rex"
+                    && banner
+                        .trim_start()
+                        .to_ascii_lowercase()
+                        .starts_with("error:") =>
+            {
+                (true, None)
+            }
             version => (true, Some(version.to_owned())),
         };
         let (mut commit, origin, manifest_parity) = tool_metadata(name, &fields);
@@ -386,6 +407,7 @@ fn parse_system_with_sample_and_extra(
     let total = metric("ram_total_bytes").filter(|total| *total > 0);
     let used = metric("ram_used_bytes").filter(|used| total.is_some_and(|total| *used <= total));
     let swap_used_bytes = metric("swap_used_bytes");
+    let swap_total_bytes = metric("swap_total_bytes").filter(|total| *total > 0);
     let mut telemetry = SwapTelemetry {
         swap_used: swap_used_bytes,
         psi_some_avg10: fields
@@ -440,6 +462,7 @@ fn parse_system_with_sample_and_extra(
             ram_total_bytes: total,
             ram_used_bytes: used,
             swap_used_bytes,
+            swap_total_bytes,
             free_disk_bytes: metric("free_disk_bytes"),
             load_1m: fields
                 .get("load_1m")
@@ -861,9 +884,26 @@ fn tool_metadata(
     (commit, origin, manifest_parity)
 }
 
-// Use the same OS probes on both sides of SSH. Strip locale-dependent number
-// formatting and leave failed measurements empty for the Rust caller.
-const SYSTEM_PROBE: &str = r#"
+// Share the inventory search order with session backend discovery.
+macro_rules! tool_paths {
+    () => { r#"
+  # Append standard user/system tool directories so non-interactive SSH probes
+  # find user-installed CLIs without overriding explicit PATH fixtures.
+  for extra_dir in "${HOME:-}/.local/bin" "${HOME:-}/.cargo/bin" /opt/homebrew/bin /usr/local/bin; do
+    if [ -d "$extra_dir" ]; then
+      case ":$PATH:" in
+        *":$extra_dir:"*) ;;
+        *) PATH="$PATH:$extra_dir" ;;
+      esac
+    fi
+  done
+"# };
+}
+pub(crate) use tool_paths;
+
+// Use the same probes locally and over SSH. Leave failed measurements empty.
+const SYSTEM_PROBE: &str = concat!(
+    r#"
 set -eu
 swap_top=
 memory=
@@ -871,6 +911,14 @@ case "${1:-}" in
   --swap-top) swap_top=1; memory=1; shift ;;
   --memory) memory=1; shift ;;
 esac
+count_workers=1
+if [ "${1:-}" = --skip-workers ]; then count_workers=; shift; fi
+top_pid=
+# Only inventory needs a temporary workspace. The memory-only path stays read-only.
+if [ "$#" -gt 0 ]; then
+  probe_dir=$(mktemp -d) || exit 1
+  trap 'rm -rf -- "$probe_dir"' EXIT
+fi
 os=$(uname -s)
 printf 'os\t%s\narch\t%s\nhostname\t%s\n' "$os" "$(uname -m)" "$(hostname)"
 
@@ -891,15 +939,17 @@ case "$os" in
           printf "ram_used_bytes\t%.0f\n", (total - available) * 1024
         if (have_swap && have_free && swap >= swap_free)
           printf "swap_used_bytes\t%.0f\n", (swap - swap_free) * 1024
+        if (have_swap && swap > 0)
+          printf "swap_total_bytes\t%.0f\n", swap * 1024
         if (have_shmem) printf "shmem_bytes\t%.0f\n", shmem * 1024
       }' /proc/meminfo 2>/dev/null) || mem_out=
     [ -z "$mem_out" ] || printf '%s\n' "$mem_out"
+    awk 'NR == 1 && /^some / {
+      for (i = 1; i <= NF; i++) if ($i ~ /^avg10=/) {
+        sub(/^avg10=/, "", $i); printf "psi_some_avg10\t%s\n", $i
+      }
+    }' /proc/pressure/memory 2>/dev/null || :
     if [ -n "$memory" ]; then
-      awk 'NR == 1 && /^some / {
-        for (i = 1; i <= NF; i++) if ($i ~ /^avg10=/) {
-          sub(/^avg10=/, "", $i); printf "psi_some_avg10\t%s\n", $i
-        }
-      }' /proc/pressure/memory 2>/dev/null || :
       df -PkT /tmp 2>/dev/null | awk 'NR == 2 && $2 == "tmpfs" && $4 ~ /^[0-9]+$/ { printf "tmpfs_tmp_bytes\t%.0f\n", $4 * 1024 }' || :
     fi
     if [ -n "$swap_top" ] && printf '%s\n' "$mem_out" |
@@ -931,12 +981,10 @@ case "$os" in
         if (page > 0 && have_stored)
           printf "compressor_stored_bytes\t%.0f\n", stored * page
       }'
-    if [ -n "$memory" ]; then
-      /usr/bin/memory_pressure -Q 2>/dev/null | awk '/System-wide memory free percentage:/ {
-        gsub(/%/, "", $NF);
-        if ($NF ~ /^[0-9]+$/) print "memory_free_percent\t" $NF
-      }' || :
-    fi
+    /usr/bin/memory_pressure -Q 2>/dev/null | awk '/System-wide memory free percentage:/ {
+      gsub(/%/, "", $NF);
+      if ($NF ~ /^[0-9]+$/) print "memory_free_percent\t" $NF
+    }' || :
     swap_used=$(/usr/sbin/sysctl -n vm.swapusage 2>/dev/null | awk '
       { for (i = 1; i < NF - 1; i++) if ($i == "used" && $(i+1) == "=") {
           value = $(i+2); unit = substr(value, length(value), 1)
@@ -948,21 +996,29 @@ case "$os" in
       }') || swap_used=
     [ -z "$swap_used" ] || printf 'swap_used_bytes\t%s\n' "$swap_used"
     if [ -n "$swap_top" ] && [ "${swap_used:-0}" -ge 536870912 ] 2>/dev/null; then
-      /usr/bin/top -l 1 -o mem -n 8 -stats pid,cmprs,command 2>/dev/null | awk '
-        /^PID[[:space:]]+CMPRS/ { seen = 1; next }
-        seen && /^[[:space:]]*[0-9]+[[:space:]]+/ && count < 8 {
-          pid = $1; cmprs = $2;
-          sub(/^[[:space:]]*[0-9]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "");
-          sub(/[[:space:]]+$/, "");
-          if (length($0) > 0) {
-            printf "swap_proc_raw\t%s\t%s\t%s\n", pid, cmprs, $0;
-            count++;
-          }
-        }' || :
+      swap_sample() {
+        /usr/bin/top -l 1 -o mem -n 8 -stats pid,cmprs,command 2>/dev/null | head -c 65536 | awk '
+          /^PID[[:space:]]+CMPRS/ { seen = 1; next }
+          seen && /^[[:space:]]*[0-9]+[[:space:]]+/ && count < 8 {
+            pid = $1; cmprs = $2;
+            sub(/^[[:space:]]*[0-9]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "");
+            sub(/[[:space:]]+$/, "");
+            if (length($0) > 0) {
+              printf "swap_proc_raw\t%s\t%s\t%s\n", pid, cmprs, $0;
+              count++;
+            }
+          }' || :
+      }
+      if [ "$#" -gt 0 ]; then
+        swap_sample >"$probe_dir/swap.rows" &
+        top_pid=$!
+      else
+        swap_sample
+      fi
     fi
     ;;
 esac
-if command -v ps >/dev/null 2>&1; then
+if [ -n "$count_workers" ] && command -v ps >/dev/null 2>&1; then
   # The final line carries ps status so a failed or partial listing cannot report spare slots.
   { ps -axo comm= 2>/dev/null && echo complete || echo failed; } | awk '
     /(^|\/)(claude|codex)$/ { n++ }
@@ -972,16 +1028,9 @@ fi
 df -Pk "${HOME:-/}" | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { printf "free_disk_bytes\t%.0f\n", $4 * 1024 }'
 
 if [ "$#" -gt 0 ]; then
-  # Append standard user/system tool directories so non-interactive SSH probes
-  # find user-installed CLIs without overriding explicit PATH fixtures.
-  for extra_dir in "${HOME:-}/.local/bin" "${HOME:-}/.cargo/bin" /opt/homebrew/bin /usr/local/bin; do
-    if [ -d "$extra_dir" ]; then
-      case ":$PATH:" in
-        *":$extra_dir:"*) ;;
-        *) PATH="$PATH:$extra_dir" ;;
-      esac
-    fi
-  done
+"#,
+    tool_paths!(),
+    r#"
   if command -v tailscale >/dev/null 2>&1; then
     # Version goes to the tool table. Only the backend state leaves this probe.
     state=$(tailscale status --json 2>/dev/null | awk -F '"' '$2 == "BackendState" && !seen++ {print $4}')
@@ -1000,37 +1049,38 @@ if [ "${1:-}" = --firstmate-checkout ]; then
   firstmate_checkout=$2
   shift 2
 fi
-# Version commands can create caches even with --version. Use one private
-# directory per inventory and retain the real HOME only for discovery.
-if [ "$#" -gt 0 ]; then
-  probe_dir=$(mktemp -d) || exit 1
-  trap 'rm -rf -- "$probe_dir"' EXIT
-fi
 # Detailed status shares three seconds with memory sampling and row output.
 if [ -n "$memory" ]; then
   readonly version_timeout_seconds=1
 else
   readonly version_timeout_seconds=2
 fi
+# Cap output before writing it. A grandchild can inherit the pipe, so the
+# watchdog must bound the reader as well as the version command.
 version_probe() {
   stderr_only=
   if [ "$1" = --stderr ]; then stderr_only=1; shift; fi
   probe_file="$probe_dir/$tool.version"
+  mkfifo "$probe_file.pipe" || return 0
+  head -c 257 <"$probe_file.pipe" >"$probe_file" &
+  reader_pid=$!
   if [ -n "$stderr_only" ]; then
-    HOME="$probe_dir" "$@" >/dev/null 2>"$probe_file" &
+    HOME="$probe_dir" "$@" >/dev/null 2>"$probe_file.pipe" &
   else
-    HOME="$probe_dir" "$@" >"$probe_file" 2>&1 &
+    HOME="$probe_dir" "$@" >"$probe_file.pipe" 2>&1 &
   fi
   probe_pid=$!
-  ( sleep "$version_timeout_seconds"; if kill -0 "$probe_pid" 2>/dev/null; then
-      : > "$probe_file.timedout"
-      kill "$probe_pid" 2>/dev/null || :
-    fi ) >/dev/null 2>&1 &
+  (
+    sleep "$version_timeout_seconds"
+    : > "$probe_file.timedout"
+    kill "$probe_pid" "$reader_pid" 2>/dev/null || :
+  ) >/dev/null 2>&1 &
   watchdog_pid=$!
   wait "$probe_pid" 2>/dev/null || :
+  wait "$reader_pid" 2>/dev/null || :
   kill "$watchdog_pid" 2>/dev/null || :
   wait "$watchdog_pid" 2>/dev/null || :
-  if [ ! -e "$probe_file.timedout" ]; then head -c 257 "$probe_file"; fi
+  if [ ! -e "$probe_file.timedout" ]; then cat "$probe_file"; fi
 }
 tool_reading() {
   if [ "$tool" = firstmate ]; then
@@ -1106,22 +1156,31 @@ tool_reading() {
     fi
   fi
 }
-# Bound simultaneous version commands per host. Emit rows in input order
-# so an optional long service receipt cannot interleave with another tool.
-batch=0
-for tool do
-  tool_reading >"$probe_dir/$tool.row" &
-  batch=$((batch + 1))
-  if [ "$batch" -eq 4 ]; then
-    wait
-    batch=0
-  fi
-done
-wait
+# A subshell keeps batch waits independent of Darwin attribution. Reserve
+# one of the four slots for top and drain rows in their original order.
 if [ "$#" -gt 0 ]; then
+  (
+    slots=4
+    if [ -n "$top_pid" ]; then slots=3; fi
+    batch=0
+    for tool do
+      tool_reading >"$probe_dir/$tool.row" &
+      batch=$((batch + 1))
+      if [ "$batch" -eq "$slots" ]; then
+        wait
+        batch=0
+      fi
+    done
+    wait
+  )
+  if [ -n "$top_pid" ]; then
+    wait "$top_pid" || :
+    cat "$probe_dir/swap.rows"
+  fi
   for tool do cat "$probe_dir/$tool.row"; done
 fi
-"#;
+"#
+);
 
 #[cfg(test)]
 mod tests {
@@ -1237,6 +1296,63 @@ test ! -e "$HOME/.cache/tool""#
     }
 
     #[test]
+    fn darwin_inventory_overlaps_top_and_bounds_noisy_or_stalled_tools() -> Result<()> {
+        // The first version and top must meet at the FIFO. A serial runner
+        // would hit the outer deadline instead of producing the holder row.
+        let probe = SYSTEM_PROBE
+            .replace("/usr/bin/top ", "fixture_top ")
+            .replace("/usr/sbin/sysctl ", "fixture_sysctl ")
+            .replace("/usr/bin/vm_stat", "true")
+            .replace("/usr/bin/memory_pressure", "true");
+        let script = format!(
+            r#"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkfifo "$tmp/ready" "$tmp/stall"
+uname() {{ echo Darwin; }}
+fixture_sysctl() {{
+  case "$2" in
+    vm.swapusage) echo 'used = 800M free = 0M' ;;
+    *) echo 4 ;;
+  esac
+}}
+fixture_top() {{
+  read -r ready < "$tmp/ready"
+  printf 'PID CMPRS COMMAND\n123 500M fixture\n'
+}}
+tailscale() {{ echo '{{}}'; }}
+git() {{
+  echo ready > "$tmp/ready"
+  printf '%4096s\n' x
+}}
+rex() {{ echo 'Error: unknown flag: --version' >&2; return 1; }}
+uv() {{ echo 'partial version'; read -r blocked < "$tmp/stall"; }}
+(
+{probe}
+test "$(wc -c < "$probe_dir/git.version")" -eq 257
+)
+"#
+        );
+        let bytes =
+            Target::local().shell(&script, &["--swap-top", "--status", "git", "rex", "uv"], 5)?;
+        let output = std::str::from_utf8(&bytes)?;
+        assert!(
+            output.contains("swap_proc_raw\t123\t500M\tfixture"),
+            "{output}"
+        );
+        let report = parse_system(output, true)?;
+        let tools = report.tools.context("missing inventory")?;
+        assert!(tools["uv"].present && tools["uv"].version.is_none());
+        let extra = report.extra_tools.context("missing extra tools")?;
+        assert!(extra["rex"].present && extra["rex"].version.is_none());
+        assert!(
+            output.find("git\t") < output.find("rex\t")
+                && output.find("rex\t") < output.find("uv\t")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn worker_count_requires_a_complete_process_listing() -> Result<()> {
         for (listing, status, expected) in [
             ("sh\n", "0", Some(0)),
@@ -1328,8 +1444,16 @@ test ! -e "$HOME/.cache/tool""#
         );
 
         let resources = crate::schema::Resources::default();
+        assert!(
+            crate::decisions::host_pressure_items(&[("fixture", metrics, &resources)], None)
+                .is_empty()
+        );
+        let capped_resources = crate::schema::Resources {
+            cold_swap_ceiling_mb: Some(4096),
+            ..resources
+        };
         let items =
-            crate::decisions::host_pressure_items(&[("fixture", metrics, &resources)], None);
+            crate::decisions::host_pressure_items(&[("fixture", metrics, &capped_resources)], None);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].pressure_cause, Some("cold_process_swap"));
         assert_eq!(
@@ -1439,5 +1563,20 @@ test ! -e "$HOME/.cache/tool""#
         )
         .unwrap();
         assert_eq!(normal.metrics.swap_attribution.unwrap().cause, "normal");
+        assert_eq!(normal.metrics.active_memory_pressure, Some(false));
+        assert_eq!(normal.metrics.swap_total_bytes, None);
+
+        let linux_partition = parse_system(
+            &format!(
+                "os\tLinux\narch\tx86_64\nhostname\tworker\nswap_used_bytes\t{}\nswap_total_bytes\t{}\npsi_some_avg10\t0.25\n",
+                2 * gib,
+                8 * gib,
+            ),
+            false,
+        )
+        .unwrap();
+        assert_eq!(linux_partition.metrics.swap_used_bytes, Some(2 * gib));
+        assert_eq!(linux_partition.metrics.swap_total_bytes, Some(8 * gib));
+        assert_eq!(linux_partition.metrics.active_memory_pressure, Some(false));
     }
 }

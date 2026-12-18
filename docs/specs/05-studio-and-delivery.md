@@ -1,6 +1,8 @@
 # 05 · Studio and delivery guarantees
 
-Status — implementation in progress. The checks below define completion.
+Status — In progress
+
+The checks below define completion.
 
 An operator should see which work stopped, inspect the evidence and open the
 right tool without guessing whether an agent ran. A new adopter should be able

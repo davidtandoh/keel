@@ -118,21 +118,23 @@ fn obsidian_render_indexes_frontmatter_links_and_tags_within_the_vault() {
 #[test]
 fn front_door_and_voice_declarations_keep_tier_two_out_of_the_bridge() {
     let fixture = Fixture::new();
-    fixture.tool("grok-bot", "#!/bin/sh\nexit 99\n");
-    let config = "front_door: {adapter: grok-bot, enabled: true}\n";
+    fixture.tool("external-relay", "#!/bin/sh\nexit 99\n");
+    let config = "front_door: {adapter: external-relay, enabled: true}\n";
     let (ok, report) = fixture.run(config, &["check"]);
     assert!(ok, "{report}");
+    assert_eq!(slot(&report, "front_door")["status"], "ready");
     let descriptor = &slot(&report, "front_door")["descriptor"];
     assert_eq!(descriptor["mcp_argv"], json!(["keel", "mcp"]));
     assert_eq!(descriptor["mcp_access"], "read-only");
-    assert_eq!(descriptor["coordinator_bridge"], "firstmate-inbox");
+    assert_eq!(descriptor["coordinator_bridge"], "coordinator-inbox");
     assert_eq!(descriptor["backend_agnostic"], true);
     assert_eq!(descriptor["direct_shell"], false);
     assert_eq!(descriptor["tier2_authority"], false);
 
-    let voice = "voice: {enabled: true, provider: local, transport: keel-ui-webrtc, coordinator_bridge: firstmate-inbox, tier2_policy: visual-confirm}\n";
+    let voice = "voice: {enabled: true, provider: local, transport: keel-ui-webrtc, coordinator_bridge: coordinator-inbox, tier2_policy: visual-confirm}\n";
     let (ok, report) = fixture.run(voice, &["check"]);
     assert!(ok, "{report}");
+    assert_eq!(slot(&report, "voice")["status"], "experimental");
     assert_eq!(
         slot(&report, "voice")["descriptor"]["tier2_policy"],
         "visual-confirm"
@@ -143,7 +145,7 @@ fn front_door_and_voice_declarations_keep_tier_two_out_of_the_bridge() {
     );
     assert!(!ok);
     let (ok, _) = fixture.run(
-        "front_door: {adapter: grok-bot, enabled: true, direct_shell: true}\n",
+        "front_door: {adapter: external-relay, enabled: true, direct_shell: true}\n",
         &["check"],
     );
     assert!(!ok);
@@ -264,4 +266,36 @@ fn external_mcp_render_describes_the_configuration_boundary() {
     assert_eq!(descriptor["protocol"], "mcp");
     assert_eq!(descriptor["insertion_policy"], "read-only");
     assert_eq!(descriptor["retrieval_policy"], "explicit-tool");
+}
+
+#[test]
+fn relay_checks_accept_legacy_programs_and_component_selectors() {
+    for name in ["external-relay", "grok-bot"] {
+        let fixture = Fixture::new();
+        fixture.tool(name, "#!/bin/sh\nexit 99\n");
+        fs::write(
+            fixture.0.join("components.yaml"),
+            format!(
+                r#"schema_version: '2'
+components:
+  relay:
+    version: '1.0.0'
+    upstream: https://example.org/relay
+    binary_name: {name}
+    applies_to: {{adapter: 'front_door={name}'}}
+"#
+            ),
+        )
+        .unwrap();
+        let (ok, report) = fixture.run(
+            &format!("front_door: {{adapter: {name}, enabled: true}}\n"),
+            &["check", "--lock", "components.yaml"],
+        );
+        assert!(ok, "{report}");
+        assert_eq!(slot(&report, "front_door")["status"], "ready");
+        let alignment = &report["adapter_alignment"][0];
+        assert_eq!(alignment["choice"], "external-relay");
+        assert_eq!(alignment["component"], "relay");
+        assert_eq!(alignment["aligned"], true);
+    }
 }

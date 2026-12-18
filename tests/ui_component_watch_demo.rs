@@ -612,6 +612,23 @@ fi
     let group = &audit["finding_groups"]["dead_codex_project"];
     assert_eq!(group["count"], 10);
     assert_eq!(group["sample_paths"].as_array().unwrap().len(), 8);
+    let offline_inspect = view["inspect"]["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "offline")
+        .unwrap();
+    assert_eq!(offline_inspect["unavailable"], true);
+    assert!(offline_inspect["unavailable_reason"].is_string());
+    assert!(offline_inspect["error"].is_string());
+    let worker_inspect = view["inspect"]["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "worker")
+        .unwrap();
+    assert_eq!(worker_inspect["keel_installed"], false);
+    assert_eq!(worker_inspect["unavailable_reason"], "keel_not_installed");
     let timer = &view["schedules"][0];
     assert_eq!(timer["host"], "all");
     assert_eq!(timer["kind"], "inspect-clean");
@@ -713,7 +730,7 @@ fn ui_method_and_quota_cache_without_delaying_the_shell() {
 set -eu
 [ "$*" = '--json --no-credential-refresh' ]
 [ "$XDG_CACHE_HOME" = /dev/null ]
-[ "$TMPDIR" = /dev/null ]
+[ "${TMPDIR:-}" != /dev/null ]
 printf 'started\n' >> "$HOME/quota-started"
 while [ ! -f "$HOME/release-quota" ]; do /bin/sleep 0.01; done
 printf '%s\n' '{"providers":[{"provider":"claude","state":{"status":"auth_required","error":"PRIVATE_QUOTA","remedyCommand":"PRIVATE_QUOTA"}}]}'

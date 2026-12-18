@@ -1,6 +1,6 @@
 # Spec 04: Runtime Consolidation, Worktree Ergonomics, and Fleet Hygiene
 
-- **Status:** Draft — Ready for Review
+- **Status:** Implemented
 - **Date:** 2026-12-05
 - **Decision records:** ADR-0003, ADR-0006
 - **Terms:** `Glass`, `Session backend`, `Herdr`, `Fork`

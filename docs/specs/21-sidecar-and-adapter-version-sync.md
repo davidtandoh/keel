@@ -1,6 +1,8 @@
 # 21 · Sidecar and adapter drift, safety preflight, and owner delegation
 
-Status — Approved — Slice 1 and Slice 2 implemented under ADR-0022.
+Status — Implemented
+
+Both slices shipped under ADR-0022.
 
 ```text
 Pin truth (components.lock v2 / mise.toml / profile) + fleet.yaml + keel adapter

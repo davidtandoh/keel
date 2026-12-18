@@ -29,7 +29,7 @@ pub struct SourceOverride {
     pub fork: Option<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Fleet {
     #[schemars(extend("maxProperties" = 64))]
@@ -56,6 +56,7 @@ pub struct Fleet {
     pub factories: Vec<ProjectFactory>,
     #[serde(default)]
     pub knowledge: Knowledge,
+    #[serde(default)]
     pub method: Option<Method>,
     pub glass: Option<Glass>,
     pub front_door: Option<FrontDoor>,
@@ -73,7 +74,7 @@ pub struct Fleet {
     pub config_path: Option<PathBuf>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Quota {
     #[serde(default)]
@@ -172,7 +173,7 @@ pub enum SessionBackendKind {
     None,
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SessionBackendConfig {
     #[serde(default)]
@@ -289,7 +290,7 @@ impl Default for CiBudget {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub enum Version {
     #[serde(rename = "2")]
     Two,
@@ -309,12 +310,22 @@ impl JsonSchema for Version {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, PartialOrd)]
-#[serde(try_from = "u8")]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, PartialOrd)]
+#[serde(try_from = "u8", into = "u8")]
 pub enum Rung {
     One,
     Two,
     Three,
+}
+
+impl From<Rung> for u8 {
+    fn from(rung: Rung) -> Self {
+        match rung {
+            Rung::One => 1,
+            Rung::Two => 2,
+            Rung::Three => 3,
+        }
+    }
 }
 
 impl TryFrom<u8> for Rung {
@@ -340,7 +351,7 @@ impl JsonSchema for Rung {
     }
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Host {
     pub session_backend: Option<SessionBackendConfig>,
@@ -353,9 +364,10 @@ pub struct Host {
     pub capabilities: BTreeSet<Capability>,
     #[serde(default)]
     pub resources: Resources,
-    /// Absolute or home-relative Firstmate worktree on this host.
+    /// Absolute or home-relative path to the coordinator checkout on this host.
+    #[serde(rename = "coordinator_checkout", alias = "firstmate_checkout")]
     #[schemars(length(min = 2, max = 4096))]
-    pub firstmate_checkout: Option<String>,
+    pub coordinator_checkout: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -404,7 +416,7 @@ pub enum AiDlcMechanism {
 
 const AI_DLC_COMMAND_PATTERN: &str = r"^[^\u0000-\u001F\u007F-\u009F]+$";
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend(
     "if" = {"properties": {"mechanism": {"const": "custom"}}},
@@ -434,7 +446,7 @@ pub struct AiDlcConfig {
     pub require_human_phase_gates: bool,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectFactory {
     #[schemars(regex(pattern = "^[a-z0-9_-]{1,64}$"))]
@@ -646,8 +658,8 @@ pub enum Exposure {
 #[derive(Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tracing {
-    #[serde(default)]
-    pub engine: TracingEngine,
+    #[serde(default, rename = "engine")]
+    pub backend: TracingBackend,
     #[serde(default = "default_tracing_port")]
     #[schemars(range(min = 1024, max = 65535))]
     pub port: u16,
@@ -683,12 +695,55 @@ pub const fn default_spool_max_mb() -> u32 {
     50
 }
 
-#[derive(Debug, Default, Deserialize, JsonSchema, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
-pub enum TracingEngine {
+#[schemars(rename = "TracingEngine")]
+pub enum TracingBackend {
+    Local,
+    KeelHub,
+    Langfuse,
+    Phoenix,
     #[default]
     Mlflow,
     Otlp,
+}
+
+impl TracingBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::KeelHub => "keel-hub",
+            Self::Langfuse => "langfuse",
+            Self::Phoenix => "phoenix",
+            Self::Mlflow => "mlflow",
+            Self::Otlp => "otlp",
+        }
+    }
+
+    pub const fn default_port(self) -> u16 {
+        match self {
+            Self::Local => 7420,
+            Self::KeelHub | Self::Otlp => 4318,
+            Self::Langfuse => 3000,
+            Self::Phoenix => 6006,
+            Self::Mlflow => default_tracing_port(),
+        }
+    }
+
+    pub const fn protocol(self) -> &'static str {
+        match self {
+            Self::KeelHub => "http/json",
+            _ => "http/protobuf",
+        }
+    }
+
+    pub const fn ingest_path(self) -> &'static str {
+        match self {
+            Self::Local => "",
+            Self::Langfuse => "/api/public/otel/v1/traces",
+            _ => "/v1/traces",
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema, Serialize, PartialEq, Eq)]
@@ -699,7 +754,7 @@ pub enum TracingBindMode {
     Loopback,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Schedule {
     pub id: String,
@@ -729,7 +784,7 @@ pub enum ScheduleKind {
     StateBackup,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduleThresholds {
     pub max_swap_mb: Option<u32>,
@@ -737,7 +792,7 @@ pub struct ScheduleThresholds {
     pub max_orphan_proc_age_min: Option<u32>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OnBreach {
     #[serde(default)]
@@ -745,7 +800,7 @@ pub struct OnBreach {
     pub notify_target: Option<CoordinatorBridge>,
 }
 
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Knowledge {
     pub adapter: KnowledgeAdapter,
@@ -756,7 +811,7 @@ pub struct Knowledge {
     pub max_preload_tokens: Option<u32>,
 }
 
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum KnowledgeAdapter {
     #[default]
@@ -784,24 +839,37 @@ pub enum RetrievalPolicy {
     Hybrid,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Method {
     /// Local method checkout, relative to this manifest, absolute, or home-relative.
+    #[serde(default)]
     pub path: Option<String>,
     /// Directory of local backpass receipts, or a single JSONL file.
+    #[serde(default)]
     pub traces_path: Option<String>,
     /// Playbooks directory, relative to this manifest, absolute, or home-relative.
+    #[serde(default)]
     pub playbooks_path: Option<String>,
+    /// Optional PAK or method kit root directory, relative to this manifest, absolute, or home-relative.
+    #[serde(default)]
+    pub kit_root: Option<String>,
+    /// Additional skill root directories to discover skills from.
+    #[serde(default)]
+    #[schemars(length(max = 32))]
+    #[schemars(inner(length(min = 1, max = 4096)))]
+    pub skill_roots: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+pub type MethodConfig = Method;
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Glass {
     pub adapter: GlassAdapter,
 }
 
-#[derive(Debug, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum GlassAdapter {
     Omnigent,
@@ -810,7 +878,7 @@ pub enum GlassAdapter {
     Terminal,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FrontDoor {
     pub adapter: FrontDoorAdapter,
@@ -818,13 +886,22 @@ pub struct FrontDoor {
     pub enabled: bool,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum FrontDoorAdapter {
-    GrokBot,
+    #[serde(rename = "external-relay", alias = "grok-bot")]
+    ExternalRelay,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+impl FrontDoorAdapter {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ExternalRelay => "external-relay",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Voice {
     #[serde(default)]
@@ -844,25 +921,26 @@ pub enum VoiceProvider {
     Local,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum VoiceTransport {
     KeelUiWebrtc,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum CoordinatorBridge {
-    FirstmateInbox,
+    #[serde(rename = "coordinator-inbox", alias = "firstmate-inbox")]
+    CoordinatorInbox,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Tier2Policy {
     VisualConfirm,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Secrets {
     #[serde(default)]
@@ -871,7 +949,7 @@ pub struct Secrets {
     pub endpoint: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum SecretsProvider {
     #[default]
@@ -879,7 +957,7 @@ pub enum SecretsProvider {
     Infisical,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Previews {
     pub adapter: PreviewAdapter,
@@ -889,7 +967,7 @@ pub struct Previews {
     pub exposure: PreviewExposure,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum PreviewAdapter {
     TailscaleServe,
@@ -920,8 +998,14 @@ pub fn load_with_source(path: &Path) -> Result<(Fleet, String)> {
 }
 
 fn read_source(path: &Path) -> Result<String> {
-    let file = open_regular(path, OpenOptions::new().read(true), false)
-        .context("open fleet config (requires a regular, non-symlink file)")?;
+    let file = open_regular(path, OpenOptions::new().read(true), false).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            anyhow::anyhow!("config file not found: {}", path.display())
+        } else {
+            anyhow::Error::new(error)
+                .context("open fleet config (requires a regular, non-symlink file)")
+        }
+    })?;
     ensure!(
         file.metadata()?.len() <= MAX_CONFIG_BYTES as u64,
         "fleet config exceeds 1 MiB"
@@ -947,7 +1031,7 @@ pub fn parse_factory(body: &str, fleet: &Fleet) -> Result<ProjectFactory> {
     Ok(factory)
 }
 
-fn parse_document(body: &str) -> Result<(Fleet, serde_yaml_ng::Value)> {
+pub fn parse_document(body: &str) -> Result<(Fleet, serde_yaml_ng::Value)> {
     ensure!(body.len() <= MAX_CONFIG_BYTES, "fleet config exceeds 1 MiB");
     check_yaml(body)?;
     // A YAML mapping rejects duplicate keys before deserialization into a Rust map.
@@ -986,6 +1070,11 @@ fn parse_document(body: &str) -> Result<(Fleet, serde_yaml_ng::Value)> {
                 }
             }
         }
+    }
+    if let Some(tracing) = &mut fleet.topology.tracing
+        && document["topology"]["tracing"].get("port").is_none()
+    {
+        tracing.port = tracing.backend.default_port();
     }
     fleet.validate()?;
     // FNV-1a identifies the exact source revision for receipts.
@@ -1093,6 +1182,32 @@ pub fn valid_ssh(identity: &str) -> bool {
         && host.bytes().all(|c| {
             c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.') || (c == b'_' && user.is_none())
         })
+}
+
+pub(crate) fn is_loopback_origin(endpoint: &str) -> bool {
+    let Some(authority) = endpoint
+        .strip_prefix("http://")
+        .or_else(|| endpoint.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+pub fn hub_origin(primary: &str, connection: &Connection, port: u16) -> String {
+    let address = match connection {
+        Connection::Local {} => primary,
+        Connection::Ssh { identity } => identity.rsplit('@').next().unwrap_or(primary),
+    };
+    format!("https://{address}:{port}")
 }
 
 fn valid_tracing_endpoint(endpoint: &str) -> bool {
@@ -1476,7 +1591,7 @@ impl Fleet {
                     "host entry {number}: capability {capability:?} requires a higher rung"
                 );
             }
-            if let Some(path) = &host.firstmate_checkout {
+            if let Some(path) = &host.coordinator_checkout {
                 ensure!(
                     path.len() <= 4096
                         && path
@@ -1487,7 +1602,7 @@ impl Fleet {
                                     && !relative.split('/').any(|part| part == "..")
                             })
                         && !path.chars().any(char::is_control),
-                    "host {id}: firstmate_checkout must be an absolute or ~/ path without parent traversal or control characters"
+                    "host {id}: coordinator_checkout must be an absolute or ~/ path without parent traversal or control characters"
                 );
             }
             host.resources
@@ -1554,6 +1669,31 @@ impl Fleet {
         }
         if let Some(tracing) = &self.topology.tracing {
             require_host(&tracing.primary_host, "topology.tracing.primary_host")?;
+            ensure!(
+                tracing.backend != TracingBackend::KeelHub
+                    || tracing.bind_mode == TracingBindMode::TailnetOnly,
+                "keel-hub requires tailnet-only tracing"
+            );
+            ensure!(
+                tracing.backend != TracingBackend::Local
+                    || (matches!(
+                        self.hosts[&tracing.primary_host].connection,
+                        Connection::Local {}
+                    ) && tracing.export_from.is_empty()),
+                "local tracing requires a local host without exporters"
+            );
+            ensure!(
+                matches!(
+                    tracing.backend,
+                    TracingBackend::Mlflow | TracingBackend::Otlp
+                ) || (tracing.experiment_id.is_none() && tracing.redactor_port.is_none()),
+                "experiment_id and redactor_port require MLflow-compatible tracing"
+            );
+            ensure!(
+                tracing.backend != TracingBackend::Local
+                    || (tracing.ingest_url.is_none() && tracing.ui_url.is_none()),
+                "local tracing cannot use external routes"
+            );
             if let Some(id) = &tracing.experiment_id {
                 ensure!(
                     valid_experiment_id(id),
@@ -1605,6 +1745,17 @@ impl Fleet {
                 tracing.bind_mode != TracingBindMode::Loopback || tracing.export_from.is_empty(),
                 "loopback tracing cannot serve remote exporters"
             );
+            if !tracing.export_from.is_empty()
+                && let Some(origin) = tracing
+                    .ingest_url
+                    .as_ref()
+                    .or(self.hosts[&tracing.primary_host].tracing_endpoint.as_ref())
+            {
+                ensure!(
+                    !is_loopback_origin(origin),
+                    "remote exporters require a reachable tracing origin, not loopback"
+                );
+            }
             for host in &tracing.export_from {
                 require_host(host, "topology.tracing.export_from")?;
                 ensure!(
@@ -1657,6 +1808,24 @@ impl Fleet {
                 ensure!(
                     !path.trim().is_empty() && path.len() <= 4096,
                     "{field} must be 1 to 4096 bytes"
+                );
+            }
+        }
+        if let Some(method) = &self.method {
+            if let Some(kit_root) = &method.kit_root {
+                ensure!(
+                    !kit_root.trim().is_empty() && valid_factory_path(kit_root),
+                    "invalid method.kit_root path"
+                );
+            }
+            ensure!(
+                method.skill_roots.len() <= 32,
+                "method.skill_roots must contain at most 32 entries"
+            );
+            for skill_root in &method.skill_roots {
+                ensure!(
+                    !skill_root.trim().is_empty() && valid_factory_path(skill_root),
+                    "invalid method.skill_roots path"
                 );
             }
         }

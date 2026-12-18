@@ -308,12 +308,63 @@ pub fn check(
     });
 
     let swap = system.metrics.swap_used_bytes;
+    let active_pressure = system.metrics.active_memory_pressure == Some(true)
+        || system
+            .metrics
+            .swap_attribution
+            .as_ref()
+            .is_some_and(|entry| entry.cause == "active_pressure");
+    let tmpfs_bloat = system
+        .metrics
+        .swap_attribution
+        .as_ref()
+        .is_some_and(|entry| entry.cause == "tmpfs_bloat");
+    let partition_percent = swap
+        .zip(system.metrics.swap_total_bytes)
+        .filter(|(used, total)| *total > 0 && *used <= *total)
+        .map(|(used, total)| (u128::from(used) * 100 / u128::from(total)) as u64);
+    let explicit_ceiling_breach = resources.cold_swap_ceiling_mb.is_some_and(|ceiling_mb| {
+        swap.is_some_and(|bytes| bytes > u64::from(ceiling_mb) * crate::schema::MIB)
+    });
     checks.push(match swap {
-        Some(bytes) if bytes <= u64::from(resources.max_swap_mb) * crate::schema::MIB =>
-            Check::pass("swap", format!("{:.2} GiB used", bytes as f64 / GIB as f64)),
+        Some(bytes) if partition_percent.is_some_and(|pct| pct >= 85) => {
+            let pct = partition_percent.unwrap_or_default();
+            Check::issue(
+                "swap",
+                if pct >= 95 { Outcome::Fail } else { Outcome::Warn },
+                format!(
+                    "{:.2} GiB swap used ({pct}% of swap partition)",
+                    bytes as f64 / GIB as f64
+                ),
+                "Reduce concurrent workers or close memory-heavy processes before swap exhaustion.",
+            )
+        }
+        Some(bytes) if explicit_ceiling_breach => Check::issue(
+            "swap",
+            Outcome::Fail,
+            format!(
+                "{:.2} GiB cold swap exceeds configured {} MiB ceiling",
+                bytes as f64 / GIB as f64,
+                resources.cold_swap_ceiling_mb.unwrap_or(0)
+            ),
+            "Adjust `cold_swap_ceiling_mb` in `fleet.yaml` or close cold processes.",
+        ),
+        Some(bytes)
+            if system.metrics.active_memory_pressure == Some(false)
+                && !active_pressure
+                && !tmpfs_bloat =>
+        {
+            Check::pass(
+                "swap",
+                format!("{:.2} GiB cold swap (no active pressure)", bytes as f64 / GIB as f64),
+            )
+        }
+        Some(bytes) if !active_pressure && !tmpfs_bloat && bytes <= u64::from(resources.max_swap_mb) * crate::schema::MIB => {
+            Check::pass("swap", format!("{:.2} GiB used", bytes as f64 / GIB as f64))
+        }
         Some(bytes) => {
             let mut detail = format!(
-                "{:.2} GiB used, above {} MiB target",
+                "{:.2} GiB used, above the {} MiB Yellow threshold",
                 bytes as f64 / GIB as f64,
                 resources.max_swap_mb
             );
@@ -335,23 +386,25 @@ pub fn check(
             }
             Check::issue(
                 "swap",
-                if bytes > resources.critical_swap_bytes() { Outcome::Fail } else { Outcome::Warn },
+                if bytes > resources.critical_swap_bytes() || active_pressure { Outcome::Fail } else { Outcome::Warn },
                 detail,
                 fix,
             )
         }
         None => Check::issue("swap", Outcome::Warn, "swap usage could not be measured", "Run `sysctl -n vm.swapusage` on macOS or inspect `/proc/meminfo` on Linux."),
     });
-    if let Some(attribution) = system
-        .metrics
-        .swap_attribution
-        .as_ref()
-        .filter(|entry| entry.cause == "active_pressure")
-    {
+    if active_pressure {
+        let summary = system
+            .metrics
+            .swap_attribution
+            .as_ref()
+            .map(|entry| entry.summary.as_str())
+            .filter(|summary| !summary.is_empty())
+            .unwrap_or("OS reported active memory pressure");
         checks.push(Check::issue(
             "memory_pressure",
             Outcome::Warn,
-            &attribution.summary,
+            summary,
             "Recheck memory pressure before starting more work.",
         ));
     }
@@ -403,7 +456,7 @@ pub fn tailnet_listeners(target: Target<'_>, tracing_port: u16) -> Check {
             ID,
             Outcome::Warn,
             format!(
-                "Managed TCP listeners bind outside loopback or Tailscale: {}",
+                "Check which service listens outside loopback or Tailscale on {}",
                 exposed.join(", ")
             ),
             "Bind strictly to loopback + tailscale serve or Tailscale IP",

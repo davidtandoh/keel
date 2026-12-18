@@ -35,6 +35,7 @@ pub enum Kind {
     },
     BackpassDataset {
         out_dir: PathBuf,
+        expected_sha256: String,
     },
     ProjectEval {
         project: PathBuf,
@@ -177,7 +178,15 @@ pub fn validate_kind(kind: &Kind, state: &Path) -> Result<()> {
             managed_fs::regular_file(config)?.context("config file missing")?;
         }
         Kind::CheckPins { config: None } => {}
-        Kind::BackpassDataset { out_dir } => {
+        Kind::BackpassDataset {
+            out_dir,
+            expected_sha256,
+        } => {
+            ensure!(
+                expected_sha256.len() == 64
+                    && expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid eval digest"
+            );
             ensure!(
                 out_dir.starts_with(state.join("datasets")),
                 "dataset output must be under state datasets"
@@ -258,8 +267,11 @@ pub fn preview(kind: &Kind) -> String {
                 .as_ref()
                 .map_or(String::new(), |p| format!("--config {} ", p.display()))
         ),
-        Kind::BackpassDataset { out_dir } => format!(
-            "keel backpass dataset --apply --out-dir {}",
+        Kind::BackpassDataset {
+            out_dir,
+            expected_sha256,
+        } => format!(
+            "keel retro dataset --frozen-findings --expected-sha256 {expected_sha256} --apply --out-dir {}",
             out_dir.display()
         ),
         Kind::ProjectEval { agent, project, .. } => format!(
@@ -312,18 +324,29 @@ fn load(dir: &Path) -> Result<Job> {
 }
 
 pub fn spawn(state: &Path, kind: Kind) -> Result<Job> {
+    spawn_after_admission(state, kind, None, || Ok(()))
+}
+
+pub fn spawn_after_admission(
+    state: &Path,
+    kind: Kind,
+    config: Option<&Path>,
+    before_create: impl FnOnce() -> Result<()>,
+) -> Result<Job> {
     managed_fs::check_directory(state)?;
-    if matches!(kind, Kind::WorkerDispatch { .. }) {
-        control::read(state)?.ensure_dispatch_allowed()?;
-    }
     validate_kind(&kind, state)?;
     let _admission = if matches!(kind, Kind::WorkerDispatch { .. }) {
-        let lock = control::lock_private_directory(state)?;
-        control::read(state)?.ensure_dispatch_allowed()?;
-        Some(lock)
+        Some(crate::run::admit(
+            state,
+            config,
+            crate::run::Policy::Standard,
+        )?)
     } else {
         None
     };
+    // Consume a confirmed plan only once the worker can launch. Keep the
+    // admission guard through spawn so a second probe cannot burn the plan.
+    before_create()?;
     let jobs = state.join("jobs");
     let _lock = managed_fs::lock_directory(&jobs, true)?;
     let id = new_id()?;
@@ -400,9 +423,14 @@ fn command_for(kind: &Kind) -> Result<Command> {
                 command.arg("--config").arg(config);
             }
         }
-        Kind::BackpassDataset { out_dir } => {
+        Kind::BackpassDataset {
+            out_dir,
+            expected_sha256,
+        } => {
             command
-                .args(["backpass", "dataset", "--apply", "--out-dir"])
+                .args(["retro", "dataset", "--frozen-findings", "--expected-sha256"])
+                .arg(expected_sha256)
+                .args(["--apply", "--out-dir"])
                 .arg(out_dir);
         }
         Kind::ProjectEval { project, agent, .. } => {
@@ -479,27 +507,7 @@ fn command_for(kind: &Kind) -> Result<Command> {
                     line.push(' ');
                     line.push_str(&crate::process::shell_word(arg));
                 }
-                command = Command::new("ssh");
-                command.args([
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "ConnectTimeout=5",
-                    "-o",
-                    "StrictHostKeyChecking=yes",
-                    "-o",
-                    "ClearAllForwardings=yes",
-                    "-o",
-                    "ForwardAgent=no",
-                    "-o",
-                    "ProxyCommand=none",
-                    "-o",
-                    "ProxyJump=none",
-                    "-T",
-                    "--",
-                    identity,
-                    &line,
-                ]);
+                command = keel::ssh::ssh_command(identity, 5, &line)?;
             } else {
                 command.current_dir(cwd).args(args);
                 if let Some(dir) = profile_config_dir {

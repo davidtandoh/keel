@@ -1,5 +1,6 @@
 //! One bounded preview and reconciliation over declared fleet drift.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -12,19 +13,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::method_sync::{self, Harness, Plan, Source};
+use crate::profile_sync::{BATCH_BUDGET, Bundle, Diff, MissingAssets, REQUEST_LIMIT};
 use crate::{accounts, jobs, managed_fs, probe, process::Target, schema, sessions};
 
 // Bound the round trip to the Keel binary already installed on a remote host.
 const HOST_TIMEOUT_SECONDS: u64 = 45;
 const MAX_HOST_SPEC_BYTES: usize = 16 * 1024;
+const MAX_RECEIPT_BYTES: usize = 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct HostSpec<'a> {
-    profiles: std::borrow::Cow<'a, [schema::AgentProfile]>,
+    profiles: Cow<'a, [schema::AgentProfile]>,
     method: Option<String>,
     spotlight: bool,
     apply: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_bundle: Option<Cow<'a, Bundle>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    passive_inventory: bool,
 }
 
 fn profile_path(home: &Path, config_dir: Option<&str>, harness: Harness) -> Result<PathBuf> {
@@ -81,12 +88,23 @@ fn plan_profile(
     )
 }
 
-fn sync_host(spec: HostSpec<'_>) -> Result<Vec<Value>> {
+fn sync_host(spec: HostSpec<'_>) -> Result<Value> {
     let home = managed_fs::absolute(&sessions::home()?)?;
     ensure!(
         spec.profiles.len() <= 16,
         "host sync supports at most 16 declared profiles"
     );
+    // Continuations carry assets only. Do not rerun PAK, profile creation,
+    // Spotlight or inventory probes for each chunk of a large tree.
+    if let Some(bundle) = spec.profile_bundle.as_deref().filter(|b| b.asset_batch) {
+        ensure!(
+            spec.profiles.is_empty() && spec.method.is_none() && !spec.spotlight,
+            "unexpected actions in profile asset batch"
+        );
+        return Ok(
+            json!({"actions":[], "missing_tools":[], "profiles_sync":bundle.sync(&home, spec.apply)?}),
+        );
+    }
     let source = spec
         .method
         .as_deref()
@@ -174,6 +192,11 @@ fn sync_host(spec: HostSpec<'_>) -> Result<Vec<Value>> {
             }
         }
     }
+    let diff = spec
+        .profile_bundle
+        .as_deref()
+        .map(|bundle| bundle.sync(&home, spec.apply))
+        .transpose()?;
     if spec.apply {
         plan.apply()?;
         for path in profiles {
@@ -183,17 +206,68 @@ fn sync_host(spec: HostSpec<'_>) -> Result<Vec<Value>> {
             crate::ops_files::create_new(&marker, b"", 0o600)?;
         }
     }
-    Ok(rows)
+    if spec.passive_inventory || diff.is_some() {
+        // Version probes use scratch files and quota probes can run a provider.
+        // Observe only executable presence and recent local account evidence.
+        let missing: Vec<_> = probe::TOOLS
+            .iter()
+            .filter(|tool| probe::local_executable(tool).is_none())
+            .collect();
+        let mut report = json!({"actions":rows,"missing_tools":missing,"account_actions":account_actions(&home)});
+        if let Some(diff) = diff {
+            report["profiles_sync"] = json!(diff);
+        }
+        return Ok(report);
+    }
+    Ok(Value::Array(rows))
+}
+
+fn account_actions(home: &Path) -> Vec<Value> {
+    let path = home.join(".local/state/keel/accounts/latest.json");
+    let recent = || -> Option<Value> {
+        managed_fs::regular_file_without_links(&path).ok()??;
+        let bytes =
+            crate::ops_files::read_bounded(&managed_fs::open_regular(&path).ok()?, 65536).ok()?;
+        let receipt: Value = serde_json::from_slice(&bytes).ok()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs_f64();
+        let age = now - receipt["timestamp"].as_f64()?;
+        (receipt["version"] == 1 && (-60.0..=900.0).contains(&age)).then_some(receipt)
+    };
+    let Some(receipt) = recent() else {
+        return Vec::new();
+    };
+    receipt["profiles"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, row)| {
+            let state = row["auth_state"].as_str()?;
+            (schema::valid_agent_profile_id(name)
+                && matches!(state, "keychain_locked" | "sign_in_required" | "stale"))
+            .then(|| json!({"profile":name,"reason":state}))
+        })
+        .take(16)
+        .collect()
 }
 
 #[derive(Args)]
 pub struct Options {
+    /// Fleet YAML path (default: ~/.config/keel/fleet.yaml).
     #[arg(long)]
-    pub config: PathBuf,
+    pub config: Option<PathBuf>,
+    /// Preview declared fleet drift without applying changes.
     #[arg(long, conflicts_with = "apply")]
     pub dry_run: bool,
+    /// Include portable harness preferences, trusted workspaces, skills and plugins.
+    #[arg(long)]
+    pub include_profiles: bool,
+    /// Reconcile declared drift on fleet hosts.
     #[arg(long)]
     pub apply: bool,
+    /// Emit machine-readable JSON.
     #[arg(long)]
     pub json: bool,
 }
@@ -202,12 +276,12 @@ pub struct Options {
 pub enum Command {
     /// Compare two supplied local files offline. Never sync or apply.
     Compare(crate::fleet_compare::Options),
+    /// Preview or reconcile declared profile, tool, and marker drift across fleet hosts.
     Sync(Options),
+    /// Deploy the Keel binary to compatible hosts in the fleet.
     DeploySelf(crate::fleet_deploy::Options),
     #[command(hide = true)]
-    SyncHost {
-        spec: String,
-    },
+    SyncHost { spec: String },
 }
 
 impl Command {
@@ -226,11 +300,23 @@ impl Command {
             Self::Sync(options) => run(options, out),
             Self::DeploySelf(options) => crate::fleet_deploy::run(options, out),
             Self::SyncHost { spec } => {
-                ensure!(
-                    spec.len() <= MAX_HOST_SPEC_BYTES,
-                    "host sync specification too large"
-                );
-                crate::json(out, &sync_host(serde_json::from_str(&spec)?)?)?;
+                let request = if spec == "-" {
+                    let bytes = crate::input::read_bounded(std::io::stdin().lock(), REQUEST_LIMIT)?;
+                    ensure!(
+                        bytes.len() <= REQUEST_LIMIT,
+                        "profile sync request too large (8 MiB limit)"
+                    );
+                    serde_json::from_slice(&bytes)
+                        .ok()
+                        .context("invalid profile sync request")?
+                } else {
+                    ensure!(
+                        spec.len() <= MAX_HOST_SPEC_BYTES,
+                        "host sync specification too large"
+                    );
+                    serde_json::from_str(&spec)?
+                };
+                crate::json(out, &sync_host(request)?)?;
                 Ok(ExitCode::SUCCESS)
             }
         }
@@ -259,50 +345,221 @@ fn method_path(fleet: &schema::Fleet, config: &Path) -> Option<String> {
     })
 }
 
-pub fn build(fleet: &schema::Fleet, config: &Path, apply: bool) -> Result<Value> {
+// Keep the original positional protocol for ordinary sync. Profile bytes
+// travel over stdin, never through a shell argument or a temporary file.
+fn inspect(host: &schema::Host, spec: HostSpec<'_>) -> Result<Value> {
+    if spec.passive_inventory || spec.profile_bundle.is_some() {
+        let bytes = serde_json::to_vec(&spec)?;
+        if spec.profile_bundle.is_some() && spec.apply {
+            ensure!(bytes.len() <= BATCH_BUDGET, "profile sync batch too large");
+        }
+        ensure!(
+            bytes.len() <= REQUEST_LIMIT,
+            "profile sync request too large (8 MiB limit)"
+        );
+        let mut report = match &host.connection {
+            schema::Connection::Local {} => sync_host(spec)?,
+            schema::Connection::Ssh { identity } => {
+                let mut command = keel::ssh::ssh_command(
+                    identity,
+                    5,
+                    r#"export PATH="$HOME/.local/bin:$PATH"; exec keel fleet sync-host -"#,
+                )?;
+                let (status, raw, _) = crate::process::bounded_output_with_stdin_bytes(
+                    &mut command,
+                    &bytes,
+                    HOST_TIMEOUT_SECONDS,
+                )?;
+                ensure!(
+                    status.success(),
+                    "remote profile sync failed (check the host's Keel version and profile paths)"
+                );
+                serde_json::from_slice(&raw).context("invalid remote profile response")?
+            }
+        };
+        ensure!(
+            report["actions"].is_array() && report["missing_tools"].is_array(),
+            "incomplete host inventory"
+        );
+        ensure!(
+            report.get("status").is_none_or(|s| s == "available"),
+            "host unavailable"
+        );
+        report["status"] = json!("available");
+        return Ok(report);
+    }
+    let rows = if matches!(host.connection, schema::Connection::Local {}) {
+        sync_host(spec)?
+    } else {
+        let spec = serde_json::to_string(&spec)?;
+        ensure!(
+            spec.len() <= MAX_HOST_SPEC_BYTES,
+            "host sync specification too large"
+        );
+        let (status, raw) = target(&host.connection).shell_status(
+            r#"export PATH="$HOME/.local/bin:$PATH"; exec keel fleet sync-host "$1""#,
+            &[&spec],
+            HOST_TIMEOUT_SECONDS,
+        )?;
+        let rows: Value = serde_json::from_slice(&raw)
+            .context("read remote sync response (the host needs an up-to-date Keel binary)")?;
+        ensure!(
+            status.success() && rows.is_array(),
+            "remote sync failed: {}",
+            rows["error"].as_str().unwrap_or("unexpected response")
+        );
+        rows
+    };
+    Ok(json!({"status":"available","actions":rows}))
+}
+
+fn inventory_report(
+    fleet: &schema::Fleet,
+    mut hosts: BTreeMap<String, Value>,
+    apply: bool,
+) -> Value {
+    let mut drift = Vec::new();
+    let mut actions = Vec::new();
+    let mut unavailable = Vec::new();
+    for (id, report) in &mut hosts {
+        if let Some(fields) = report.as_object_mut() {
+            if let Some(Value::Array(tools)) = fields.remove("missing_tools") {
+                for name in tools {
+                    if name.as_str().is_some_and(|n| probe::TOOLS.contains(&n)) {
+                        drift.push(json!({"host":id,"tool":name,"status":"missing"}));
+                    }
+                }
+            } else {
+                unavailable.push(id.clone());
+            }
+            if let Some(Value::Array(entries)) = fields.remove("account_actions") {
+                for mut action in entries.into_iter().filter(Value::is_object) {
+                    action["host"] = json!(id);
+                    actions.push(action);
+                }
+            }
+        }
+    }
+    json!({"status":if apply {"applied"} else {"planned"},"config_digest":fleet.config_digest,"hosts":hosts,"tool_drift":drift,"tool_probe_unavailable":unavailable,"human_actions":actions})
+}
+
+fn profile_diff(report: &Value) -> Result<Diff> {
+    Diff::deserialize(&report["profiles_sync"]).context("invalid profile sync response")
+}
+
+fn apply_assets(
+    host: &schema::Host,
+    missing: &MissingAssets<'_>,
+    report: &mut Value,
+) -> Result<()> {
+    let mut applied = profile_diff(report)?;
+    // The manifest comparison also counts aliases blocked by target-local links.
+    applied.excluded_secret_paths_skipped = missing.skipped;
+    let home = managed_fs::absolute(&sessions::home()?)?;
+    let skipped = Bundle::capture_missing_batches(&home, missing, |batch| {
+        let result = inspect(
+            host,
+            HostSpec {
+                profiles: Cow::Borrowed(&[]),
+                method: None,
+                spotlight: false,
+                apply: true,
+                profile_bundle: Some(Cow::Borrowed(batch)),
+                passive_inventory: false,
+            },
+        )?;
+        let diff = profile_diff(&result)?;
+        applied.missing_skills.extend(diff.missing_skills);
+        applied.missing_plugins.extend(diff.missing_plugins);
+        applied.excluded_secret_paths_skipped = applied
+            .excluded_secret_paths_skipped
+            .saturating_add(diff.excluded_secret_paths_skipped);
+        Ok(())
+    })?;
+    applied.excluded_secret_paths_skipped = applied
+        .excluded_secret_paths_skipped
+        .saturating_add(skipped);
+    applied.missing_skills.sort();
+    applied.missing_plugins.sort();
+    report["profiles_sync"] = json!(applied);
+    Ok(())
+}
+
+fn build(
+    fleet: &schema::Fleet,
+    config: &Path,
+    apply: bool,
+    bundle: Option<&Bundle>,
+    agent: bool,
+) -> Result<Value> {
+    ensure!(!agent || !apply, "agent previews are read-only");
     let method = method_path(fleet, config);
     let mut hosts = BTreeMap::new();
-    let inspect_host = |id: &str, host: &schema::Host, apply: bool| -> Result<Value> {
-        let spec = HostSpec {
-            profiles: (&fleet.agent_profiles[..]).into(),
-            method: method.clone(),
-            spotlight: host.resources.spotlight_exclude_managed_dirs,
-            apply,
-        };
-        let result = || -> Result<Value> {
-            if matches!(host.connection, schema::Connection::Local {}) {
-                return Ok(json!(sync_host(spec)?));
-            }
-            let spec = serde_json::to_string(&spec)?;
-            ensure!(
-                spec.len() <= MAX_HOST_SPEC_BYTES,
-                "host sync specification too large"
-            );
-            let (status, raw) = target(&host.connection).shell_status(
-                r#"export PATH="$HOME/.local/bin:$PATH"; exec keel fleet sync-host "$1""#,
-                &[&spec],
-                HOST_TIMEOUT_SECONDS,
-            )?;
-            let rows: Value = serde_json::from_slice(&raw)
-                .context("read remote sync response (the host needs an up-to-date Keel binary)")?;
-            ensure!(
-                status.success() && rows.is_array(),
-                "remote sync failed: {}",
-                rows["error"].as_str().unwrap_or("unexpected response")
-            );
-            Ok(rows)
-        };
-        result().with_context(|| format!("fleet sync host {id}"))
+    let passive_inventory = agent || bundle.is_some();
+    let sync = |host: &schema::Host, write, profile_bundle: Option<&Bundle>| {
+        inspect(
+            host,
+            HostSpec {
+                profiles: (&fleet.agent_profiles[..]).into(),
+                method: method.clone(),
+                spotlight: host.resources.spotlight_exclude_managed_dirs,
+                apply: write,
+                profile_bundle: profile_bundle.map(Cow::Borrowed),
+                passive_inventory,
+            },
+        )
     };
-    // Check every host before applying the first local or remote change.
+    // Keep the per-host selection through receipt validation. No writes before
+    // every peer has returned a complete, usable preview.
+    let mut plans = BTreeMap::new();
     for (id, host) in &fleet.hosts {
-        let rows = inspect_host(id, host, false)?;
-        hosts.insert(id.clone(), json!({"status":"available","actions":rows}));
+        let preview = sync(host, false, bundle).and_then(|report| {
+            if let Some(manifest) = bundle {
+                let missing = manifest.missing_targets(&profile_diff(&report)?)?;
+                if apply {
+                    plans.insert(id, missing);
+                }
+            }
+            Ok(report)
+        });
+        let report = match preview {
+            Ok(report) => report,
+            Err(_)
+                if !apply
+                    && (agent
+                        || (bundle.is_some()
+                            && matches!(host.connection, schema::Connection::Ssh { .. }))) =>
+            {
+                json!({"status":"unavailable","error":"Host preview unavailable"})
+            }
+            Err(e) => return Err(e).with_context(|| format!("fleet sync host {id}")),
+        };
+        hosts.insert(id.clone(), report);
+    }
+    if passive_inventory {
+        let preview = inventory_report(fleet, std::mem::take(&mut hosts), false);
+        if !apply {
+            return Ok(preview);
+        }
+        ensure!(
+            serde_json::to_vec(&preview)?.len() <= MAX_RECEIPT_BYTES,
+            "fleet sync receipt too large"
+        );
     }
     if apply {
+        let settings = bundle.map(Bundle::settings_only);
         for (id, host) in &fleet.hosts {
-            let rows = inspect_host(id, host, true)?;
-            hosts.insert(id.clone(), json!({"status":"available","actions":rows}));
+            let mut report = sync(host, true, settings.as_ref())
+                .with_context(|| format!("fleet sync host {id}"))?;
+            if bundle.is_some() {
+                let planned = plans.get(id).context("missing host preflight")?;
+                apply_assets(host, planned, &mut report)
+                    .with_context(|| format!("fleet sync host {id}"))?;
+            }
+            hosts.insert(id.clone(), report);
+        }
+        if passive_inventory {
+            return Ok(inventory_report(fleet, hosts, true));
         }
     }
     let accounts = accounts::collect(Some(fleet));
@@ -330,7 +587,10 @@ pub fn build(fleet: &schema::Fleet, config: &Path, apply: bool) -> Result<Value>
     let mut drift = Vec::new();
     let mut tool_probe_unavailable = Vec::new();
     for (id, host) in &fleet.hosts {
-        match probe::status(target(&host.connection), host.firstmate_checkout.as_deref()) {
+        match probe::status(
+            target(&host.connection),
+            host.coordinator_checkout.as_deref(),
+        ) {
             Err(_) => tool_probe_unavailable.push(id),
             Ok(system) => {
                 let mut versions = BTreeMap::new();
@@ -368,9 +628,76 @@ pub fn build(fleet: &schema::Fleet, config: &Path, apply: bool) -> Result<Value>
     )
 }
 
+fn snapshot() -> Result<Bundle> {
+    Bundle::capture_manifest(&managed_fs::absolute(&sessions::home()?)?)
+}
+
+/// Read-only projection for MCP. Never pass through peer-provided text,
+/// diagnostic messages, workspace names, paths or recovery commands.
+pub fn agent_plan(config: Option<&Path>, include_profiles: bool) -> Result<Value> {
+    let fleet = match config {
+        Some(path) => schema::load(path)?,
+        None => schema::parse(
+            "schema_version: '2'\nrung: 1\nhosts:\n  local: {profile: laptop, connection: {kind: local}}\n",
+        )?,
+    };
+    let bundle = include_profiles.then(snapshot).transpose()?;
+    let report = build(
+        &fleet,
+        config.unwrap_or(Path::new(".")),
+        false,
+        bundle.as_ref(),
+        true,
+    )?;
+    let mut hosts = Vec::new();
+    let home = sessions::home()?;
+    for (index, (id, host)) in fleet.hosts.iter().enumerate() {
+        let row = &report["hosts"][id];
+        let available = row["status"] == "available";
+        let private_id = matches!(
+            &host.connection,
+            schema::Connection::Ssh { identity }
+                if identity.split(['@', '.']).any(|part| part.eq_ignore_ascii_case(id))
+        ) || home.file_name().is_some_and(|name| name == id.as_str());
+        let label = if !available || private_id {
+            format!("host-{}", index + 1)
+        } else {
+            id.clone()
+        };
+        let diff = match &bundle {
+            Some(bundle) if available => bundle.agent_diff(profile_diff(row)?),
+            _ => Diff::default(),
+        };
+        let count = |key: &str| {
+            report[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|action| action["host"] == *id)
+                .count()
+        };
+        let pak = row["actions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|a| a["files"].as_array().into_iter().flatten())
+            .filter(|file| matches!(file["status"].as_str(), Some("created" | "updated")))
+            .count();
+        hosts.push(json!({
+            "id":label,"status":if available {"available"} else {"unavailable"},
+            "changed_setting_keys":diff.setting_keys,
+            "trusted_workspaces_to_add_count":diff.trusted_workspaces_added,
+            "missing_skills":diff.missing_skills,"missing_plugins":diff.missing_plugins,
+            "pak_changes_count":pak,"tool_drift_count":count("tool_drift"),
+            "human_actions_count":count("human_actions"),
+        }));
+    }
+    Ok(json!({"status":"planned","hosts":hosts}))
+}
+
 pub fn preview(config: &Path) -> Result<(String, Vec<PathBuf>, usize)> {
     let fleet = schema::load(config)?;
-    let report = build(&fleet, config, false)?;
+    let report = build(&fleet, config, false, None, false)?;
     let hosts = &report["hosts"];
     let bytes = serde_json::to_vec(hosts)?;
     let digest = crate::component::digest(bytes.as_slice(), 4 * 1024 * 1024)?;
@@ -401,18 +728,28 @@ pub fn preview(config: &Path) -> Result<(String, Vec<PathBuf>, usize)> {
 }
 
 pub fn run(options: Options, out: &mut impl Write) -> Result<ExitCode> {
-    let config = managed_fs::absolute(&options.config)?;
+    let config = managed_fs::absolute(&crate::resolve_existing_config(options.config.as_deref())?)?;
     let fleet = schema::load(&config)?;
-    let mut report = build(&fleet, &config, options.apply)?;
+    if options.include_profiles && options.apply {
+        managed_fs::check_directory(&jobs::state_dir()?.join("receipts"))?;
+    }
+    let bundle = options.include_profiles.then(snapshot).transpose()?;
+    let mut report = build(&fleet, &config, options.apply, bundle.as_ref(), false)?;
     if options.apply {
-        let home = sessions::home()?;
-        let dir = home.join(".keel/receipts");
+        let dir = if options.include_profiles {
+            jobs::state_dir()?.join("receipts")
+        } else {
+            sessions::home()?.join(".keel/receipts")
+        };
         let _lock = managed_fs::lock_directory(&dir, true)?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         let id = jobs::new_id()?;
         let path = dir.join(format!("fleet-sync-{id}.json"));
         let bytes = serde_json::to_vec(&report)?;
-        ensure!(bytes.len() <= 1024 * 1024, "fleet sync receipt too large");
+        ensure!(
+            bytes.len() <= MAX_RECEIPT_BYTES,
+            "fleet sync receipt too large"
+        );
         ensure!(
             managed_fs::regular_file(&path)?.is_none(),
             "receipt already exists"

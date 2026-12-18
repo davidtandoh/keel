@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -14,6 +14,9 @@ const MAX_SDP_BYTES: usize = 16 * 1024;
 // A stalled provider must release one of the UI's eight request slots promptly.
 const PROVIDER_DEADLINE: Duration = Duration::from_secs(8);
 const DEFAULT_ENDPOINT: &str = "https://api.openai.com/v1/realtime/calls";
+const DEFAULT_MODEL: &str = "gpt-realtime-2.1";
+// Bound the provider identifier independently of the SDP payload.
+const MAX_MODEL_BYTES: usize = 128;
 const TOOLS: [&str; 3] = ["fleet_status", "open_decisions", "queue_request"];
 
 #[derive(Deserialize)]
@@ -61,6 +64,16 @@ fn endpoint() -> Result<String> {
     Ok(value)
 }
 
+fn model_name(value: &str) -> Result<&str> {
+    // Trim space padding only. Tabs and line breaks must fail even at the edges.
+    let name = value.trim_matches(' ');
+    ensure!(
+        (1..=MAX_MODEL_BYTES).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_graphic()),
+        "voice model must contain 1 to 128 visible ASCII characters without whitespace"
+    );
+    Ok(name)
+}
+
 fn session(model: &str) -> Value {
     json!({
         "type":"realtime", "model":model,
@@ -73,24 +86,44 @@ fn session(model: &str) -> Value {
     })
 }
 
+fn resolve_api_key(
+    custom_endpoint: bool,
+    keel_key: Option<String>,
+    openai_key: Option<String>,
+) -> Result<String> {
+    let key = match keel_key {
+        Some(value) => value,
+        None if custom_endpoint => {
+            anyhow::bail!("KEEL_VOICE_API_KEY is required when KEEL_VOICE_ENDPOINT is set")
+        }
+        None => openai_key.context("voice API key unavailable")?,
+    };
+    ensure!(
+        !key.is_empty() && key.len() <= 4096,
+        "voice API key unavailable"
+    );
+    Ok(key)
+}
+
 pub fn exchange(offer: Offer) -> Result<Value> {
     ensure!(
         offer.sdp_offer.starts_with("v=0") && offer.sdp_offer.len() <= MAX_SDP_BYTES,
         "invalid SDP offer"
     );
-    let model = offer.model.as_deref().unwrap_or("gpt-realtime-2.1");
-    ensure!(
-        matches!(
-            model,
-            "gpt-realtime-2.1" | "gpt-realtime-2.1-mini" | "gpt-realtime" | "gpt-realtime-mini"
-        ),
-        "unsupported voice model"
-    );
-    let key = std::env::var("KEEL_VOICE_API_KEY").or_else(|_| std::env::var("OPENAI_API_KEY"))?;
-    ensure!(
-        !key.is_empty() && key.len() <= 4096,
-        "voice API key unavailable"
-    );
+    let configured = offer
+        .model
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("KEEL_VOICE_MODEL"));
+    let model = match &configured {
+        Some(name) => model_name(name.to_str().context("invalid voice model")?)?,
+        None => DEFAULT_MODEL,
+    };
+    let custom_endpoint = std::env::var_os("KEEL_VOICE_ENDPOINT").is_some();
+    let key = resolve_api_key(
+        custom_endpoint,
+        std::env::var("KEEL_VOICE_API_KEY").ok(),
+        std::env::var("OPENAI_API_KEY").ok(),
+    )?;
     let url = endpoint()?;
     let definition = session(model).to_string();
     let config = format!(
@@ -168,4 +201,48 @@ pub fn exchange(offer: Offer) -> Result<Value> {
             .status();
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_names_are_bounded_provider_identifiers() {
+        for id in [
+            "x",
+            "vendor/stream:beta-2.5",
+            DEFAULT_MODEL,
+            &"x".repeat(128),
+        ] {
+            assert_eq!(model_name(&format!(" {id} ")).unwrap(), id);
+        }
+        for invalid in [
+            "",
+            "  ",
+            "a b",
+            "a\t",
+            "\na",
+            "a\rb",
+            "a\0b",
+            "a\x7f",
+            "é",
+            &"x".repeat(129),
+        ] {
+            assert!(model_name(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn custom_voice_endpoint_requires_keel_voice_api_key() {
+        assert_eq!(
+            resolve_api_key(false, None, Some("openai-key".into())).unwrap(),
+            "openai-key"
+        );
+        assert_eq!(
+            resolve_api_key(true, Some("keel-key".into()), Some("openai-key".into())).unwrap(),
+            "keel-key"
+        );
+        assert!(resolve_api_key(true, None, Some("openai-key".into())).is_err());
+    }
 }

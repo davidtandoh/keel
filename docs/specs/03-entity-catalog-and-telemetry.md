@@ -1,6 +1,6 @@
 # Spec 03: Two-Tier Entity Catalog and Fleet-Wide Telemetry
 
-- **Status:** Draft — Ready for Review
+- **Status:** Implemented
 - **Date:** 2026-12-05
 - **Decision records:** ADR-0003
 - **Terms:** `Entity catalog`

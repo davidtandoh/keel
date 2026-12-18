@@ -1,8 +1,9 @@
 # 15 · Host health and worker admission
 
-Status — accepted by owner on 2026-12-14 under
-ADR-0016. Only the admission change
-below is approved for initial implementation.
+Status — Implemented
+
+The owner accepted the admission change under ADR-0016 on 2026-12-14.
+The live experiment requires separate approval.
 
 An owner should be able to leave a machine under load without another
 batch of workers making it worse. The active session must remain usable.

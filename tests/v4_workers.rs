@@ -131,7 +131,11 @@ fn day_zero_probes_local_processes_and_writes_no_state() {
     assert!(workers.iter().all(|row| row["host"] == "local"));
     assert!(workers.iter().any(|row| row["harness"] == "antigravity"));
     assert!(workers.iter().any(|row| row["harness"] == "kiro"));
-    assert!(workers.iter().any(|row| row["harness"] == "other"));
+    let other = workers
+        .iter()
+        .find(|row| row["harness"] == "other")
+        .unwrap();
+    assert_eq!(other["summary"], "Agent worker");
     assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
 }
 
@@ -192,7 +196,7 @@ esac
     assert!(!unknown.status.success());
     assert_eq!(
         serde_json::from_slice::<Value>(&unknown.stdout).unwrap()["error"],
-        "unknown worker host"
+        "unknown host 'unknown' — run keel host list"
     );
 }
 

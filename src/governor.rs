@@ -11,6 +11,16 @@ pub enum State {
     Red,
 }
 
+impl std::fmt::Display for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            State::Green => "GREEN",
+            State::Yellow => "YELLOW",
+            State::Red => "RED",
+        })
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Governor<'a> {
     pub state: State,
@@ -83,47 +93,81 @@ pub fn evaluate<'a>(metrics: &'a Metrics, policy: &Resources) -> Governor<'a> {
         .swap_attribution
         .as_ref()
         .is_some_and(|attribution| attribution.cause == "active_pressure");
+    let active_pressure = attribution_active || metrics.active_memory_pressure == Some(true);
     let explicit_no_pressure =
-        !attribution_active && metrics.active_memory_pressure == Some(false) && ram_healthy;
+        !active_pressure && metrics.active_memory_pressure == Some(false) && ram_healthy;
+    let swap_partition_pressured = match (metrics.swap_used_bytes, metrics.swap_total_bytes) {
+        (Some(used), Some(total)) if total > 0 && used <= total => {
+            let percent = u128::from(used) * 100;
+            if percent >= u128::from(total) * 95 {
+                assess(State::Red, "swap partition is at or above 95%".into());
+                true
+            } else if percent >= u128::from(total) * 85 {
+                assess(State::Yellow, "swap partition is at or above 85%".into());
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
     match metrics.swap_used_bytes {
-        Some(bytes) if ram_healthy && disk_healthy && explicit_no_pressure => {
-            if bytes > policy.cold_swap_ceiling_bytes() {
+        None => {
+            assess(State::Red, "swap measurement unavailable".into());
+        }
+        Some(bytes) if active_pressure => {
+            let critical_psi = metrics
+                .swap_attribution
+                .as_ref()
+                .and_then(|attr| attr.psi_some_avg10)
+                .is_some_and(|psi| psi >= 25.0);
+            let critical_free = metrics
+                .swap_attribution
+                .as_ref()
+                .and_then(|attr| attr.memory_free_percent)
+                .is_some_and(|free| free <= 5);
+            if bytes > policy.critical_swap_bytes() || critical_psi || critical_free {
                 assess(
                     State::Red,
                     format!(
-                        "cold swap exceeds {} MiB ceiling",
-                        policy.cold_swap_ceiling_bytes() / MIB
+                        "active OS memory pressure ({:.0} MiB swap)",
+                        bytes as f64 / MIB as f64
                     ),
+                );
+            } else {
+                assess(State::Yellow, "active OS memory pressure".into());
+            }
+        }
+        Some(bytes) if explicit_no_pressure && disk_healthy => {
+            if let Some(ceiling_mb) = policy.cold_swap_ceiling_mb
+                && bytes > u64::from(ceiling_mb) * MIB
+            {
+                assess(
+                    State::Red,
+                    format!("cold swap exceeds configured {ceiling_mb} MiB ceiling"),
+                );
+            }
+        }
+        Some(bytes) if !swap_partition_pressured => {
+            if bytes > policy.critical_swap_bytes() {
+                assess(
+                    State::Red,
+                    format!("swap exceeds {} MiB", policy.critical_swap_bytes() / MIB),
                 );
             } else if bytes > u64::from(policy.max_swap_mb) * MIB {
                 assess(
                     State::Yellow,
-                    format!(
-                        "cold swap exceeds {} MiB (no active pressure)",
-                        policy.max_swap_mb
-                    ),
+                    format!("swap exceeds {} MiB", policy.max_swap_mb),
                 );
             }
         }
-        Some(bytes) if bytes > policy.critical_swap_bytes() => {
-            assess(
-                State::Red,
-                format!("swap exceeds {} MiB", policy.critical_swap_bytes() / MIB),
-            );
-        }
-        Some(bytes) if bytes > u64::from(policy.max_swap_mb) * MIB => {
-            assess(
-                State::Yellow,
-                format!("swap exceeds {} MiB", policy.max_swap_mb),
-            );
-        }
-        None => {
-            assess(State::Red, "swap measurement unavailable".into());
-        }
         Some(_) => {}
     }
-    let soft_yellow_eligible =
-        state == State::Yellow && ram_healthy && disk_healthy && explicit_no_pressure;
+    let soft_yellow_eligible = state == State::Yellow
+        && ram_healthy
+        && disk_healthy
+        && explicit_no_pressure
+        && !swap_partition_pressured;
     let yellow_cap = u32::from(
         policy
             .yellow_max_background_workers
@@ -163,7 +207,44 @@ pub fn storage_pressure(
     metrics: &Metrics,
     policy: &Resources,
 ) -> impl Iterator<Item = (State, String)> {
+    let attribution_active = metrics
+        .swap_attribution
+        .as_ref()
+        .is_some_and(|attribution| attribution.cause == "active_pressure");
+    let active_pressure = attribution_active || metrics.active_memory_pressure == Some(true);
+    let partition_pressure = match (metrics.swap_used_bytes, metrics.swap_total_bytes) {
+        (Some(used), Some(total)) if total > 0 && used <= total => {
+            let percent = u128::from(used) * 100;
+            if percent >= u128::from(total) * 95 {
+                Some((State::Red, "swap partition is at or above 95%".into()))
+            } else if percent >= u128::from(total) * 85 {
+                Some((State::Yellow, "swap partition is at or above 85%".into()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
     let swap = match metrics.swap_used_bytes {
+        None => Some((State::Red, "swap measurement unavailable".into())),
+        Some(_) if partition_pressure.is_some() => partition_pressure,
+        Some(bytes) if !active_pressure && metrics.active_memory_pressure == Some(false) => policy
+            .cold_swap_ceiling_mb
+            .filter(|&ceiling_mb| bytes > u64::from(ceiling_mb) * MIB)
+            .map(|ceiling_mb| {
+                (
+                    State::Red,
+                    format!("cold swap exceeds configured {ceiling_mb} MiB ceiling"),
+                )
+            }),
+        Some(bytes) if active_pressure => Some((
+            if bytes > policy.critical_swap_bytes() {
+                State::Red
+            } else {
+                State::Yellow
+            },
+            "active OS memory pressure".into(),
+        )),
         Some(bytes) if bytes > policy.critical_swap_bytes() => Some((
             State::Red,
             format!("swap exceeds {} MiB", policy.critical_swap_bytes() / MIB),
@@ -172,7 +253,6 @@ pub fn storage_pressure(
             State::Yellow,
             format!("swap exceeds {} MiB", policy.max_swap_mb),
         )),
-        None => Some((State::Red, "swap measurement unavailable".into())),
         _ => None,
     };
     let disk = match metrics.free_disk_bytes {
@@ -266,62 +346,72 @@ mod tests {
     }
 
     #[test]
-    fn spec_20_cold_swap_calibration_and_opt_in_yellow_admission() {
+    fn cold_swap_without_active_pressure_stays_green_unless_explicitly_capped() {
         let mut metrics = metrics();
-        metrics.swap_used_bytes = Some(2048 * MIB);
+        metrics.swap_used_bytes = Some(6650 * MIB);
         metrics.active_memory_pressure = Some(false);
         metrics.active_workers = Some(0);
 
-        // Baseline default (yellow_max_background_workers = 0) stays blocked.
-        let baseline = evaluate(&metrics, &Resources::default());
-        assert_eq!(baseline.state, State::Yellow);
-        assert!(baseline.soft_yellow_eligible);
-        assert!(!baseline.allow_background_spawns);
-        assert!(baseline.housekeeping_nudge.is_none());
-        assert_eq!(baseline.recommended_worker_idle_timeout_s, 600);
+        // Default cold_swap_ceiling_mb: None keeps healthy cold swap Green telemetry only.
+        let report = evaluate(&metrics, &Resources::default());
+        assert_eq!(report.state, State::Green);
+        assert!(report.reasons.is_empty());
+        assert!(report.allow_background_spawns);
         assert!(
-            baseline
-                .reasons
-                .iter()
-                .any(|reason| reason.contains("cold swap exceeds"))
+            storage_pressure(&metrics, &Resources::default())
+                .next()
+                .is_none()
         );
 
-        // Opt-in throttled Yellow admission admits within cap and emits nudge.
+        // Explicit opt-in cold_swap_ceiling_mb still caps cold swap at Red when exceeded.
         let policy = Resources {
-            yellow_max_background_workers: 1,
             cold_swap_ceiling_mb: Some(4096),
             ..Resources::default()
         };
-        let admitted = evaluate(&metrics, &policy);
-        assert_eq!(admitted.state, State::Yellow);
-        assert!(admitted.soft_yellow_eligible);
-        assert!(admitted.allow_background_spawns);
-        assert_eq!(admitted.recommended_worker_idle_timeout_s, 600);
-        assert!(admitted.housekeeping_nudge.is_some());
-
-        // Reaching cap or missing worker count fails closed.
-        metrics.active_workers = Some(1);
-        assert!(!evaluate(&metrics, &policy).allow_background_spawns);
-        metrics.active_workers = None;
-        assert!(!evaluate(&metrics, &policy).allow_background_spawns);
-
-        // Unknown or active memory pressure fails closed even with worker headroom.
-        metrics.active_workers = Some(0);
-        metrics.active_memory_pressure = None;
-        let unknown_pressure = evaluate(&metrics, &policy);
-        assert!(!unknown_pressure.soft_yellow_eligible);
-        assert!(!unknown_pressure.allow_background_spawns);
-
-        metrics.active_memory_pressure = Some(true);
-        let active_pressure = evaluate(&metrics, &policy);
-        assert!(!active_pressure.soft_yellow_eligible);
-        assert!(!active_pressure.allow_background_spawns);
-
-        // Exceeding cold swap ceiling triggers Red regardless of pressure.
-        metrics.active_memory_pressure = Some(false);
+        metrics.swap_used_bytes = Some(4096 * MIB);
+        assert_eq!(evaluate(&metrics, &policy).state, State::Green);
         metrics.swap_used_bytes = Some(4096 * MIB + 1);
         let red = evaluate(&metrics, &policy);
         assert_eq!(red.state, State::Red);
         assert!(!red.allow_background_spawns);
+        assert!(
+            red.reasons
+                .iter()
+                .any(|reason| reason.contains("cold swap exceeds configured 4096 MiB ceiling"))
+        );
+
+        // Active OS memory pressure gates admission regardless of cold swap ceiling.
+        metrics.swap_used_bytes = Some(512 * MIB);
+        metrics.active_memory_pressure = Some(true);
+        let active_yellow = evaluate(&metrics, &Resources::default());
+        assert_eq!(active_yellow.state, State::Yellow);
+        assert!(!active_yellow.soft_yellow_eligible);
+        assert!(!active_yellow.allow_background_spawns);
+
+        metrics.swap_used_bytes = Some(4096 * MIB);
+        let active_red = evaluate(&metrics, &Resources::default());
+        assert_eq!(active_red.state, State::Red);
+        assert!(!active_red.allow_background_spawns);
+
+        // Linux swap partition exhaustion (85% Yellow / 95% Red) gates even with active pressure false.
+        metrics.active_memory_pressure = Some(false);
+        metrics.swap_total_bytes = Some(10 * GIB);
+        metrics.swap_used_bytes = Some(85 * GIB / 10);
+        assert_eq!(
+            evaluate(&metrics, &Resources::default()).state,
+            State::Yellow
+        );
+        metrics.swap_used_bytes = Some(95 * GIB / 10);
+        assert_eq!(evaluate(&metrics, &Resources::default()).state, State::Red);
+
+        // Unknown pressure keeps conservative max_swap_mb / red_swap_mb fallback.
+        metrics.swap_total_bytes = None;
+        metrics.active_memory_pressure = None;
+        metrics.swap_used_bytes = Some(2048 * MIB);
+        assert_eq!(
+            evaluate(&metrics, &Resources::default()).state,
+            State::Yellow
+        );
+        assert!(!evaluate(&metrics, &Resources::default()).allow_background_spawns);
     }
 }
