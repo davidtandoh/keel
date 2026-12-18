@@ -335,9 +335,16 @@ assert ns["classify_glass"]({}, []) == ("cli", None)
 fn cross_os_release_deploy_uses_verified_cached_artifact_without_remote_cargo() -> Result<()> {
     let fixture = Fixture::new("keel-cross-deploy")?;
     let ver = env!("CARGO_PKG_VERSION");
-    let target_dir = fixture.0.join(format!(
-        ".cache/keel/releases/{ver}/x86_64-unknown-linux-musl"
-    ));
+    // Mock a remote whose platform is opposite the host so the cross-OS
+    // copy_verified_release path is exercised on both Linux and macOS runners.
+    let (remote_os, remote_arch, remote_target) = if cfg!(target_os = "linux") {
+        ("Darwin", "arm64", "aarch64-apple-darwin")
+    } else {
+        ("Linux", "x86_64", "x86_64-unknown-linux-musl")
+    };
+    let target_dir = fixture
+        .0
+        .join(format!(".cache/keel/releases/{ver}/{remote_target}"));
     fs::create_dir_all(&target_dir)?;
     let cached_bin = target_dir.join("keel");
     fs::write(&cached_bin, "#!/bin/sh\necho 'keel 0.1.1-linux'\n")?;
@@ -369,10 +376,7 @@ fn cross_os_release_deploy_uses_verified_cached_artifact_without_remote_cargo() 
     let sums = fixture
         .0
         .join(format!(".cache/keel/releases/{ver}/SHA256SUMS"));
-    fs::write(
-        &sums,
-        format!("{bin_sha}  x86_64-unknown-linux-musl/keel\n"),
-    )?;
+    fs::write(&sums, format!("{bin_sha}  {remote_target}/keel\n"))?;
     ensure!(
         Command::new("ssh-keygen")
             .args(["-Y", "sign", "-f"])
@@ -396,7 +400,7 @@ fn cross_os_release_deploy_uses_verified_cached_artifact_without_remote_cargo() 
     fs::create_dir_all(&remote_home)?;
     let install_dir = remote_home.join("bin");
 
-    // Mock ssh simulating a Linux x86_64 worker with NO cargo and NO source checkout.
+    // Mock ssh simulating a worker on the opposite OS/arch with NO cargo and NO source checkout.
     fixture.script(
         "ssh",
         &format!(
@@ -407,19 +411,11 @@ shift
 [ "$1" = "worker.example" ] || exit 255
 shift
 export HOME="{}"
-uname() {{
-  case "${{1:-}}" in
-    -s) echo "Linux" ;;
-    -m) echo "x86_64" ;;
-    *) /usr/bin/uname "$@" ;;
-  esac
-}}
-export -f uname 2>/dev/null || true
 cat > "$HOME/.mock_uname.sh" <<'EOF'
 #!/bin/sh
 case "${{1:-}}" in
-  -s) echo "Linux" ;;
-  -m) echo "x86_64" ;;
+  -s) echo "{remote_os}" ;;
+  -m) echo "{remote_arch}" ;;
   *) /usr/bin/uname "$@" ;;
 esac
 EOF
@@ -428,7 +424,9 @@ mkdir -p "$HOME/.shim"
 cp "$HOME/.mock_uname.sh" "$HOME/.shim/uname"
 PATH="$HOME/.shim:$PATH" exec sh -c "$1"
 "#,
-            remote_home.display()
+            remote_home.display(),
+            remote_os = remote_os,
+            remote_arch = remote_arch
         ),
     )?;
 
@@ -465,7 +463,7 @@ hosts:
     let plan: Value = serde_json::from_slice(&plan_out.stdout)?;
     assert_eq!(plan["status"], "planned");
     assert_eq!(plan["hosts"][0]["strategy"], "copy_verified_release");
-    assert_eq!(plan["hosts"][0]["target"], "x86_64-unknown-linux-musl");
+    assert_eq!(plan["hosts"][0]["target"], remote_target);
     assert_eq!(plan["hosts"][0]["artifact_sha256"], bin_sha);
     assert_eq!(plan["hosts"][0]["signature_verified"], true);
 
