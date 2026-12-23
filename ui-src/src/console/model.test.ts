@@ -11,6 +11,7 @@ import {
   pipelineDiagram,
   stackDiagram,
 } from "../stage/stageEngine";
+import { fleetVerdict, hostStatus } from "../views/FloorMap";
 import { componentNames, harnessName } from "../vocab";
 import {
   catalogCoverage,
@@ -19,6 +20,7 @@ import {
   GOVERNOR_SPAWN_RULE,
   hardware,
   hostView,
+  controlPlaneLabel,
   mapLinks,
   providerView,
   spawnWords,
@@ -26,6 +28,14 @@ import {
   tracingState,
   type Evidence,
 } from "./model";
+
+describe("control plane label", () => {
+  it("uses the configured name and falls back to neutral copy", () => {
+    expect(controlPlaneLabel({ label: "Fleet console" })).toBe("Fleet console");
+    for (const plane of [undefined, {}, { label: null }, { label: " " }])
+      expect(controlPlaneLabel(plane)).toBe("Control plane");
+  });
+});
 
 describe("provider quota lanes", () => {
   it("keeps an unconfigured optional lane quiet", () => {
@@ -230,6 +240,27 @@ describe("dispatch and governor wording", () => {
       ...over,
     }) as Evidence;
 
+  it("draws a tracing topology that omits export_from instead of throwing", () => {
+    const ev = evidence({
+      shell: {
+        topology: { tracing: { primary_host: "alpha" } },
+        adapters: [],
+        schedules: [],
+        hosts_meta: { alpha: meta, beta: { ...meta, connection_kind: "ssh" } },
+        meta: { config_loaded: true, rung: 2 },
+      },
+      status: { hosts: [host, { ...host, id: "beta" }] },
+    });
+    const views = [
+      hostView(ev, host, meta),
+      hostView(ev, { ...host, id: "beta" }, meta),
+    ];
+    expect(views.map((view) => view.id)).toEqual(["alpha", "beta"]);
+    expect(mapLinks(ev, views).filter((link) => link.type === "trace")).toEqual(
+      [],
+    );
+  });
+
   it("uses three-state dispatch status and treats missing or empty control as unknown", () => {
     for (const control of [
       null,
@@ -315,106 +346,75 @@ describe("dispatch and governor wording", () => {
     expect(view.tip).not.toContain("Admission held");
   });
 
-  it("keeps cold swap OK without active pressure unless explicit ceiling or partition limit is exceeded", () => {
-    const coldHost = {
+  it("keeps swap telemetry advisory with or without a Linux partition total", () => {
+    const governor = { state: "GREEN", allow_background_spawns: true };
+    for (const total of [undefined, 10 * GIB]) {
+      for (const used of [0, 9.8 * GIB, undefined]) {
+        const machine = {
+          ...host,
+          data: {
+            metrics: {
+              ...host.data.metrics,
+              swap_used_bytes: used,
+              swap_total_bytes: total,
+              active_memory_pressure: false,
+            },
+          },
+        };
+        const gauge = hardware(machine, meta, governor).find(
+          (g) => g.key === "swap",
+        );
+        expect(gauge?.reference).toContain("does not gate jobs");
+        expect(gauge?.tone).toBe(
+          used == null ? "pending" : used === 0 ? "good" : "warn",
+        );
+        expect(hostView(evidence({ governor }), machine, meta).red).toBe(false);
+      }
+    }
+  });
+
+  it("keeps a GREEN machine with high swap unflagged on the Floor map", () => {
+    const withMetrics = (over: Record<string, number>) => ({
       ...host,
-      data: {
-        metrics: {
-          ...host.data.metrics,
-          swap_used_bytes: 6.5 * GIB,
-          active_memory_pressure: false,
-        },
-      },
-    };
-    const greenGov = {
-      state: "GREEN",
-      allow_background_spawns: true,
-      soft_yellow_eligible: false,
-    };
-    const defaultSwapGauge = hardware(coldHost, meta, greenGov).find(
-      (g) => g.key === "swap",
-    );
-    expect(defaultSwapGauge?.tone).toBe("good");
-    expect(defaultSwapGauge?.word).toBe("OK");
-    expect(defaultSwapGauge?.reference).toContain("Cold swap telemetry");
-    const defaultView = hostView(
-      evidence({ governor: greenGov }),
-      coldHost,
+      data: { metrics: { ...host.data.metrics, ...over } },
+    });
+    const view = hostView(
+      evidence({}),
+      withMetrics({ swap_used_bytes: 4 * GIB }),
       meta,
     );
-    expect(defaultView.red).toBe(false);
-    expect(defaultView.health).toBe("Online");
-    expect(defaultView.tip).not.toContain("Swap RED");
-    expect(defaultView.tip).not.toContain("Swap high");
+    // The advisory reading stays on the gauge, the plate and the tooltip.
+    expect(view.gauges?.swap).toMatchObject({ tone: "warn", diagnostic: true });
+    expect(view.plate.map(([text]) => text)).toContain("Swap high");
+    expect(view.tip).toContain("Swap high");
+    expect(view.summary).toContain("Swap high");
+    expect(view.outline).toBe("");
+    expect(hostStatus(view)).toEqual(["Healthy", "good"]);
+    expect(fleetVerdict([view])).toEqual(["This machine is healthy", "good"]);
 
-    // Explicit opt-in cold_swap_ceiling_mb stays OK under ceiling and trips Swap RED above it.
-    const coldMeta = {
-      ...meta,
-      swap_red_bytes: 3 * GIB,
-      resources: {
-        ...meta.resources,
-        max_swap_mb: 1024,
-        cold_swap_ceiling_mb: 4096,
-      },
-    };
-    const underCeilingHost = {
-      ...host,
-      data: {
-        metrics: {
-          ...host.data.metrics,
-          swap_used_bytes: 3.5 * GIB,
-          active_memory_pressure: false,
-        },
-      },
-    };
-    const underGauge = hardware(underCeilingHost, coldMeta, greenGov).find(
-      (g) => g.key === "swap",
+    // Real pressure still flags the same GREEN machine.
+    const pressures: Record<string, number>[] = [
+      { ram_used_bytes: 13 * GIB },
+      { free_disk_bytes: 15 * GIB },
+      { free_disk_bytes: 15 * GIB, swap_used_bytes: 4 * GIB },
+    ];
+    for (const pressure of pressures) {
+      const pressed = hostView(evidence({}), withMetrics(pressure), meta);
+      expect(pressed.outline).toBe("warn");
+      expect(hostStatus(pressed)).toEqual(["Warning", "warn"]);
+      expect(fleetVerdict([pressed])).toEqual([
+        "This machine needs attention",
+        "warn",
+      ]);
+    }
+    // A governor verdict above GREEN still flags a machine with high swap.
+    const yellow = hostView(
+      evidence({ governor: { state: "YELLOW", reasons: [] } }),
+      withMetrics({ swap_used_bytes: 4 * GIB }),
+      meta,
     );
-    expect(underGauge?.tone).toBe("good");
-    expect(underGauge?.word).toBe("OK");
-
-    const redGov = { state: "RED", allow_background_spawns: false };
-    const overGauge = hardware(coldHost, coldMeta, redGov).find(
-      (g) => g.key === "swap",
-    );
-    expect(overGauge?.tone).toBe("bad");
-    expect(overGauge?.word).toBe("Swap RED");
-
-    // Active OS memory pressure and Linux swap partition saturation still flag warn/bad.
-    const pressureHost = {
-      ...host,
-      data: {
-        metrics: {
-          ...host.data.metrics,
-          swap_used_bytes: 1.5 * GIB,
-          active_memory_pressure: true,
-        },
-      },
-    };
-    const pressureGauge = hardware(pressureHost, meta, {
-      state: "YELLOW",
-      allow_background_spawns: false,
-    }).find((g) => g.key === "swap");
-    expect(pressureGauge?.tone).toBe("warn");
-    expect(pressureGauge?.word).toBe("Pressure");
-
-    const linuxPartitionHost = {
-      ...host,
-      data: {
-        metrics: {
-          ...host.data.metrics,
-          swap_used_bytes: 9 * GIB,
-          swap_total_bytes: 10 * GIB,
-          active_memory_pressure: false,
-        },
-      },
-    };
-    const partitionGauge = hardware(linuxPartitionHost, meta, {
-      state: "YELLOW",
-      allow_background_spawns: false,
-    }).find((g) => g.key === "swap");
-    expect(partitionGauge?.tone).toBe("warn");
-    expect(partitionGauge?.word).toBe("Swap high");
+    expect(hostStatus(yellow)).toEqual(["Warning", "warn"]);
+    expect(yellow.plate.at(-1)?.[0]).toBe("Governor YELLOW · Swap high");
   });
 
   it("never reports Dispatch paused on a host until control says so", () => {

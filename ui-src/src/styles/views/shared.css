@@ -1,4 +1,4 @@
-/* Hairline surfaces. Only machine cards and the active setup step use --lift. */
+/* Hairline surfaces. Every card stays flat (Spec 42). */
 .turn,
 .step,
 .proj {
@@ -48,14 +48,14 @@
 .net-head h1,
 .mx-head h1 {
   margin: 0;
-  font: 500 24px/30px var(--sans);
+  font: 500 var(--text-2xl)/30px var(--sans);
   letter-spacing: -0.025em;
   color: var(--ink);
 }
 .net-sub,
 .mx-sub {
   margin: 2px 0 0;
-  font: 400 12px/16px var(--mono);
+  font: 400 var(--text-xs)/16px var(--sans);
   color: var(--ink-muted);
   font-variant-numeric: tabular-nums;
 }
@@ -81,7 +81,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 12px;
-  font: 500 11.5px/16px var(--mono);
+  font: 500 var(--text-xs)/16px var(--sans);
   color: var(--ink-muted);
   font-variant-numeric: tabular-nums;
 }
@@ -90,25 +90,8 @@
   align-items: center;
   gap: 5px;
 }
-.tl-dot {
-  display: inline-block;
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--ink-muted);
-}
-.tl-dot.is-working {
-  background: var(--status-good);
-}
-.tl-dot.is-waiting {
-  background: var(--status-warn);
-}
-.tl-dot.is-idle {
-  background: var(--ink-muted);
-  opacity: 0.65;
-}
 .tl-empty {
-  font: 400 12.5px/18px var(--sans);
+  font: 400 var(--text-xs)/18px var(--sans);
   color: var(--ink-muted);
 }
 .tl-lanes {
@@ -138,11 +121,11 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font: 500 12.5px/16px var(--sans);
+  font: 500 var(--text-xs)/16px var(--sans);
   color: var(--ink);
 }
 .tl-host {
-  font: 400 11.5px/16px var(--mono);
+  font: 400 var(--text-xs)/16px var(--mono);
   color: var(--ink-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -166,18 +149,18 @@ button.tl-bar {
   border-radius: var(--r-chip);
   background: var(--raised);
   color: var(--ink);
-  font: 400 11.5px/15px var(--mono);
+  font: 400 var(--text-xs)/15px var(--mono);
   font-variant-numeric: tabular-nums;
 }
 button.tl-bar.is-working {
-  border-color: color-mix(in srgb, var(--status-good) 36%, var(--rule));
+  border-color: var(--rule);
 }
 button.tl-bar.is-waiting {
   border-color: color-mix(in srgb, var(--status-warn) 42%, var(--rule));
 }
 @media (hover: hover) and (pointer: fine) {
   button.tl-bar:hover {
-    border-color: var(--accent);
+    border-color: var(--select-edge);
     background: var(--paper-2);
   }
 }
@@ -190,16 +173,20 @@ button.tl-bar.is-waiting {
   fill: color-mix(in srgb, var(--ink) 10%, var(--card));
 }
 .tl-fill.is-working {
-  fill: var(--status-good);
+  fill: var(--accent);
 }
 .tl-fill.is-waiting {
-  fill: var(--status-warn);
+  fill: var(--status-warn-mark);
 }
 .tl-fill.is-idle {
   fill: var(--ink-soft);
 }
+.tl-bar-state,
 .tl-bar-meta {
   white-space: nowrap;
+}
+.tl-bar-meta {
+  color: var(--ink-soft);
 }
 @media (max-width: 640px) {
   .tl-lane {
@@ -212,12 +199,12 @@ button.tl-bar.is-waiting {
 .roster-empty p,
 .decisions-clear p {
   color: var(--ink-soft);
-  font: 400 13px/18px var(--sans);
+  font: 400 var(--text-sm)/18px var(--sans);
 }
 
 .ov-onboard code,
 .roster-empty code {
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .roster-empty,
@@ -228,11 +215,24 @@ button.tl-bar.is-waiting {
   align-content: start;
   text-align: center;
   gap: 6px;
-  padding: 36px 16px;
+  /* Optically upper-middle: low enough to feel placed, high enough that the
+     primary action stays above the fold at 900px. */
+  padding: clamp(36px, 11vh, 104px) 16px 40px;
+}
+
+/* Sparse pages share one centred reading width. Padding (not max-width)
+   keeps each view's absolute inset and scroll container intact. */
+.view-workers,
+.view-projects,
+.view-network,
+.view-security,
+.view-decisions {
+  padding-inline: max(1.25rem, calc((100% - var(--page-width)) / 2));
 }
 .roster-empty h3,
+.roster-empty h2,
 .decisions-clear h2 {
-  font: 500 16px/21px var(--sans);
+  font: 500 var(--text-lg)/21px var(--sans);
 }
 
 .guided-steps {
@@ -240,7 +240,7 @@ button.tl-bar.is-waiting {
   padding-left: 1.25rem;
   display: grid;
   gap: 0.35rem;
-  font-size: 0.82rem;
+  font-size: var(--text-xs);
 }
 
 /* Shared status ring, redaction badge and collapsed command disclosures. */
@@ -267,7 +267,7 @@ button.tl-bar.is-waiting {
   align-items: center;
   gap: 0.3rem;
   color: var(--ink-muted);
-  font: 0.86rem/1.4 var(--sans);
+  font: var(--text-xs)/1.4 var(--sans);
   white-space: nowrap;
 }
 .secrets-hidden .lock {
@@ -284,10 +284,174 @@ button.tl-bar.is-waiting {
 .command-disclosure > summary {
   width: fit-content;
   color: var(--ink-muted);
-  font: 400 12px/18px var(--sans);
+  font: 400 var(--text-xs)/18px var(--sans);
   cursor: pointer;
 }
 .command-disclosure-list {
   display: grid;
+  gap: 6px;
+}
+
+/* Shape-coded state glyphs (P2-1). Shape carries the state; colour is the
+   second cue. Working uses the accent, never green. */
+.glyph-slot {
+  position: relative;
+  display: inline-grid;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  vertical-align: -0.15em;
+}
+.glyph-layer {
+  grid-area: 1 / 1;
+  display: grid;
+  place-items: center;
+}
+.state-glyph {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7px;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.state-glyph .fill {
+  fill: currentColor;
+}
+.state-glyph .dashed {
+  stroke-dasharray: 2.4 2.2;
+}
+.state-glyph .knock {
+  stroke: var(--card);
+  stroke-width: 1.6px;
+}
+.state-glyph.info {
+  color: var(--accent);
+}
+.state-glyph.muted {
+  color: var(--ink-muted);
+}
+.state-glyph.warn {
+  color: var(--status-warn-mark);
+}
+.state-glyph.bad {
+  color: var(--status-bad);
+}
+.state-glyph.good {
+  color: var(--status-good);
+}
+.state-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  color: var(--ink);
+  font: 500 var(--text-xs) / 1.5 var(--sans);
+  white-space: nowrap;
+}
+
+/* Machine group tint (P2-5): a 6px dot beside the machine name plus a
+   faint wash. No edge stripe: `.group-bar` stays a markup hook only. */
+.group-swatch {
+  flex: none;
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--group, transparent);
+  vertical-align: 0.08em;
+}
+.group-tinted {
+  background-color: color-mix(
+    in oklch,
+    var(--group, transparent) var(--group-tint),
+    var(--card)
+  );
+}
+
+/* Host connection-mode cue (P2-9): neutral ink, shape-coded, >= 12px. */
+.conn-cue {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  color: var(--ink-muted);
+  font: 500 var(--text-xs) / 1.4 var(--sans);
+  white-space: nowrap;
+}
+.conn-mark {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5px;
+}
+.conn-mark .fill {
+  fill: currentColor;
+}
+.conn-cue .glyph-slot,
+.conn-cue .state-glyph {
+  width: 12px;
+  height: 12px;
+}
+.conn-words {
+  display: inline-grid;
+}
+.conn-words > * {
+  grid-area: 1 / 1;
+}
+.conn-reserve {
+  visibility: hidden;
+}
+
+/* Delivery receipts (P2-10). */
+.delivery-receipt {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 20px;
+  color: var(--ink-soft);
+  font: 500 var(--text-xs) / 1.4 var(--sans);
+}
+.delivery-receipt.is-delivered {
+  color: var(--status-good);
+}
+.delivery-receipt.is-failed {
+  color: var(--status-bad);
+}
+.delivery-receipt.is-unknown {
+  color: var(--status-warn);
+}
+.link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.host-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.host-link:hover {
+  text-decoration: underline;
+}
+.plan-status .delivery-receipt {
+  flex-wrap: wrap;
+}
+.plan-status-detail {
+  flex-basis: 100%;
+  color: var(--ink-soft);
+}
+.confirm-button {
   gap: 6px;
 }

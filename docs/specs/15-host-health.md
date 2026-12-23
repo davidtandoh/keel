@@ -148,3 +148,14 @@ polling loop or automatic retry.
 Measure time held, peak concurrency, time to first useful reply, completed
 work, retries, worker losses and coordination overhead. Keep synthetic
 verification separate from any approved live experiment.
+
+## Reopened for the January v1 cut
+
+The owner approved reopening this specification on 2026-12-20 for the January v1 cut: every status surface reports the effective admission state, including an emergency stop set by another process.
+Implemented locally in Wave W2a.
+
+### Wave W2a implementation evidence
+
+Effective admission preserves resource evidence while reflecting external stop and
+resume controls. Governor, advisor, MCP projection and warm Studio cache tests
+cover this behavior. Live pressure experiments remain separately authorized.

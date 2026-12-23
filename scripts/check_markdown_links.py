@@ -1,4 +1,4 @@
-"""Check filesystem destinations in a Keel source tree (the current directory)."""
+"""Check Keel source links; export modes check the current directory."""
 
 import argparse
 import html
@@ -116,12 +116,24 @@ def main():
         action="store_true",
         help="normalize the exported index and check the entire tree strictly",
     )
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=None,
+        help="override the root directory to scan",
+    )
     args = parser.parse_args()
+    exporting = args.standalone or args.prepare_export
+    if args.root is not None:
+        root = args.root.resolve()
+    else:
+        root = Path.cwd() if exporting else Path(__file__).resolve().parents[1]
     if args.prepare_export:
-        text = INDEX.read_text(encoding="utf-8")
+        index = root / INDEX
+        text = index.read_text(encoding="utf-8")
         text = text.replace(INTRO, "In the full checkout, infra decisions", 1)
-        INDEX.write_text(clear_adr_cells(text), encoding="utf-8")
-    return check(Path.cwd(), args.standalone or args.prepare_export)
+        index.write_text(clear_adr_cells(text), encoding="utf-8")
+    return check(root, exporting)
 
 
 if __name__ == "__main__":

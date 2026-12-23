@@ -222,6 +222,17 @@ describe("SecurityView", () => {
     ).toHaveProperty("disabled", false);
   });
 
+  it("never calls an ungraded posture clean", () => {
+    mount(<SecurityView />, {
+      security: { ...security(), posture: { scanned_utc: "" } },
+    });
+    expect(screen.getAllByText("Not scanned").length).toBeGreaterThan(0);
+    expect(screen.queryByText("All local hygiene checks clean.")).toBeNull();
+    expect(
+      screen.getByText("No findings yet. Run a security scan to check."),
+    ).toBeTruthy();
+  });
+
   it("degrades to a quiet note when an older server has no /api/security", () => {
     mount(<SecurityView />, { security: null });
     expect(
@@ -574,44 +585,52 @@ const worker = {
 };
 
 describe("Workers and Method polish", () => {
-  it("watches a worker from anywhere on its row, by click or keyboard", async () => {
+  it("opens a worker from anywhere on its row, by click or keyboard", async () => {
     const user = userEvent.setup();
+    const select = vi.fn();
     const { value } = mount(
       <WorkersView host="" onHost={vi.fn()} />,
       { workers: { workers: [worker] } },
-      { view: "workers" },
+      { view: "workers", select },
     );
     const row = screen.getByRole("row", { name: /Run checks/ });
-    await user.click(within(row).getByRole("cell", { name: "Working" }));
-    expect(value.pin).toHaveBeenCalledTimes(1);
-    expect(row.querySelector(".status-dot.good")).toBeTruthy();
+    await user.click(within(row).getByText("Working"));
+    expect(select).toHaveBeenCalledTimes(1);
+    // Working is an accent arc, never green (P2-1).
+    expect(
+      row.querySelector(".worker-status .state-glyph.arc.info"),
+    ).toBeTruthy();
+    expect(row.querySelector(".worker-status .good")).toBeNull();
     row.focus();
     await user.keyboard("{Enter}");
     await user.keyboard(" ");
-    expect(value.pin).toHaveBeenCalledTimes(3);
-    // Inner controls keep their own behaviour and do not double-fire.
-    await user.click(within(row).getByRole("button", { name: /Run checks/ }));
-    expect(value.open).toHaveBeenCalledTimes(1);
-    expect(value.pin).toHaveBeenCalledTimes(3);
-    await user.click(within(row).getByRole("button", { name: "Watch" }));
-    expect(value.pin).toHaveBeenCalledTimes(4);
+    expect(select).toHaveBeenCalledTimes(3);
+    await user.click(within(row).getByText("Run checks"));
+    expect(value.open).not.toHaveBeenCalled();
+    expect(select).toHaveBeenCalledTimes(4);
+    // Selecting no longer pins the worker to the dock.
+    expect(value.pin).not.toHaveBeenCalled();
   });
 
-  it("labels a pinned row as Watching and unwatches on a second press", async () => {
-    const user = userEvent.setup();
-    const unpin = vi.fn();
-    const { value } = mount(
+  it("marks the selected row apart from a pinned one", () => {
+    mount(
       <WorkersView host="" onHost={vi.fn()} />,
-      { workers: { workers: [worker] } },
-      { view: "workers", watching: { "alpha:41": true }, unpin },
+      { workers: { workers: [worker, { ...worker, pid: 42 }] } },
+      {
+        view: "workers",
+        watching: { "alpha:42": true },
+        detail: worker,
+        select: vi.fn(),
+      },
     );
-    const row = screen.getByRole("row", { name: /Run checks/ });
-    const button = within(row).getByRole("button", { name: "Watching" });
-    expect(button.getAttribute("aria-pressed")).toBe("true");
-    expect(row.className).toContain("watching");
-    await user.click(button);
-    expect(unpin).toHaveBeenCalledWith(worker);
-    expect(value.pin).not.toHaveBeenCalled();
+    const selected = screen.getByRole("row", { selected: true });
+    expect(selected.dataset.workerKey).toBe("alpha:41");
+    expect(selected.className).toContain("is-selected");
+    const pinned = document.querySelector<HTMLElement>(
+      '[data-worker-key="alpha:42"]',
+    )!;
+    expect(pinned.className).toContain("watching");
+    expect(pinned.getAttribute("aria-selected")).toBe("false");
   });
 
   it("groups skill attribution chips by Metric, Tier and Loop tools", async () => {
@@ -684,10 +703,11 @@ describe("Inspector resilience and structured previews", () => {
         instruction_file: "AGENTS.md",
         instruction_lines: 64,
         under_100_lines: true,
-        has_path_rules: true,
-        has_gate_script: true,
-        has_conformance_tests: true,
+        has_docs: true,
+        has_tests: true,
+        has_build: true,
         has_lockfile: true,
+        has_gitignore: true,
         broken_doc_links: 0,
       },
     });

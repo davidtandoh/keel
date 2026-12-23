@@ -2,7 +2,7 @@
 
 Status — Implemented
 
-Approved on 2026-12-13. David approved the focused update to infra #139:
+Approved on 2026-12-13. The maintainer approved the focused update:
 “Fix and verify diagnostics plus bounded fleet reads and redacted MCP results.”
 ADR-0018 records the decision.
 The original patch at `09a9a8b` predates this approval and these records.

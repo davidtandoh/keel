@@ -2,6 +2,9 @@
 use std::fs;
 use std::path::Path;
 
+#[path = "support/public_leaks.rs"]
+mod public_leaks;
+
 #[test]
 fn brotli_bundle_and_lazy_terminal_stay_within_budget() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui-dist");
@@ -69,34 +72,9 @@ fn studio_is_offline_and_has_no_inline_executable_content() {
 #[test]
 fn studio_source_and_bundle_contain_no_private_identifiers() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    // Assemble markers so the conformance test does not itself publish identifiers.
-    let forbidden = [
-        ["david", "tandoh"].concat(),
-        ["tail", "595c55"].concat(),
-        ["guide", "x"].concat(),
-    ];
-    let mut dirs = vec![root.join("ui-src"), root.join("ui-dist")];
-    while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(dir).unwrap() {
-            let entry = entry.unwrap();
-            if entry.file_name() == "node_modules" {
-                continue;
-            }
-            let kind = entry.file_type().unwrap();
-            assert!(!kind.is_symlink());
-            if kind.is_dir() {
-                dirs.push(entry.path());
-            } else if kind.is_file() {
-                let bytes = fs::read(entry.path()).unwrap();
-                let text = String::from_utf8_lossy(&bytes).to_lowercase();
-                for marker in &forbidden {
-                    assert!(
-                        !text.contains(marker),
-                        "private identifier in {}",
-                        entry.path().display()
-                    );
-                }
-            }
-        }
+    let denylist = public_leaks::private_denylist(root).unwrap();
+    for dir in ["ui-src", "ui-dist"] {
+        let leaks = public_leaks::tree_leaks(root, dir, &denylist);
+        assert!(leaks.is_empty(), "{leaks:#?}");
     }
 }

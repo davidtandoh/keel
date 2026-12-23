@@ -1,0 +1,103 @@
+/* Spec 47 Context Hubs. The panel sits under the bench and scrolls on its own,
+   so the bench keeps its height. Tracked hubs and candidates stay separate. */
+.view-projects {
+  grid-template-rows: minmax(12rem, 1fr) minmax(0, auto);
+}
+.ctx-panel {
+  max-height: 45vh;
+}
+.ctx-body {
+  display: grid;
+  gap: 0.9rem;
+  min-height: 0;
+  overflow: auto;
+  padding: 0.65rem 0.85rem 0.85rem;
+}
+.ctx-body h3 {
+  margin-bottom: 0.4rem;
+  font: 500 var(--text-sm)/1.3 var(--sans);
+}
+.ctx-list {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.ctx-hub,
+.ctx-candidate {
+  display: grid;
+  gap: 0.35rem;
+  padding: var(--card-pad);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-control);
+  background: var(--card);
+}
+/* A candidate is not approved: a dashed edge says so without colour alone. */
+.ctx-candidate {
+  border-style: dashed;
+}
+.ctx-hub-head,
+.ctx-actions,
+.ctx-scope,
+.ctx-link {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.6rem;
+}
+.ctx-hub-head strong {
+  margin-right: auto;
+  overflow-wrap: anywhere;
+}
+.ctx-scope input,
+.ctx-link input {
+  flex: 1 1 16rem;
+  min-width: 0;
+}
+.ctx-members {
+  display: grid;
+  gap: 0.25rem;
+  margin: 0;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-control);
+}
+.ctx-members label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem;
+  overflow-wrap: anywhere;
+}
+.ctx-plan {
+  display: grid;
+  gap: 0.4rem;
+  padding: 0.5rem 0.6rem;
+  border-radius: var(--r-control);
+  background: var(--accent-tint);
+}
+.ctx-alert {
+  padding: 0.35rem 0.55rem;
+  border-left: 3px solid var(--status-bad);
+  background: var(--bad-tint);
+}
+.ctx-issues {
+  margin: 0;
+  padding-left: 1.1rem;
+  font-size: var(--text-xs);
+}
+.ctx-health::before {
+  content: "◆";
+  margin-right: 0.3rem;
+  font-size: 0.7em;
+}
+@media (max-width: 640px) {
+  .ctx-panel {
+    max-height: none;
+  }
+  .view-projects {
+    grid-template-rows: minmax(12rem, 1fr) auto;
+    overflow: auto;
+  }
+}

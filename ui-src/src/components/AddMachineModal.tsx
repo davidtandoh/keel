@@ -1,9 +1,17 @@
 // Add a machine via local discovery, SSH preflight checklist, and Plan -> Confirm.
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { getJson, postJson } from "../api";
+import { useCapabilities } from "../lib/capabilities";
+import { useReturnFocus } from "../lib/returnFocus";
 import { Command, Pill } from "./kit";
-import { PeerHealthPills, type TailscaleHealth } from "./PeerHealth";
+import {
+  HostConnectionCue,
+  PeerHealthPills,
+  readConnectionMode,
+  type ConnectionMode,
+  type TailscaleHealth,
+} from "./PeerHealth";
 
 interface DiscoveredHost {
   id: string;
@@ -82,6 +90,84 @@ const sourceLabels: Record<string, string> = {
 
 type Probe = ProbeResponse["probe"];
 
+/**
+ * How the new machine will talk to Keel (P3-5, D8): the live-updates helper,
+ * plain SSH by choice, or plain SSH because this server cannot install the
+ * helper yet.
+ */
+export type OnboardMode = "live" | "plain" | "fallback";
+
+export function onboardMode(
+  wantLive: boolean,
+  canInstall: boolean,
+): OnboardMode {
+  if (!wantLive) return "plain";
+  return canInstall ? "live" : "fallback";
+}
+
+/** The plan's plain sentence about the helper. */
+export function onboardModeWords(mode: OnboardMode, id: string): string {
+  if (mode === "live")
+    return `Keel will install the live-updates helper on ${id} over SSH. You can remove it later from the machine's details.`;
+  if (mode === "plain")
+    return `${id} will use plain SSH only. Nothing is installed on it.`;
+  return `This Keel server can't install the live-updates helper yet, so ${id} will use plain SSH only. Nothing is installed on it.`;
+}
+
+const FAILED_WORDS = new Set([
+  "failed",
+  "failure",
+  "error",
+  "unavailable",
+  "skipped",
+  "disabled",
+]);
+
+/**
+ * The connection the receipt proves. Live needs explicit transport evidence
+ * (`connection_mode` or `transport_mode`, read by the shared parser) on the
+ * receipt or its `live_updates` record; an installed helper alone is not an
+ * active connection. Anything else is SSH polling, and onboarding still
+ * succeeded.
+ */
+export function onboardOutcome(
+  receipt: Record<string, unknown>,
+  mode: OnboardMode,
+): { mode: ConnectionMode; note: string } {
+  if (mode !== "live")
+    return {
+      mode: "polling",
+      note:
+        mode === "plain"
+          ? "This machine uses plain SSH. You can turn on live updates later from its details."
+          : "This machine uses plain SSH. Live updates can be turned on from its details once this Keel server supports them.",
+    };
+  const helper = receipt.live_updates;
+  const transport =
+    readConnectionMode(receipt) ?? readConnectionMode(helper) ?? null;
+  if (transport === "live")
+    return { mode: "live", note: "Live updates are on for this machine." };
+  if (transport === "reconnecting")
+    return {
+      mode: "reconnecting",
+      note: "The live-updates helper is installed and Keel is still connecting to it. Until then this machine is checked over SSH.",
+    };
+  const status =
+    helper && typeof helper === "object"
+      ? (helper as Record<string, unknown>).status
+      : helper;
+  const failed =
+    status === false || FAILED_WORDS.has(String(status ?? "").toLowerCase());
+  return {
+    mode: "polling",
+    note: failed
+      ? "The live-updates helper couldn't be set up, so this machine uses plain SSH. You can retry from its details."
+      : status === undefined || status === null
+        ? "Keel hasn't confirmed the live-updates helper, so this machine uses plain SSH for now. You can retry from its details."
+        : "The live-updates helper is installed, but Keel hasn't confirmed a live connection yet, so this machine uses SSH polling for now.",
+  };
+}
+
 /** A changed or disputed key: fails closed until the operator confirms. */
 export const keyChangeDetected = (probe: Probe): boolean =>
   probe.status === "host_key_changed" ||
@@ -116,6 +202,7 @@ export function AddMachineModal({
   interactive: boolean;
   onAdded: () => void;
 }) {
+  const returnFocus = useReturnFocus();
   const [discovering, setDiscovering] = useState(false);
   const [candidates, setCandidates] = useState<DiscoveredHost[]>([]);
   const [notes, setNotes] = useState<string[]>([]);
@@ -136,8 +223,23 @@ export function AddMachineModal({
     status: string;
     summary: string;
     output_preview?: string;
+    live_updates?: unknown;
+    connection_mode?: unknown;
   } | null>(null);
   const [error, setError] = useState("");
+  // D8: live updates are on by default, with a visible plain-SSH opt-out.
+  const [wantLive, setWantLive] = useState(true);
+  // The exact target and mode the shown plan was prepared for. Confirm is
+  // bound to it, so a later change can never apply an unreviewed plan.
+  const [reviewed, setReviewed] = useState<{
+    key: string;
+    mode: OnboardMode;
+  } | null>(null);
+  // Each plan request gets a number; only the latest may land.
+  const planSeq = useRef(0);
+  const caps = useCapabilities(open);
+  const mode = onboardMode(wantLive, caps.onboardLiveUpdates);
+  const planMode = reviewed?.mode ?? null;
 
   // Any new target or probe result needs a fresh key-change confirmation.
   useEffect(() => setRotationConfirmed(false), [probeResult]);
@@ -149,6 +251,8 @@ export function AddMachineModal({
     setFingerprintConfirmed(false);
     setPlan(null);
     setReceipt(null);
+    setWantLive(true);
+    setReviewed(null);
     setDiscovering(true);
     let cancelled = false;
     void getJson("/api/hosts/discover")
@@ -233,45 +337,42 @@ export function AddMachineModal({
   }
 
   async function createPlan() {
-    if (!probeResult) return;
+    if (!planRequest) return;
+    const seq = ++planSeq.current;
+    const request = planRequest;
     setPlanning(true);
     setError("");
     try {
-      const params: Record<string, string | boolean> = {
-        id: probeResult.id,
-        profile: probeResult.profile,
-        identity: probeResult.identity,
-      };
-      const { probe } = probeResult;
-      const keyLine = probe.host_key?.key_line;
-      if (
-        keyLine &&
-        keyConsented &&
-        (probe.status !== "ok" || keyChangeDetected(probe))
-      )
-        params.pin_host_key = keyLine;
-      if (keyChangeDetected(probe) && rotationConfirmed)
-        params.confirm_key_rotation = true;
       const res = (await postJson("/api/actions/plan", {
         action_id: "host.onboard",
-        params,
+        params: request.params,
       })) as unknown as PlanResponse;
+      // A superseded request (inputs changed, modal closed) never lands.
+      if (seq !== planSeq.current) return;
       setPlan(res);
+      setReviewed({ key: request.key, mode: request.mode });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Plan creation failed.");
+      if (seq === planSeq.current)
+        setError(err instanceof Error ? err.message : "Plan creation failed.");
     } finally {
-      setPlanning(false);
+      if (seq === planSeq.current) setPlanning(false);
     }
   }
 
   async function confirmPlan() {
-    if (!plan || !keyConsented) return;
+    if (!plan || !keyConsented || !planRequest) return;
+    if (reviewed?.key !== planRequest.key) return;
     setPlanning(true);
     setError("");
     try {
       const res = (await postJson("/api/actions/confirm", {
         plan_id: plan.plan_id,
-      })) as { status: string; summary: string; output_preview?: string };
+      })) as {
+        status: string;
+        summary: string;
+        output_preview?: string;
+        live_updates?: unknown;
+      };
       setReceipt(res);
       setPlan(null);
       if (res.status === "succeeded") {
@@ -308,12 +409,54 @@ export function AddMachineModal({
     keyConsented,
   );
 
+  // The params a plan would be prepared with now, and their fingerprint.
+  let planRequest: {
+    params: Record<string, string | boolean>;
+    key: string;
+    mode: OnboardMode;
+  } | null = null;
+  if (probeResult) {
+    const params: Record<string, string | boolean> = {
+      id: probeResult.id,
+      profile: probeResult.profile,
+      identity: probeResult.identity,
+    };
+    const { probe } = probeResult;
+    const keyLine = probe.host_key?.key_line;
+    if (
+      keyLine &&
+      keyConsented &&
+      (probe.status !== "ok" || keyChangeDetected(probe))
+    )
+      params.pin_host_key = keyLine;
+    if (keyChangeDetected(probe) && rotationConfirmed)
+      params.confirm_key_rotation = true;
+    // Only a server that advertises the field is asked for the helper.
+    if (caps.onboardLiveUpdates) params.live_updates = mode === "live";
+    planRequest = {
+      params,
+      mode,
+      key: JSON.stringify([probeResult.host, params, mode]),
+    };
+  }
+  const currentKey = planRequest?.key ?? "";
+
+  // Any change to the target, key consent or mode discards a shown plan and
+  // supersedes one still being prepared.
+  useEffect(() => {
+    planSeq.current += 1;
+    setPlanning(false);
+    setPlan(null);
+    setReviewed(null);
+  }, [currentKey, open]);
+
   return (
     <Dialog.Root
       open={open}
       onOpenChange={(next) => {
         onOpenChange(next);
         if (!next) {
+          planSeq.current += 1;
           setError("");
           setProbeResult(null);
           setPlan(null);
@@ -323,7 +466,7 @@ export function AddMachineModal({
     >
       <Dialog.Portal>
         <Dialog.Overlay className="overlay" />
-        <Dialog.Content className="modal onboard-modal">
+        <Dialog.Content className="modal onboard-modal" {...returnFocus}>
           <p className="eyebrow">Fleet onboarding</p>
           <Dialog.Title>Add machine</Dialog.Title>
           <Dialog.Description className="hint">
@@ -365,13 +508,13 @@ export function AddMachineModal({
                       key={`${row.source}:${row.id}:${row.host}`}
                       type="button"
                       className={`onboard-peer${selected ? " selected" : ""}`}
-                      disabled={!row.supported}
+                      disabled={!row.supported || planning}
                       title={row.unsupported_reason ?? row.host}
                       onClick={() => pickCandidate(row)}
                     >
                       <span className="onboard-peer-main">
                         <strong>{row.label}</strong>
-                        <span className="hint mono">
+                        <span className="hint">
                           {row.ip ?? row.host} · {row.os} ·{" "}
                           {sourceLabels[row.source] ?? row.source}
                         </span>
@@ -406,6 +549,7 @@ export function AddMachineModal({
               <input
                 type="text"
                 value={identity}
+                disabled={planning}
                 placeholder="operator@linux-worker.tailnet.ts.net"
                 onChange={(e) => {
                   setIdentity(e.target.value);
@@ -420,6 +564,7 @@ export function AddMachineModal({
               <input
                 type="text"
                 value={hostId}
+                disabled={planning}
                 placeholder="linux-worker"
                 onChange={(e) => {
                   setHostId(e.target.value);
@@ -432,6 +577,7 @@ export function AddMachineModal({
               <span>Role profile</span>
               <select
                 value={profile}
+                disabled={planning}
                 onChange={(e) => {
                   setProfile(
                     e.target.value === "station" ? "station" : "linux-worker",
@@ -446,11 +592,70 @@ export function AddMachineModal({
             </label>
           </div>
 
+          <fieldset className="onboard-live">
+            <legend>How Keel stays in touch</legend>
+            <label className="onboard-live-choice">
+              <input
+                type="radio"
+                name="onboard-live"
+                checked={wantLive}
+                disabled={planning || Boolean(plan)}
+                onChange={() => setWantLive(true)}
+              />
+              <span>
+                <strong>Enable live updates (recommended)</strong>
+                <span className="hint">
+                  Keel sets up a small helper on this machine over SSH. You can
+                  remove it later.
+                </span>
+              </span>
+            </label>
+            <label className="onboard-live-choice">
+              <input
+                type="radio"
+                name="onboard-live"
+                checked={!wantLive}
+                disabled={planning || Boolean(plan)}
+                onChange={() => setWantLive(false)}
+              />
+              <span>
+                <strong>Use plain SSH only</strong>
+                <span className="hint">
+                  Keel checks this machine over SSH every few seconds. Nothing
+                  is installed.
+                </span>
+              </span>
+            </label>
+            {wantLive && caps.loaded && !caps.onboardLiveUpdates && (
+              <p className="hint" role="note">
+                This Keel server can't install the helper yet, so the machine is
+                added on plain SSH. Adding it still works.
+              </p>
+            )}
+            <details className="onboard-live-details">
+              <summary>Details: what gets installed</summary>
+              <ul>
+                <li>
+                  A small Keel helper program in your home folder on that
+                  machine, started by a user-level service. No root access.
+                </li>
+                <li>
+                  It reports back over the same SSH connection Keel already
+                  uses. No new ports are opened.
+                </li>
+                <li>
+                  Remove it any time from the machine's details; Keel then falls
+                  back to plain SSH.
+                </li>
+              </ul>
+            </details>
+          </fieldset>
+
           <div className="controls">
             <button
               type="button"
               className="primary"
-              disabled={!interactive || probing || !identity.trim()}
+              disabled={!interactive || probing || planning || !identity.trim()}
               onClick={() => void runProbe()}
             >
               {probing
@@ -553,6 +758,7 @@ export function AddMachineModal({
                     <input
                       type="checkbox"
                       checked={rotationConfirmed}
+                      disabled={planning}
                       onChange={(e) => setRotationConfirmed(e.target.checked)}
                     />
                     <span>Confirm host key change (update known_hosts)</span>
@@ -591,6 +797,7 @@ export function AddMachineModal({
                       <input
                         type="checkbox"
                         checked={fingerprintConfirmed}
+                        disabled={planning}
                         onChange={(e) =>
                           setFingerprintConfirmed(e.target.checked)
                         }
@@ -664,11 +871,23 @@ export function AddMachineModal({
                   <button
                     type="button"
                     className="primary"
-                    disabled={planning}
+                    disabled={planning || !caps.loaded}
+                    aria-describedby={
+                      caps.loaded ? undefined : "onboard-caps-checking"
+                    }
                     onClick={() => void createPlan()}
                   >
-                    Review & add machine
+                    {planning ? "Preparing plan…" : "Review & add machine"}
                   </button>
+                  {!caps.loaded && (
+                    <span
+                      className="hint"
+                      role="status"
+                      id="onboard-caps-checking"
+                    >
+                      Checking what this Keel server supports…
+                    </span>
+                  )}
                 </div>
               )}
             </div>
@@ -678,6 +897,14 @@ export function AddMachineModal({
             <div className="onboard-section">
               <h3>3. Confirm changes</h3>
               <p>{plan.summary}</p>
+              <p className="onboard-mode" data-mode={planMode ?? mode}>
+                <strong>
+                  {(planMode ?? mode) === "live"
+                    ? "Live updates helper: will be installed"
+                    : "Plain SSH only: nothing is installed"}
+                </strong>{" "}
+                {onboardModeWords(planMode ?? mode, probeResult?.id ?? hostId)}
+              </p>
               <pre className="log">{plan.command_preview}</pre>
               <pre className="log">
                 {JSON.stringify(plan.affected_paths, null, 2)}
@@ -686,7 +913,11 @@ export function AddMachineModal({
                 <button
                   type="button"
                   className="primary"
-                  disabled={planning || !keyConsented}
+                  disabled={
+                    planning ||
+                    !keyConsented ||
+                    reviewed?.key !== planRequest?.key
+                  }
                   onClick={() => void confirmPlan()}
                 >
                   Confirm & add machine
@@ -703,6 +934,15 @@ export function AddMachineModal({
                   : "Apply failed"}
               </h3>
               <p>{receipt.output_preview || receipt.summary}</p>
+              {receipt.status === "succeeded" &&
+                (() => {
+                  const outcome = onboardOutcome(receipt, planMode ?? mode);
+                  return (
+                    <p className="onboard-outcome">
+                      <HostConnectionCue mode={outcome.mode} /> {outcome.note}
+                    </p>
+                  );
+                })()}
             </div>
           )}
 

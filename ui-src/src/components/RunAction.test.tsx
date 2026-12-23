@@ -21,7 +21,15 @@ function mount(action: ReactElement) {
   const request = vi.fn();
   vi.stubGlobal("fetch", request);
   render(
-    <ConsoleProvider value={{ plan, refresh } as unknown as Console}>
+    <ConsoleProvider
+      value={
+        {
+          plan,
+          refresh,
+          e: { session: { interactive: true } },
+        } as unknown as Console
+      }
+    >
       {action}
     </ConsoleProvider>,
   );

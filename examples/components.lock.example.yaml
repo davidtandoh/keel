@@ -1,8 +1,10 @@
 # Example unified pin view (schema_version: "2", Proposed under Spec 21 / ADR-0022)
 # Public-safe illustrative pins only. Each component selects `track: upstream`
 # (default) or `track: fork` (requiring `fork:` or a private `fleet.yaml` override),
-# and names the host `owner` (`release_archive` | `mise` | `agent-kit` | `wrapper`)
-# rather than embedding install scripts inside Keel.
+# and names the host `owner` (`release_archive` | `mise` | `method_kit` |
+# `external_cli` | `wrapper`) rather than embedding install scripts inside Keel.
+# `upgrade` declares the owner's commands as argument lists. `keel upgrade` and
+# `keel component sync --execute` run them only after every host passes preflight.
 
 schema_version: "2"
 components:
@@ -22,58 +24,70 @@ components:
       darwin: release_archive
       linux: release_archive
 
-  omnigent:
+  # A service that every control-plane host runs. Its method kit publishes
+  # queued jobs on stations, and a root-owned wrapper upgrades Linux workers.
+  console:
     track: fork
     version: "0.26.0.dev0"
     commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    upstream: "https://example.org/upstream/omnigent.git"
-    fork: "https://example.org/maintainer/omnigent.git"
-    binary_name: "omnigent"
+    upstream: "https://example.org/upstream/console.git"
+    fork: "https://example.org/maintainer/console.git"
+    binary_name: "console"
     optional: false
     applies_to:
-      profiles: ["station", "linux_worker", "laptop"]
-      adapter: "glass=omnigent"
+      profiles: ["station", "linux_worker"]
+      capabilities: ["control-plane"]
     probe:
-      command: ["omnigent", "--version"]
+      command: ["console", "--version"]
       http_health: "http://127.0.0.1:52131/health"
       timeout_s: 5
     owners:
-      laptop: mise
-      station: agent-kit
+      station: method_kit
       linux_worker: wrapper
+    upgrade:
+      station:
+        preflight: ["method-kit", "service", "{component}", "upgrade", "--dry-run"]
+        apply: ["method-kit", "service", "{component}", "upgrade", "--ref", "{ref}", "--json"]
+        verify: ["method-kit", "service", "{component}", "current", "--json"]
+        rollback: ["method-kit", "service", "{component}", "rollback", "{old_ref}"]
+        state_path: "~/.local/state/method-kit/jobs"
+      linux_worker:
+        wrapper: "/usr/local/sbin/fleet-upgrade-console"
+        commit_path: "/opt/console/current/commit"
 
-  collector:
-    track: fork
-    version: "0.1.0"
-    commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-    upstream: "https://example.org/upstream/agent-kit.git"
-    fork: "https://example.org/maintainer/agent-kit.git"
-    binary_name: "agent-kit"
+  # A Git checkout. hosts.<id>.coordinator_checkout overrides this path.
+  coordinator:
+    track: upstream
+    version: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    upstream: "https://example.org/upstream/coordinator.git"
+    binary_name: "coordinator"
     optional: true
     applies_to:
-      profiles: ["station", "linux_worker"]
-    probe:
-      http_health: "http://127.0.0.1:5052/readyz"
-      timeout_s: 3
-    owners:
-      station: agent-kit
-      linux_worker: wrapper
+      capabilities: ["coordinator"]
+    upgrade:
+      darwin:
+        checkout: "~/workspace/coordinator"
+      linux:
+        checkout: "~/workspace/coordinator"
 
-  herdr:
+  # A standalone CLI that updates itself to a pinned commit.
+  review-cli:
     track: upstream
     version: "0.1.0"
-    upstream: "https://example.org/releases/herdr/v0.1.0"
-    binary_name: "herdr"
+    upstream: "https://example.org/releases/review-cli/v0.1.0"
+    binary_name: "review-cli"
     optional: true
-    applies_to:
-      profiles: ["station", "linux_worker", "laptop"]
-      adapter: "session_backend=herdr"
     probe:
-      command: ["herdr", "--version"]
+      command: ["review-cli", "--version"]
       timeout_s: 3
     owners:
-      darwin: mise
-      linux: mise
+      darwin: external_cli
+      linux: external_cli
+    upgrade:
+      darwin:
+        apply: ["review-cli", "self-update", "--to", "{ref}"]
+      linux:
+        apply: ["review-cli", "self-update", "--to", "{ref}"]
 
   t3code:
     track: upstream

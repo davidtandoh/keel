@@ -40,6 +40,20 @@ pub fn state() -> Result<ControlState> {
     read(&jobs::state_dir()?)
 }
 
+/// An unreadable control file cannot establish permission to admit work.
+pub fn admission_state() -> ControlState {
+    admission_state_in(None)
+}
+
+pub fn admission_state_in(home: Option<&Path>) -> ControlState {
+    home.map_or_else(state, |home| read(&keel::state_dir::default_in(home)))
+        .unwrap_or_else(|error| ControlState {
+            block_new: true,
+            reason: Some(format!("control state unavailable: {error:#}")),
+            ..ControlState::default()
+        })
+}
+
 pub fn read(dir: &Path) -> Result<ControlState> {
     let path = dir.join("control.json");
     if managed_fs::regular_file(&path)?.is_none() {
@@ -96,7 +110,10 @@ pub fn run(options: Options, out: &mut impl Write) -> Result<ExitCode> {
         mutates || options.reason.is_none(),
         "--reason requires a stop action"
     );
-    let current = if mutates {
+    if let Some(ref reason) = options.reason {
+        keel::local_file::reject_secrets(reason)?;
+    }
+    let mut current = if mutates {
         let dir = jobs::state_dir()?;
         let _lock = lock_private_directory(&dir)?;
         let prior = read(&dir)?;
@@ -129,6 +146,7 @@ pub fn run(options: Options, out: &mut impl Write) -> Result<ExitCode> {
     } else {
         state()?
     };
+    current.reason = current.reason.map(|r| jobs::redact(&r));
     if options.json {
         crate::json(out, &current)?;
     } else {
@@ -145,4 +163,28 @@ pub fn run(options: Options, out: &mut impl Write) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn atomic_stop_writer() -> anyhow::Result<()> {
+        let Ok(action) = std::env::var("KEEL_TEST_STOP_ACTION") else {
+            return Ok(());
+        };
+        let result = super::run(
+            super::Options {
+                status: false,
+                pause: action == "stop",
+                block_new: false,
+                revoke_l3: false,
+                clear: action == "resume",
+                reason: (action == "stop").then(|| "maintenance".into()),
+                json: true,
+            },
+            &mut Vec::new(),
+        )?;
+        assert_eq!(result, std::process::ExitCode::SUCCESS);
+        Ok(())
+    }
 }

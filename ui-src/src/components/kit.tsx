@@ -28,20 +28,26 @@ type Value = string | number | ReactElement | null | undefined | false;
  */
 export const PillIcons = createContext<(text: string) => ReactNode>(() => null);
 
+/**
+ * A status pill. `quiet` drops the border and fill for secondary metadata
+ * (scope, provenance, counts), so coloured pills stay reserved for status.
+ */
 export function Pill({
   tone = "",
   icon,
   title,
+  quiet = false,
   children,
 }: {
   tone?: string;
   icon?: ReactNode;
   title?: string;
+  quiet?: boolean;
   children: ReactNode;
 }) {
   const iconFor = useContext(PillIcons);
   return (
-    <span className={`pill ${tone}`} title={title}>
+    <span className={`pill ${quiet ? "quiet " : ""}${tone}`} title={title}>
       {icon ?? iconFor([children].flat().join(""))}
       {children}
     </span>
@@ -179,14 +185,6 @@ export function Command({ text }: { text: string }) {
     </div>
   );
 }
-
-// A hint that reads as a sentence stays prose. Anything else is a command.
-export const HintNode = ({ hint }: { hint: string }) =>
-  /^[A-Z][a-z]+ /.test(hint) ? (
-    <p className="hint">{hint}</p>
-  ) : (
-    <Command text={hint} />
-  );
 
 export interface GaugeSpec {
   ratio: number;
@@ -520,8 +518,9 @@ export function CommandDisclosure({
   const list = Array.isArray(commands) ? commands : [commands];
   const filtered = list.filter(Boolean);
   if (!filtered.length) return null;
+  // Keyed by its commands so a new command never opens already expanded.
   return (
-    <details className="command-disclosure">
+    <details key={filtered.join("\n")} className="command-disclosure">
       <summary>
         {label ?? (filtered.length > 1 ? "Show commands" : "Show command")}
       </summary>
@@ -745,5 +744,393 @@ export function CheckDraw({ size = 14 }: { size?: 12 | 14 | 16 }) {
         strokeLinejoin="round"
       />
     </svg>
+  );
+}
+
+// --- Shape-coded state glyphs (P2-1, P2-7) -----------------------------------
+
+/** The six lifecycle shapes plus the healthy/succeeded check. */
+export type GlyphShape =
+  | "arc"
+  | "ring"
+  | "diamond"
+  | "dashed-ring"
+  | "square"
+  | "square-bad"
+  | "check";
+/** Glyph tones. Green (`good`) is reserved for healthy or succeeded. */
+export type GlyphTone = "info" | "muted" | "warn" | "bad" | "good";
+export interface GlyphSpec {
+  shape: GlyphShape;
+  tone: GlyphTone;
+  word: string;
+}
+
+const GLYPHS: Record<string, [GlyphShape, GlyphTone]> = {
+  working: ["arc", "info"],
+  starting: ["dashed-ring", "info"],
+  idle: ["ring", "muted"],
+  waiting: ["dashed-ring", "muted"],
+  recovering: ["dashed-ring", "warn"],
+  reconnecting: ["dashed-ring", "muted"],
+  stopping: ["dashed-ring", "muted"],
+  // Fail closed: an incomplete probe needs the same attention as a failure.
+  unknown: ["square-bad", "bad"],
+  "needs you": ["diamond", "warn"],
+  "you're in control": ["diamond", "warn"],
+  "handed back": ["ring", "muted"],
+  stopped: ["square", "muted"],
+  blocked: ["square-bad", "bad"],
+  failed: ["square-bad", "bad"],
+  "not delivered": ["square-bad", "bad"],
+  "outcome unknown": ["diamond", "warn"],
+  online: ["ring", "muted"],
+  checking: ["dashed-ring", "muted"],
+  warning: ["diamond", "warn"],
+  critical: ["square-bad", "bad"],
+  offline: ["square", "bad"],
+  // A machine whose worker scan failed: its workers are not known (Spec 40).
+  "scan incomplete": ["square-bad", "bad"],
+  // Worktree states (P3-2): stale and broken are flagged by shape.
+  clean: ["ring", "muted"],
+  changed: ["ring", "info"],
+  stale: ["dashed-ring", "warn"],
+  broken: ["square-bad", "bad"],
+  healthy: ["check", "good"],
+  succeeded: ["check", "good"],
+  delivered: ["check", "good"],
+};
+
+/** The glyph for a state word. Unknown words fall back to a muted dashed ring. */
+export function stateGlyph(state: string): GlyphSpec {
+  const word = state === "Human Driving" ? "You're in control" : state;
+  const [shape, tone] = GLYPHS[word.toLowerCase()] ?? ["dashed-ring", "muted"];
+  return { shape, tone, word };
+}
+
+const reducedMotion = () =>
+  typeof window !== "undefined" &&
+  typeof window.matchMedia === "function" &&
+  Boolean(window.matchMedia("(prefers-reduced-motion: reduce)")?.matches);
+
+function GlyphSvg({ spec, live }: { spec: GlyphSpec; live: boolean }) {
+  const { shape } = spec;
+  return (
+    <svg
+      className={`state-glyph ${shape} ${spec.tone}${live && shape === "arc" ? " is-live" : ""}`}
+      viewBox="-8 -8 16 16"
+      aria-hidden="true"
+      focusable="false"
+      data-shape={shape}
+    >
+      {shape === "arc" && <path d="M5.6 0A5.6 5.6 0 1 1 0 -5.6" />}
+      {shape === "ring" && <circle r="5.6" />}
+      {shape === "dashed-ring" && <circle r="5.6" className="dashed" />}
+      {shape === "diamond" && (
+        <path className="fill" d="M0 -6.4 6.4 0 0 6.4 -6.4 0Z" />
+      )}
+      {shape === "square" && (
+        <rect x="-4.8" y="-4.8" width="9.6" height="9.6" />
+      )}
+      {shape === "square-bad" && (
+        <>
+          <rect className="fill" x="-5.2" y="-5.2" width="10.4" height="10.4" />
+          <path className="knock" d="M-2.2 -2.2 2.2 2.2M2.2 -2.2-2.2 2.2" />
+        </>
+      )}
+      {shape === "check" && (
+        <>
+          <circle r="5.8" />
+          <path d="M-2.8 0.2-0.9 2.2 2.9-2" />
+        </>
+      )}
+    </svg>
+  );
+}
+
+/**
+ * A shape-coded state glyph. Pair it with the state word: pass `decorative`
+ * when the word is visible beside it, otherwise it carries its own name.
+ * State changes crossfade over 140 ms with both glyphs mounted in one fixed
+ * slot, so rows never shift. The crossfade is driven by the state value, so a
+ * pushed change animates once and a later poll with the same state does not.
+ */
+export function StateGlyph({
+  state,
+  decorative = false,
+  label,
+  animate = true,
+}: {
+  state: string;
+  decorative?: boolean;
+  label?: string;
+  /** False freezes the working arc even outside reduced motion. */
+  animate?: boolean;
+}) {
+  const spec = stateGlyph(state);
+  const key = `${spec.shape}|${spec.tone}|${spec.word}`;
+  const [shown, setShown] = useState({ key, spec, seq: 0 });
+  const [out, setOut] = useState<{
+    key: string;
+    spec: GlyphSpec;
+    seq: number;
+  } | null>(null);
+  if (shown.key !== key) {
+    setOut(reducedMotion() ? null : shown);
+    setShown({ key, spec, seq: shown.seq + 1 });
+  }
+  useEffect(() => {
+    if (!out) return;
+    const timer = window.setTimeout(() => setOut(null), 140);
+    return () => window.clearTimeout(timer);
+  }, [out]);
+  const name = label ?? spec.word;
+  return (
+    <span
+      className="glyph-slot"
+      data-state={spec.word}
+      data-transitions={shown.seq}
+      {...(decorative
+        ? { "aria-hidden": true }
+        : { role: "img", "aria-label": name, title: name })}
+    >
+      {out && (
+        <span key={`out-${out.seq}`} className="glyph-layer is-out">
+          <GlyphSvg spec={out.spec} live={false} />
+        </span>
+      )}
+      <span
+        key={`in-${shown.seq}`}
+        className={`glyph-layer${shown.seq > 0 ? " is-in" : ""}`}
+      >
+        <GlyphSvg spec={shown.spec} live={animate} />
+      </span>
+    </span>
+  );
+}
+
+/** A glyph and its word, read as one status. */
+export function StateBadge({
+  state,
+  title,
+  className = "",
+}: {
+  state: string;
+  title?: string;
+  className?: string;
+}) {
+  const spec = stateGlyph(state);
+  return (
+    <span
+      className={`state-badge ${spec.tone} ${className}`.trim()}
+      title={title}
+    >
+      <StateGlyph state={state} decorative />
+      {spec.word}
+    </span>
+  );
+}
+
+// --- Delivery receipts (P2-10) -------------------------------------------------
+
+/** How a host reports back: a live helper, SSH polling, or this machine. */
+export type DeliveryMode = "live" | "polling" | "local";
+export type DeliveryPhase =
+  "idle" | "sending" | "slow" | "sent" | "delivered" | "failed" | "unknown";
+/** A live host that has not acknowledged within this long shows a spinner. */
+export const ACK_SPINNER_MS = 1500;
+
+export interface Delivery {
+  phase: DeliveryPhase;
+  error: string;
+  /**
+   * Send once. A response counts as delivered only when it explicitly
+   * acknowledges the delivery (see `isAcknowledged`); otherwise the send
+   * stays pending until `confirm` sees the acknowledgement arrive.
+   */
+  send: (run: () => Promise<unknown>) => Promise<void>;
+  /** Repeat the last send. */
+  retry: () => void;
+  /** The acknowledgement arrived after the response (a poll or push). */
+  confirm: () => void;
+  reset: () => void;
+}
+
+const ACK_STATUSES = new Set(["delivered", "acknowledged", "acked"]);
+
+/**
+ * True when the server says it cannot tell whether the send landed (an
+ * interrupted transport). Neither delivered nor failed: the operator checks
+ * again instead of resending blind.
+ */
+export function isOutcomeUnknown(response: unknown): boolean {
+  if (!response || typeof response !== "object") return false;
+  const status = (response as Record<string, unknown>).status;
+  return typeof status === "string" && status.toLowerCase() === "unknown";
+}
+
+/** True when the server reports nothing was written. */
+function isRefused(response: unknown): boolean {
+  if (!response || typeof response !== "object") return false;
+  const status = (response as Record<string, unknown>).status;
+  return (
+    typeof status === "string" &&
+    ["failed", "not_delivered"].includes(status.toLowerCase())
+  );
+}
+
+/**
+ * True only when a send's response explicitly confirms delivery: `ack`,
+ * `delivered`, or a delivered status. An empty or merely accepted response
+ * is not an acknowledgement.
+ */
+export function isAcknowledged(response: unknown): boolean {
+  if (!response || typeof response !== "object") return false;
+  const row = response as Record<string, unknown>;
+  return (
+    row.ack === true ||
+    row.acknowledged === true ||
+    row.delivered === true ||
+    (typeof row.status === "string" &&
+      ACK_STATUSES.has(row.status.toLowerCase()))
+  );
+}
+
+/**
+ * The delivery state machine. A response that acknowledges delivery marks it
+ * Delivered. Without an acknowledgement, live and local hosts stay pending
+ * (a spinner appears after 1.5 s) and SSH-polling hosts say "sent"; only
+ * `confirm` — a later poll or push that saw the acknowledgement — marks them
+ * delivered, so the UI never fakes an ack. A receipt's own `status` wins:
+ * `sent` (written, unconfirmed), `failed` (not written) or `unknown`.
+ */
+export function useDelivery(mode: DeliveryMode): Delivery {
+  const [phase, setPhase] = useState<DeliveryPhase>("idle");
+  const [error, setError] = useState("");
+  const last = useRef<(() => Promise<unknown>) | null>(null);
+  const seq = useRef(0);
+  const timer = useRef<number | undefined>(undefined);
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  const send = async (run: () => Promise<unknown>) => {
+    last.current = run;
+    const id = ++seq.current;
+    window.clearTimeout(timer.current);
+    setError("");
+    setPhase("sending");
+    timer.current = window.setTimeout(() => {
+      if (seq.current === id) setPhase((p) => (p === "sending" ? "slow" : p));
+    }, ACK_SPINNER_MS);
+    const settle = (next: DeliveryPhase, detail = "") => {
+      window.clearTimeout(timer.current);
+      setError(detail);
+      setPhase(next);
+    };
+    try {
+      const response = await run();
+      if (seq.current !== id) return;
+      const receipt = (response ?? {}) as Record<string, unknown>;
+      const reason = typeof receipt.reason === "string" ? receipt.reason : "";
+      if (isAcknowledged(response)) settle("delivered");
+      else if (isRefused(response)) settle("failed", reason);
+      else if (isOutcomeUnknown(response)) settle("unknown", reason);
+      else if (receipt.status === "sent" || modeRef.current === "polling")
+        settle("sent");
+      // Live or local without an ack: stay pending; the spinner timer runs on.
+    } catch (reason) {
+      if (seq.current !== id) return;
+      window.clearTimeout(timer.current);
+      setError(reason instanceof Error ? reason.message : "");
+      setPhase("failed");
+    }
+  };
+  return {
+    phase,
+    error,
+    send,
+    retry: () => {
+      if (last.current) void send(last.current);
+    },
+    confirm: () => {
+      window.clearTimeout(timer.current);
+      setPhase((p) =>
+        p === "sent" || p === "sending" || p === "slow" || p === "unknown"
+          ? "delivered"
+          : p,
+      );
+    },
+    reset: () => {
+      seq.current += 1;
+      window.clearTimeout(timer.current);
+      setPhase("idle");
+      setError("");
+    },
+  };
+}
+
+/** The receipt line for one send, announced politely to screen readers. */
+export function DeliveryReceipt({
+  delivery,
+  failedText,
+  onRetry = delivery.retry,
+  onCheck = delivery.retry,
+}: {
+  delivery: Delivery;
+  /** What Retry would resend, shown beside it so the two always match. */
+  failedText?: string;
+  /** Resend after a refusal. Defaults to repeating the last send. */
+  onRetry?: () => void;
+  /** Ask again about an unknown outcome without sending anything new. */
+  onCheck?: () => void;
+}) {
+  const { phase } = delivery;
+  return (
+    <span
+      className={`delivery-receipt is-${phase}`}
+      role="status"
+      aria-live="polite"
+    >
+      {phase === "slow" && (
+        <>
+          <LiveSpinner size={14} />
+          Sending…
+        </>
+      )}
+      {phase === "sent" && (
+        <>
+          <StateGlyph state="Waiting" decorative />
+          Sent · confirming on next check
+        </>
+      )}
+      {phase === "delivered" && (
+        <>
+          <CheckDraw size={14} />
+          Delivered
+        </>
+      )}
+      {phase === "unknown" && (
+        <>
+          <StateGlyph state="Unknown" decorative />
+          <span title={delivery.error || undefined}>Outcome unknown</span>
+          <span aria-hidden="true">·</span>
+          {/* The same request again: the server replays, never resends. */}
+          <button type="button" className="link-button" onClick={onCheck}>
+            Check again
+          </button>
+        </>
+      )}
+      {phase === "failed" && (
+        <>
+          <StateGlyph state="Not delivered" decorative />
+          <span title={delivery.error || undefined}>Not delivered</span>
+          {failedText && <q className="delivery-failed-text">{failedText}</q>}
+          <span aria-hidden="true">·</span>
+          <button type="button" className="link-button" onClick={onRetry}>
+            Retry
+          </button>
+        </>
+      )}
+    </span>
   );
 }

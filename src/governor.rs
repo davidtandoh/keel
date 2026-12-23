@@ -1,9 +1,9 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::probe::Metrics;
 use crate::schema::{GIB, MIB, Resources};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum State {
     Green,
@@ -23,15 +23,137 @@ impl std::fmt::Display for State {
 
 #[derive(Debug, Serialize)]
 pub struct Governor<'a> {
+    pub stopped: bool,
+    pub resource_admission: Option<ResourceAdmission>,
     pub state: State,
     pub reasons: Vec<String>,
     pub recommended_worker_idle_timeout_s: u32,
     pub allow_background_spawns: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub idle_swap_candidate: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub soft_yellow_eligible: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub housekeeping_nudge: Option<String>,
+    /// Separate Spec 52 advisory; never participates in resource admission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patch_loop_advisory: Option<keel::patch_loop::PatchLoopAdvisory>,
     pub metrics: &'a Metrics,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ResourceAdmission {
+    state: State,
+    reasons: Vec<String>,
+    recommended_worker_idle_timeout_s: u32,
+    allow_background_spawns: bool,
+    soft_yellow_eligible: bool,
+    housekeeping_nudge: Option<String>,
+}
+
+/// Overlay operator control without discarding resource-pressure evidence.
+pub fn effective_admission<'a>(
+    control: &crate::control::ControlState,
+    mut governor: Governor<'a>,
+) -> Governor<'a> {
+    governor.resource_admission = Some(ResourceAdmission {
+        state: governor.state,
+        reasons: governor.reasons.clone(),
+        recommended_worker_idle_timeout_s: governor.recommended_worker_idle_timeout_s,
+        allow_background_spawns: governor.allow_background_spawns,
+        soft_yellow_eligible: governor.soft_yellow_eligible,
+        housekeeping_nudge: governor.housekeeping_nudge.clone(),
+    });
+    governor.stopped = control.blocks_new_dispatch();
+    if control.blocks_new_dispatch() {
+        governor.state = State::Red;
+        governor.allow_background_spawns = false;
+        governor.soft_yellow_eligible = false;
+        governor.housekeeping_nudge = None;
+        governor.reasons.insert(
+            0,
+            format!(
+                "emergency stop: {}",
+                control
+                    .reason
+                    .as_deref()
+                    .unwrap_or("new dispatch is blocked")
+            ),
+        );
+    }
+    governor
+}
+
+/// Reuse the cached resource verdict without probing or interpreting display text.
+pub fn refresh_serialized_admission(
+    value: &mut serde_json::Value,
+    control: &crate::control::ControlState,
+) {
+    let Ok(resource) =
+        serde_json::from_value::<ResourceAdmission>(value["resource_admission"].clone())
+    else {
+        return;
+    };
+    let metrics = Metrics::default();
+    let report = effective_admission(
+        control,
+        Governor {
+            state: resource.state,
+            reasons: resource.reasons,
+            recommended_worker_idle_timeout_s: resource.recommended_worker_idle_timeout_s,
+            allow_background_spawns: resource.allow_background_spawns,
+            idle_swap_candidate: false,
+            soft_yellow_eligible: resource.soft_yellow_eligible,
+            housekeeping_nudge: resource.housekeeping_nudge,
+            patch_loop_advisory: None,
+            stopped: false,
+            resource_admission: None,
+            metrics: &metrics,
+        },
+    );
+    value["state"] = serde_json::json!(report.state);
+    value["reasons"] = serde_json::json!(report.reasons);
+    value["stopped"] = serde_json::json!(report.stopped);
+    value["allow_background_spawns"] = serde_json::json!(report.allow_background_spawns);
+    value["soft_yellow_eligible"] = serde_json::json!(report.soft_yellow_eligible);
+    value["housekeeping_nudge"] = serde_json::json!(report.housekeeping_nudge);
+}
+
+const MIN_IDLE_SWAP_RAM_HEADROOM: u64 = 4 * GIB;
+
+/// Read-only evidence that nearly full swap is idle. Admission never consults it;
+/// the snapshot is not a reservation or a limit on the child.
+fn idle_high_swap_candidate(metrics: &Metrics, policy: &Resources) -> bool {
+    metrics.active_memory_pressure == Some(false)
+        && metrics.swap_io_quiet == Some(true)
+        && metrics.active_workers == Some(0)
+        && metrics
+            .swap_attribution
+            .as_ref()
+            .and_then(|entry| entry.psi_some_avg10)
+            == Some(0.0)
+        && metrics
+            .ram_used_bytes
+            .zip(metrics.ram_total_bytes)
+            .is_some_and(|(used, total)| {
+                total.saturating_sub(used) >= MIN_IDLE_SWAP_RAM_HEADROOM
+                    && u128::from(used) * 100
+                        < u128::from(total) * u128::from(policy.max_ram_used_percent)
+            })
+        && metrics.free_disk_bytes.is_some_and(|free| {
+            free >= u64::from(policy.min_free_disk_gb) * GIB && free >= policy.critical_disk_bytes()
+        })
+        && metrics
+            .swap_used_bytes
+            .zip(metrics.swap_total_bytes)
+            .is_some_and(|(used, total)| {
+                total > 0
+                    && used <= total
+                    && u128::from(used) * 100 >= u128::from(total) * 85
+                    && policy
+                        .cold_swap_ceiling_mb
+                        .is_none_or(|mb| used <= u64::from(mb) * MIB)
+            })
 }
 
 pub fn evaluate<'a>(metrics: &'a Metrics, policy: &Resources) -> Governor<'a> {
@@ -89,99 +211,15 @@ pub fn evaluate<'a>(metrics: &'a Metrics, policy: &Resources) -> Governor<'a> {
         }
         _ => true,
     };
-    let attribution_active = metrics
-        .swap_attribution
-        .as_ref()
-        .is_some_and(|attribution| attribution.cause == "active_pressure");
-    let active_pressure = attribution_active || metrics.active_memory_pressure == Some(true);
-    let explicit_no_pressure =
-        !active_pressure && metrics.active_memory_pressure == Some(false) && ram_healthy;
-    let swap_partition_pressured = match (metrics.swap_used_bytes, metrics.swap_total_bytes) {
-        (Some(used), Some(total)) if total > 0 && used <= total => {
-            let percent = u128::from(used) * 100;
-            if percent >= u128::from(total) * 95 {
-                assess(State::Red, "swap partition is at or above 95%".into());
-                true
-            } else if percent >= u128::from(total) * 85 {
-                assess(State::Yellow, "swap partition is at or above 85%".into());
-                true
-            } else {
-                false
-            }
-        }
-        _ => false,
-    };
-    match metrics.swap_used_bytes {
-        None => {
-            assess(State::Red, "swap measurement unavailable".into());
-        }
-        Some(bytes) if active_pressure => {
-            let critical_psi = metrics
-                .swap_attribution
-                .as_ref()
-                .and_then(|attr| attr.psi_some_avg10)
-                .is_some_and(|psi| psi >= 25.0);
-            let critical_free = metrics
-                .swap_attribution
-                .as_ref()
-                .and_then(|attr| attr.memory_free_percent)
-                .is_some_and(|free| free <= 5);
-            if bytes > policy.critical_swap_bytes() || critical_psi || critical_free {
-                assess(
-                    State::Red,
-                    format!(
-                        "active OS memory pressure ({:.0} MiB swap)",
-                        bytes as f64 / MIB as f64
-                    ),
-                );
-            } else {
-                assess(State::Yellow, "active OS memory pressure".into());
-            }
-        }
-        Some(bytes) if explicit_no_pressure && disk_healthy => {
-            if let Some(ceiling_mb) = policy.cold_swap_ceiling_mb
-                && bytes > u64::from(ceiling_mb) * MIB
-            {
-                assess(
-                    State::Red,
-                    format!("cold swap exceeds configured {ceiling_mb} MiB ceiling"),
-                );
-            }
-        }
-        Some(bytes) if !swap_partition_pressured => {
-            if bytes > policy.critical_swap_bytes() {
-                assess(
-                    State::Red,
-                    format!("swap exceeds {} MiB", policy.critical_swap_bytes() / MIB),
-                );
-            } else if bytes > u64::from(policy.max_swap_mb) * MIB {
-                assess(
-                    State::Yellow,
-                    format!("swap exceeds {} MiB", policy.max_swap_mb),
-                );
-            }
-        }
-        Some(_) => {}
+    let explicit_no_pressure = metrics.active_memory_pressure == Some(false);
+    if let Some((level, reason)) = memory_pressure(metrics) {
+        assess(level, reason);
     }
-    let soft_yellow_eligible = state == State::Yellow
-        && ram_healthy
-        && disk_healthy
-        && explicit_no_pressure
-        && !swap_partition_pressured;
-    let yellow_cap = u32::from(
-        policy
-            .yellow_max_background_workers
-            .min(policy.max_concurrent_workers),
-    );
+    let soft_yellow_eligible =
+        state == State::Yellow && ram_healthy && disk_healthy && explicit_no_pressure;
     let allow_background_spawns = match state {
         State::Green => true,
-        State::Yellow => {
-            soft_yellow_eligible
-                && yellow_cap > 0
-                && metrics
-                    .active_workers
-                    .is_some_and(|active| active < yellow_cap)
-        }
+        State::Yellow => soft_yellow_eligible && has_yellow_slot(metrics.active_workers, policy),
         State::Red => false,
     };
     let housekeeping_nudge = (state == State::Yellow && allow_background_spawns).then(|| {
@@ -190,6 +228,8 @@ pub fn evaluate<'a>(metrics: &'a Metrics, policy: &Resources) -> Governor<'a> {
     });
     let idle = policy.worker_idle_timeout_s;
     Governor {
+        stopped: false,
+        resource_admission: None,
         state,
         reasons,
         recommended_worker_idle_timeout_s: match state {
@@ -197,9 +237,39 @@ pub fn evaluate<'a>(metrics: &'a Metrics, policy: &Resources) -> Governor<'a> {
             State::Yellow | State::Red => idle.min(600),
         },
         allow_background_spawns,
+        idle_swap_candidate: idle_high_swap_candidate(metrics, policy),
         soft_yellow_eligible,
         housekeeping_nudge,
+        patch_loop_advisory: None,
         metrics,
+    }
+}
+
+/// An unknown worker count or a zero cap leaves no slot.
+fn has_yellow_slot(active_workers: Option<u32>, policy: &Resources) -> bool {
+    let cap = policy
+        .yellow_max_background_workers
+        .min(policy.max_concurrent_workers);
+    active_workers.is_some_and(|active| active < u32::from(cap))
+}
+
+// PSI and Darwin memory pressure are native OS observations. They happen
+// to be carried alongside swap diagnostics, but no swap field/classifier
+// participates in admission.
+fn memory_pressure(metrics: &Metrics) -> Option<(State, String)> {
+    match metrics.active_memory_pressure {
+        Some(false) => None,
+        Some(true) => {
+            let critical = metrics.swap_attribution.as_ref().is_some_and(|sample| {
+                sample.psi_some_avg10.is_some_and(|psi| psi >= 25.0)
+                    || sample.memory_free_percent.is_some_and(|pct| pct <= 5)
+            });
+            Some((
+                if critical { State::Red } else { State::Yellow },
+                "active OS memory pressure".into(),
+            ))
+        }
+        None => Some((State::Yellow, "OS memory pressure unavailable".into())),
     }
 }
 
@@ -207,54 +277,6 @@ pub fn storage_pressure(
     metrics: &Metrics,
     policy: &Resources,
 ) -> impl Iterator<Item = (State, String)> {
-    let attribution_active = metrics
-        .swap_attribution
-        .as_ref()
-        .is_some_and(|attribution| attribution.cause == "active_pressure");
-    let active_pressure = attribution_active || metrics.active_memory_pressure == Some(true);
-    let partition_pressure = match (metrics.swap_used_bytes, metrics.swap_total_bytes) {
-        (Some(used), Some(total)) if total > 0 && used <= total => {
-            let percent = u128::from(used) * 100;
-            if percent >= u128::from(total) * 95 {
-                Some((State::Red, "swap partition is at or above 95%".into()))
-            } else if percent >= u128::from(total) * 85 {
-                Some((State::Yellow, "swap partition is at or above 85%".into()))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-    let swap = match metrics.swap_used_bytes {
-        None => Some((State::Red, "swap measurement unavailable".into())),
-        Some(_) if partition_pressure.is_some() => partition_pressure,
-        Some(bytes) if !active_pressure && metrics.active_memory_pressure == Some(false) => policy
-            .cold_swap_ceiling_mb
-            .filter(|&ceiling_mb| bytes > u64::from(ceiling_mb) * MIB)
-            .map(|ceiling_mb| {
-                (
-                    State::Red,
-                    format!("cold swap exceeds configured {ceiling_mb} MiB ceiling"),
-                )
-            }),
-        Some(bytes) if active_pressure => Some((
-            if bytes > policy.critical_swap_bytes() {
-                State::Red
-            } else {
-                State::Yellow
-            },
-            "active OS memory pressure".into(),
-        )),
-        Some(bytes) if bytes > policy.critical_swap_bytes() => Some((
-            State::Red,
-            format!("swap exceeds {} MiB", policy.critical_swap_bytes() / MIB),
-        )),
-        Some(bytes) if bytes > u64::from(policy.max_swap_mb) * MIB => Some((
-            State::Yellow,
-            format!("swap exceeds {} MiB", policy.max_swap_mb),
-        )),
-        _ => None,
-    };
     let disk = match metrics.free_disk_bytes {
         Some(bytes) if bytes < policy.critical_disk_bytes() => Some((
             State::Red,
@@ -270,21 +292,129 @@ pub fn storage_pressure(
         None => Some((State::Red, "free disk measurement unavailable".into())),
         _ => None,
     };
-    [swap, disk].into_iter().flatten()
+    let mut memory = memory_pressure(metrics);
+    if let Some((_, reason)) = &mut memory
+        && let Some(attr) = &metrics.swap_attribution
+        && attr.cause == "active_pressure"
+        && !attr.summary.is_empty()
+    {
+        reason.clone_from(&attr.summary);
+    }
+    [memory, disk].into_iter().flatten()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn effective_admission_observes_external_stop_and_resume() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("keel-admission-{}", crate::jobs::new_id()?));
+        std::fs::create_dir(&dir)?;
+        let dir = dir.canonicalize()?;
+        let source = dir.join("next.json");
+        let destination = dir.join("control.json");
+        let sample = metrics();
+        for blocked in [false, true, false] {
+            std::fs::write(
+                &source,
+                serde_json::to_vec(&crate::control::ControlState {
+                    block_new: blocked,
+                    reason: blocked.then(|| "maintenance".to_owned()),
+                    ..Default::default()
+                })?,
+            )?;
+            assert!(
+                std::process::Command::new("mv")
+                    .arg(&source)
+                    .arg(&destination)
+                    .status()?
+                    .success()
+            );
+            let control = crate::control::read(&dir)?;
+            let report = effective_admission(&control, evaluate(&sample, &Resources::default()));
+            assert_eq!(
+                report.state,
+                if blocked { State::Red } else { State::Green }
+            );
+            assert_eq!(report.allow_background_spawns, !blocked);
+            assert_eq!(
+                report
+                    .reasons
+                    .iter()
+                    .any(|reason| reason.contains("maintenance")),
+                blocked
+            );
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn effective_admission_preserves_pressure_evidence() {
+        let mut sample = metrics();
+        sample.active_memory_pressure = Some(true);
+        let control = crate::control::ControlState {
+            paused: true,
+            reason: Some("maintenance".into()),
+            ..Default::default()
+        };
+        let report = effective_admission(&control, evaluate(&sample, &Resources::default()));
+        assert_eq!(report.state, State::Red);
+        assert!(report.stopped);
+        assert_eq!(report.reasons[0], "emergency stop: maintenance");
+        assert!(!report.allow_background_spawns);
+        assert!(!report.soft_yellow_eligible);
+        assert!(
+            report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("memory pressure"))
+        );
+        assert!(
+            report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("maintenance"))
+        );
+    }
+
     fn metrics() -> Metrics {
         Metrics {
             ram_total_bytes: Some(16 * GIB),
             ram_used_bytes: Some(8 * GIB),
+            active_memory_pressure: Some(false),
             swap_used_bytes: Some(GIB),
             free_disk_bytes: Some(20 * GIB),
             ..Metrics::default()
         }
+    }
+
+    #[test]
+    fn yellow_cap_counts_every_registered_harness() -> anyhow::Result<()> {
+        let policy = Resources {
+            max_concurrent_workers: 4,
+            yellow_max_background_workers: 2,
+            ..Resources::default()
+        };
+        for (listing, allowed) in [
+            ("1 sh\n2 omnigent\n", true),
+            ("1 agy\n2 sh\n", true),
+            ("1 agy\n2 kiro-cli\n", false),
+            ("1 antigravity\n2 kiro-cli-chat\n", false),
+        ] {
+            let active = crate::probe::tests::count_workers(listing, "", "0")?;
+            assert_eq!(has_yellow_slot(active, &policy), allowed, "{listing}");
+        }
+        assert!(!has_yellow_slot(None, &policy));
+        assert!(!has_yellow_slot(
+            Some(0),
+            &Resources {
+                yellow_max_background_workers: 0,
+                ..policy
+            }
+        ));
+        Ok(())
     }
 
     #[test]
@@ -298,31 +428,38 @@ mod tests {
     }
 
     #[test]
-    fn configured_swap_limits_are_inclusive_to_the_byte() {
+    fn swap_is_diagnostic_only() {
         let policy = Resources {
-            max_swap_mb: 200,
-            red_swap_mb: Some(500),
+            max_swap_mb: 1,
+            red_swap_mb: Some(2),
+            cold_swap_ceiling_mb: Some(3),
             ..Resources::default()
         };
-        let mut sample = metrics();
-        for (swap, expected) in [
-            (200 * MIB, State::Green),
-            (200 * MIB + 1, State::Yellow),
-            (500 * MIB, State::Yellow),
-            (500 * MIB + 1, State::Red),
-        ] {
-            sample.swap_used_bytes = Some(swap);
-            let verdict = evaluate(&sample, &policy);
-            assert_eq!(verdict.state, expected, "{swap} bytes");
-            assert_eq!(verdict.allow_background_spawns, expected == State::Green);
+        for total in [None, Some(100 * GIB)] {
+            for used in [Some(0), Some(98 * GIB), None] {
+                let mut sample = metrics();
+                sample.swap_total_bytes = total;
+                sample.swap_used_bytes = used;
+                let healthy = evaluate(&sample, &policy);
+                assert_eq!(healthy.state, State::Green);
+                assert!(healthy.allow_background_spawns);
+                assert_eq!(healthy.metrics.swap_used_bytes, used);
+                assert!(storage_pressure(&sample, &policy).next().is_none());
+                for pressure in [Some(true), None] {
+                    sample.active_memory_pressure = pressure;
+                    let held = evaluate(&sample, &policy);
+                    assert_eq!(held.state, State::Yellow);
+                    assert!(!held.allow_background_spawns);
+                }
+            }
         }
     }
 
     #[test]
     fn yellow_uses_configured_thresholds_and_never_extends_idle_timeout() {
-        let metrics = metrics();
+        let mut metrics = metrics();
+        metrics.active_memory_pressure = Some(true);
         let resources = Resources {
-            max_swap_mb: 512,
             worker_idle_timeout_s: 300,
             ..Resources::default()
         };
@@ -342,76 +479,81 @@ mod tests {
         assert_eq!(report.reasons.len(), 2);
         assert!(!report.allow_background_spawns);
         metrics.swap_used_bytes = None;
-        assert_eq!(evaluate(&metrics, &Resources::default()).reasons.len(), 3);
+        assert_eq!(evaluate(&metrics, &Resources::default()).reasons.len(), 2);
+    }
+
+    fn quiet_linux_swap() -> Metrics {
+        let mut sample = metrics();
+        sample.swap_total_bytes = Some(8 * GIB);
+        sample.swap_used_bytes = Some(8 * GIB - 128 * MIB);
+        sample.active_memory_pressure = Some(false);
+        sample.swap_io_quiet = Some(true);
+        sample.active_workers = Some(0);
+        sample.swap_attribution = Some(crate::probe::SwapAttribution {
+            cause: "cold_process_swap",
+            summary: String::new(),
+            psi_some_avg10: Some(0.0),
+            memory_free_percent: None,
+            shmem_bytes: None,
+            tmpfs_tmp_bytes: None,
+            process_swap_bytes: None,
+            compressor_stored_bytes: None,
+            top_processes: Vec::new(),
+        });
+        sample
     }
 
     #[test]
-    fn cold_swap_without_active_pressure_stays_green_unless_explicitly_capped() {
-        let mut metrics = metrics();
-        metrics.swap_used_bytes = Some(6650 * MIB);
-        metrics.active_memory_pressure = Some(false);
-        metrics.active_workers = Some(0);
-
-        // Default cold_swap_ceiling_mb: None keeps healthy cold swap Green telemetry only.
-        let report = evaluate(&metrics, &Resources::default());
+    fn idle_high_swap_is_reported_without_changing_admission() {
+        let sample = quiet_linux_swap();
+        let policy = Resources::default();
+        let report = evaluate(&sample, &policy);
         assert_eq!(report.state, State::Green);
         assert!(report.reasons.is_empty());
         assert!(report.allow_background_spawns);
-        assert!(
-            storage_pressure(&metrics, &Resources::default())
-                .next()
-                .is_none()
-        );
+        assert!(report.idle_swap_candidate);
 
-        // Explicit opt-in cold_swap_ceiling_mb still caps cold swap at Red when exceeded.
+        let changes: [fn(&mut Metrics); 6] = [
+            |m| m.swap_io_quiet = None,
+            |m| m.swap_io_quiet = Some(false),
+            |m| m.swap_attribution.as_mut().unwrap().psi_some_avg10 = Some(0.01),
+            |m| m.active_workers = None,
+            |m| m.active_workers = Some(1),
+            |m| m.swap_total_bytes = None,
+        ];
+        for change in changes {
+            let mut sample = quiet_linux_swap();
+            change(&mut sample);
+            let report = evaluate(&sample, &policy);
+            assert_eq!(report.state, State::Green);
+            assert!(report.allow_background_spawns);
+            assert!(!report.idle_swap_candidate);
+        }
+
         let policy = Resources {
-            cold_swap_ceiling_mb: Some(4096),
-            ..Resources::default()
+            cold_swap_ceiling_mb: Some(6144),
+            ..policy
         };
-        metrics.swap_used_bytes = Some(4096 * MIB);
-        assert_eq!(evaluate(&metrics, &policy).state, State::Green);
-        metrics.swap_used_bytes = Some(4096 * MIB + 1);
-        let red = evaluate(&metrics, &policy);
-        assert_eq!(red.state, State::Red);
-        assert!(!red.allow_background_spawns);
-        assert!(
-            red.reasons
-                .iter()
-                .any(|reason| reason.contains("cold swap exceeds configured 4096 MiB ceiling"))
-        );
+        let report = evaluate(&sample, &policy);
+        assert_eq!(report.state, State::Green);
+        assert!(!report.idle_swap_candidate);
+    }
 
-        // Active OS memory pressure gates admission regardless of cold swap ceiling.
-        metrics.swap_used_bytes = Some(512 * MIB);
-        metrics.active_memory_pressure = Some(true);
-        let active_yellow = evaluate(&metrics, &Resources::default());
-        assert_eq!(active_yellow.state, State::Yellow);
-        assert!(!active_yellow.soft_yellow_eligible);
-        assert!(!active_yellow.allow_background_spawns);
-
-        metrics.swap_used_bytes = Some(4096 * MIB);
-        let active_red = evaluate(&metrics, &Resources::default());
-        assert_eq!(active_red.state, State::Red);
-        assert!(!active_red.allow_background_spawns);
-
-        // Linux swap partition exhaustion (85% Yellow / 95% Red) gates even with active pressure false.
-        metrics.active_memory_pressure = Some(false);
-        metrics.swap_total_bytes = Some(10 * GIB);
-        metrics.swap_used_bytes = Some(85 * GIB / 10);
-        assert_eq!(
-            evaluate(&metrics, &Resources::default()).state,
-            State::Yellow
-        );
-        metrics.swap_used_bytes = Some(95 * GIB / 10);
-        assert_eq!(evaluate(&metrics, &Resources::default()).state, State::Red);
-
-        // Unknown pressure keeps conservative max_swap_mb / red_swap_mb fallback.
-        metrics.swap_total_bytes = None;
-        metrics.active_memory_pressure = None;
-        metrics.swap_used_bytes = Some(2048 * MIB);
-        assert_eq!(
-            evaluate(&metrics, &Resources::default()).state,
-            State::Yellow
-        );
-        assert!(!evaluate(&metrics, &Resources::default()).allow_background_spawns);
+    #[test]
+    fn quiet_swap_never_overrides_a_resource_hold() {
+        let changes: [fn(&mut Metrics); 4] = [
+            |m| m.active_memory_pressure = None,
+            |m| m.active_memory_pressure = Some(true),
+            |m| m.ram_used_bytes = Some(14 * GIB),
+            |m| m.free_disk_bytes = Some(19 * GIB),
+        ];
+        for change in changes {
+            let mut sample = quiet_linux_swap();
+            change(&mut sample);
+            let report = evaluate(&sample, &Resources::default());
+            assert_eq!(report.state, State::Yellow);
+            assert!(!report.allow_background_spawns);
+            assert!(!report.idle_swap_candidate);
+        }
     }
 }

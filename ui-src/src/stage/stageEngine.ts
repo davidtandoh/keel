@@ -19,6 +19,8 @@ export interface GaugeView {
   ratio: number;
   tone: string;
   text: string;
+  /** Advisory telemetry: never a reason to flag the machine. */
+  diagnostic?: boolean;
 }
 export interface HostIssue {
   tone: string;
@@ -118,6 +120,10 @@ export type LayerName = "boundaries" | "ssh" | "trace" | "quota" | "alerts";
 /** A mounted mechanism: its root node and, when it moves, its clock step. */
 export interface Mechanism {
   root: SVGElement;
+  /**
+   * Continuous motion, only while work is in flight. An idle diagram omits it
+   * and renders one static frame, so nothing loops at idle.
+   */
   tick?: (dt: number, t: number) => void;
 }
 
@@ -3073,7 +3079,7 @@ const stackWords: Record<string, string> = {
 export function stackDiagram(onSelect: (slot: string) => void) {
   const root = svg("svg", {
     class: "dia stack-dia",
-    viewBox: "-100 -12 450 388",
+    viewBox: "-100 -12 500 388",
     role: "group",
     "aria-label": "Factory stack with five layers",
   });
@@ -3385,7 +3391,6 @@ export function conduitDiagram(
   const pipes = svg("g");
   const nodes = svg("g");
   const beads = svg("g", { "aria-hidden": "true" });
-  const runs: { path: SVGPathElement; length: number }[] = [];
   const pipe = (from: number[], to: number[], live: boolean) => {
     const bend = (from[0] + to[0]) / 2;
     const path = svg("path", {
@@ -3393,7 +3398,16 @@ export function conduitDiagram(
       class: `duct ${live ? "" : "is-still"}`,
     }) as SVGPathElement;
     pipes.append(path);
-    if (live) runs.push({ path, length: 0 });
+    // Live ducts carry two still beads: one at the inlet and one at the
+    // midpoint, which this symmetric curve reaches halfway between the ends.
+    if (live)
+      for (const [cx, cy] of [
+        from,
+        [(from[0] + to[0]) / 2, (from[1] + to[1]) / 2],
+      ])
+        beads.append(
+          svg("circle", { r: 2, cx: fix(cx), cy: fix(cy), class: "bead" }),
+        );
   };
   const ring = (tone = "", x = 0, y = 0) => {
     const mark = svg("g", {
@@ -3506,25 +3520,8 @@ export function conduitDiagram(
     role: "group",
     "aria-label": "Trace pipeline",
   });
-  for (let bead = 0; bead < runs.length * 2; bead += 1)
-    beads.append(svg("circle", { r: 2, class: "bead" }));
   root.append(pipes, beads, nodes);
-  const place = (t: number) => {
-    runs.forEach((run, index) => {
-      run.length ||= run.path.getTotalLength();
-      // A detached or hidden path has no length to travel along yet.
-      if (!run.length) return;
-      for (let bead = 0; bead < 2; bead += 1) {
-        const dot = beads.children[index * 2 + bead];
-        const at = run.path.getPointAtLength(
-          (t * 16 + (bead * run.length) / 2) % run.length,
-        );
-        dot.setAttribute("cx", String(fix(at.x)));
-        dot.setAttribute("cy", String(fix(at.y)));
-      }
-    });
-  };
-  return { root, tick: (_dt, t) => place(t) };
+  return { root };
 }
 
 // Rule projection fan: one source lens, one beam for each harness.
@@ -3815,12 +3812,13 @@ export function conveyorDiagram(
       );
     }
   };
+  // The belt rests at idle; nothing in the hook gate is in flight here.
   place(0);
-  return { root, tick: (_dt, t) => place(t) };
+  return { root };
 }
 
 // Schedule escapement: one lane for each timer platform on a shared time axis.
-// The escape wheel advances one tooth each second while the clock runs.
+// The escape wheel rests at idle; the lanes carry the schedule.
 export interface EscapementJob {
   id: string;
   marks: number[];
@@ -3838,7 +3836,7 @@ export function escapementDiagram(
   { ticks, lanes, now }: EscapementModel,
   onPick: (id: string) => void,
 ): Mechanism {
-  const height = 46 + lanes.length * 38;
+  const height = 56 + lanes.length * 38;
   const root = svg("svg", {
     class: "dia escapement",
     viewBox: `0 0 1000 ${height}`,
@@ -3870,7 +3868,7 @@ export function escapementDiagram(
   }
   root.append(axis);
   lanes.forEach((lane, index) => {
-    const y = 40 + index * 38;
+    const y = 50 + index * 38;
     root.append(
       svg("text", { x: 142, y: y + 12, class: "node-title end" }, lane.name),
       svg("text", { x: 142, y: y + 25, class: "node-caption end" }, lane.note),
@@ -3935,16 +3933,17 @@ export function escapementDiagram(
     const eased = 1 - (1 - part) ** 3;
     wheel.setAttribute(
       "transform",
-      `translate(26 20) rotate(${fix((beat + eased) * 24)})`,
+      `translate(22 18) scale(0.82) rotate(${fix((beat + eased) * 24)})`,
     );
     // The anchor rocks to the other pallet on each beat, then rests.
     anchor.setAttribute(
       "transform",
-      `translate(26 4) rotate(${fix((beat % 2 ? 7 : -7) * (1 - 2 * eased))})`,
+      `translate(22 5) scale(0.82) rotate(${fix((beat % 2 ? 7 : -7) * (1 - 2 * eased))})`,
     );
   };
+  // The wheel rests at idle; the timeline itself carries the schedule.
   place(0);
-  return { root, tick: (_dt, t) => place(t) };
+  return { root };
 }
 
 // Orchestration pipeline: brass stage wheels joined by conduits. A wheel turns
@@ -4048,5 +4047,7 @@ export function pipelineDiagram(
     });
   };
   place(0);
-  return { root, tick: (_dt, t) => place(t) };
+  // Only a loop in flight turns a wheel or moves a bead.
+  const moving = wheels.some(({ turns }) => turns) || runs.length > 0;
+  return moving ? { root, tick: (_dt, t) => place(t) } : { root };
 }

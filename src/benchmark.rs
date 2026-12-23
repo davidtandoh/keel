@@ -1,8 +1,12 @@
 //! Local model comparison. Neither an imported result nor a plan authorizes execution.
+pub mod curate;
+pub mod harness;
+pub mod runner;
 mod score;
+pub mod verdict;
 
 use crate::experiment::runner::{
-    self, Arm, Component, Execution, ExecutionContext, Job, Request, Task, Trial,
+    self as exp_runner, Arm, Component, Execution, ExecutionContext, Job, Request, Task, Trial,
 };
 use crate::experiment::{Pin, digest, identifier, spend_ceiling};
 use crate::local_file::{display_metadata, read_text, reject_secrets};
@@ -60,6 +64,51 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Analyze historical workflow records and emit advisory-only benchmark candidates (Spec 50).
+    Discover {
+        #[command(subcommand)]
+        command: crate::benchmark_discovery::Command,
+    },
+    /// Try a new model on three real tasks from your own work (Spec 55).
+    Try {
+        /// Challenger model identifier (required).
+        model: String,
+        /// Baseline model to compare against (defaults to most-used in last 30 days).
+        #[arg(long)]
+        against: Option<String>,
+        /// Harness to use (`claude` or `codex`).
+        #[arg(long)]
+        harness: Option<String>,
+        /// Run the thorough check (five tasks, three pairs each).
+        #[arg(long)]
+        thorough: bool,
+        /// Skip the confirmation prompt and run the benchmark.
+        #[arg(long)]
+        apply: bool,
+        /// Print deterministic simulated output with no model calls or writes.
+        #[arg(long)]
+        demo: bool,
+        /// Reuse an already-prepared suite JSON from Stage 1.
+        #[arg(long)]
+        suite: Option<PathBuf>,
+        /// Explicit repository checkout to scan (repeatable).
+        #[arg(long = "repo")]
+        repos: Vec<PathBuf>,
+        /// Explicit workspace root to scan for repositories (repeatable).
+        #[arg(long = "workspace-root")]
+        workspace_roots: Vec<PathBuf>,
+        /// Run Stage 1 task preparation only (no model calls).
+        #[arg(long)]
+        prepare_only: bool,
+        /// Optional Keel job ID for streaming progress.json and active_groups.json.
+        #[arg(long)]
+        job_id: Option<String>,
+        /// Optional custom or mock harness executable path (still enforces all safety guards).
+        #[arg(long)]
+        harness_bin: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -82,6 +131,12 @@ struct Suite {
     baseline: Configuration,
     challenger: Configuration,
     cases: Vec<Pin>,
+    /// Optional Spec 55 profile (`quick` or `thorough`). Omitted for legacy suites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<verdict::Profile>,
+    /// Optional concurrency override (e.g. `1` under admitted YELLOW governor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    concurrency: Option<u8>,
     /// Runner settings by case ID. The plan digest covers them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     case_specs: Option<BTreeMap<String, CaseRunnerSpec>>,
@@ -103,7 +158,7 @@ pub(crate) fn fingerprint(value: &impl Serialize) -> Result<String> {
     Ok(sha256(&canonical(value)?))
 }
 
-pub(crate) fn label(value: &str) -> bool {
+pub fn label(value: &str) -> bool {
     identifier(value)
         && value.starts_with(|c: char| c.is_ascii_alphanumeric())
         && display_metadata(value, 64).is_some()
@@ -153,9 +208,14 @@ impl Suite {
             (1..=16).contains(&suite.cases.len()),
             "expected 1 to 16 cases"
         );
+        let min_pairs = if suite.profile == Some(verdict::Profile::Quick) {
+            1
+        } else {
+            3
+        };
         ensure!(
-            (3..=16).contains(&suite.pairs),
-            "expected 3 to 16 pairs per case"
+            (min_pairs..=16).contains(&suite.pairs),
+            "expected {min_pairs} to 16 pairs per case"
         );
         suite.baseline.validate()?;
         suite.challenger.validate()?;
@@ -310,7 +370,7 @@ fn suite_arms(suite: &Suite, spec: &CaseRunnerSpec, base: &Path) -> Result<[Arm;
     let mut sides = [Vec::new(), Vec::new()];
     for (id, source) in spec.components.iter().flatten() {
         let source = crate::managed_fs::absolute(&base.join(source))?;
-        let sha256 = runner::component_digest(&source)?;
+        let sha256 = exp_runner::component_digest(&source)?;
         let mut pinned = false;
         for (side, config) in sides.iter_mut().zip([&suite.baseline, &suite.challenger]) {
             if config.effort_policy_sha256 == sha256 {
@@ -344,11 +404,35 @@ fn run_suite(
     out: &mut impl Write,
 ) -> Result<ExitCode> {
     let suite_path = crate::managed_fs::absolute(request.descriptor)?;
-    let text = read_text(request.descriptor, runner::CASE_BYTES)
+    let text = read_text(request.descriptor, 256 * 1024)
         .map_err(|_| anyhow::anyhow!("cannot read benchmark suite"))?;
+    if request.apply
+        && let Ok(val) = serde_json::from_str::<Value>(&text)
+        && val.get("suite_id").is_some()
+        && val.get("tasks").is_some()
+    {
+        let prepared = runner::read_prepared_suite(&suite_path)?;
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .context("HOME is not set")?;
+        let state_dir = ctx
+            .map(|c| c.state_dir.clone())
+            .or_else(|| std::env::var_os("KEEL_JOB_STATE_DIR").map(PathBuf::from))
+            .unwrap_or_else(|| home.join(".keel"));
+        let job_id = std::env::var("KEEL_JOB_ID").ok().filter(|v| !v.is_empty());
+        let completed = execute_prepared_suite(&state_dir, prepared, job_id.as_deref(), None)?;
+        let value = serde_json::to_value(&completed)?;
+        crate::json(out, &value)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    ensure!(
+        text.len() <= exp_runner::CASE_BYTES,
+        "cannot read benchmark suite"
+    );
     let plan = Plan::new(Suite::parse(&text)?)?;
     let suite = &plan.suite;
-    let base = runner::base_directory(request.descriptor);
+    let base = exp_runner::base_directory(request.descriptor);
     let mut prepared = BTreeMap::new();
     for case in &suite.cases {
         let spec = suite
@@ -397,18 +481,18 @@ fn run_suite(
             .into(),
         trials,
     };
-    runner::run_job(&job, request, ctx, out, |run, outputs, ctx| {
+    exp_runner::run_job(&job, request, ctx, out, |run, outputs, ctx| {
         let results = plan.results(run)?;
         let report = score::compare(&plan, &results.to_string())?;
         let mut report = serde_json::to_value(&report)?;
         if let Some(obj) = report.as_object_mut() {
             obj.insert(
                 "suite_path".into(),
-                json!(runner::scrubbed_path(&suite_path, ctx)?),
+                json!(exp_runner::scrubbed_path(&suite_path, ctx)?),
             );
             obj.insert(
                 "results_path".into(),
-                json!(runner::scrubbed_path(&outputs.results, ctx)?),
+                json!(exp_runner::scrubbed_path(&outputs.results, ctx)?),
             );
         }
         Ok((results, report))
@@ -454,7 +538,8 @@ impl Command {
                 | Self::Score { json: true, .. }
                 | Self::Run { json: true, .. }
                 | Self::Run { apply: true, .. }
-        )
+                | Self::Try { json: true, .. }
+        ) || matches!(self, Self::Discover { command } if command.json_requested())
     }
 
     pub fn run(self, out: &mut impl Write) -> Result<ExitCode> {
@@ -491,6 +576,41 @@ impl Command {
                 };
                 return run_suite(&request, ctx, out);
             }
+            Self::Discover { command } => return command.run(out),
+            Self::Try {
+                model,
+                against,
+                harness,
+                thorough,
+                apply,
+                demo,
+                suite,
+                repos,
+                workspace_roots,
+                prepare_only,
+                job_id,
+                harness_bin,
+                json,
+            } => {
+                return run_try_command(
+                    TryArgs {
+                        model: &model,
+                        against: against.as_deref(),
+                        explicit_harness: harness.as_deref(),
+                        thorough,
+                        apply,
+                        demo,
+                        suite_path: suite.as_deref(),
+                        repos: &repos,
+                        workspace_roots: &workspace_roots,
+                        prepare_only,
+                        job_id: job_id.as_deref(),
+                        harness_bin: harness_bin.as_deref(),
+                        json_out: json,
+                    },
+                    out,
+                );
+            }
         };
         let text = read_text(&suite, 64 * 1024)
             .map_err(|_| anyhow::anyhow!("cannot read benchmark suite"))?;
@@ -513,4 +633,407 @@ impl Command {
         }
         Ok(ExitCode::SUCCESS)
     }
+}
+
+/// Reject Spec 19 proposals derived from quick-profile suites (AC-10 / Spec 55).
+pub fn profile_allows_proposal(suite_json: &str) -> Result<bool> {
+    let suite = Suite::parse(suite_json)?;
+    Ok(suite.profile.is_none())
+}
+
+/// Build the deterministic, zero-PII simulated payload used by `keel benchmark try --demo`.
+pub fn demo_try_payload(
+    model: &str,
+    against: Option<&str>,
+    harness: Option<&str>,
+    thorough: bool,
+) -> Value {
+    let profile = if thorough {
+        verdict::Profile::Thorough
+    } else {
+        verdict::Profile::Quick
+    };
+    let lim = profile.limits();
+    let baseline = against.unwrap_or("model-current");
+    let chosen_harness = harness::choose_harness(
+        model,
+        harness.and_then(harness::HarnessKind::parse),
+        None,
+        harness::HarnessKind::Claude,
+    );
+    let caps = chosen_harness.capabilities();
+    let verdict_out = verdict::evaluate(&verdict::VerdictInput {
+        profile: Some(profile),
+        valid_pairs: 3,
+        informative_tasks: 3,
+        tasks_won: 0,
+        tasks_lost: 1,
+        pairs_won: 0,
+        pairs_lost: 1,
+        all_pairs_valid: true,
+        ..Default::default()
+    });
+    json!({
+        "version": 1,
+        "provenance": "demo_simulated",
+        "execution_authorized": false,
+        "mode": "demo",
+        "profile": profile.as_str(),
+        "rules_version": verdict_out.rules_version,
+        "challenger": model,
+        "baseline": baseline,
+        "harness": chosen_harness.as_str(),
+        "comparison": "model",
+        "cost_limit_mode": caps.cost_label,
+        "enforces_cost_cap": caps.enforces_cost_cap,
+        "limits": {
+            "tasks": lim.max_tasks,
+            "pairs_per_task": lim.pairs_per_task,
+            "attempts": lim.max_tasks * usize::from(lim.pairs_per_task) * 2,
+            "agent_timeout_seconds": lim.agent_timeout_seconds,
+            "verifier_timeout_seconds": lim.verifier_timeout_seconds,
+            "cost_cap_microdollars": lim.cost_cap_microdollars,
+            "run_ceiling_microdollars": lim.run_ceiling_microdollars,
+            "deadline_seconds": lim.deadline_seconds,
+            "can_propose": lim.can_propose,
+        },
+        "tasks": [
+            {
+                "id": "sample-api-timeout",
+                "title": "Allow overhead in session ensure timeout",
+                "repo": "sample-api",
+                "source": "repo_history",
+                "test_kind": "pytest",
+                "baseline": "passed",
+                "challenger": "passed",
+            },
+            {
+                "id": "sample-kit-nudge",
+                "title": "Skip refresh nudge in validation worktrees",
+                "repo": "sample-kit",
+                "source": "repo_history",
+                "test_kind": "python_unittest",
+                "baseline": "passed",
+                "challenger": "failed",
+            },
+            {
+                "id": "sample-tools-cwd",
+                "title": "Run cache cleanup commands from home directory",
+                "repo": "sample-tools",
+                "source": "repo_history",
+                "test_kind": "python_unittest",
+                "baseline": "passed",
+                "challenger": "passed",
+            }
+        ],
+        "verdict": {
+            "verdict": verdict_out.verdict,
+            "reason": verdict_out.reason,
+            "headline": verdict_out.headline,
+            "can_propose": verdict_out.can_propose,
+            "cost_capped_total": verdict_out.cost_capped_total,
+        },
+        "summary": {
+            "baseline_passed": 3,
+            "challenger_passed": 2,
+            "valid_pairs": 3,
+            "informative_tasks": 3,
+            "timeouts": 0,
+            "cost_cap_stops": 0,
+            "total_usd_list_price": 3.76,
+            "ceiling_usd": 7.50,
+            "elapsed_seconds": 225,
+            "deadline_seconds": lim.deadline_seconds,
+        },
+        "disclosure": "Demo · Simulated data. No model calls, repository checks, or file writes occurred."
+    })
+}
+
+struct TryArgs<'a> {
+    model: &'a str,
+    against: Option<&'a str>,
+    explicit_harness: Option<&'a str>,
+    thorough: bool,
+    apply: bool,
+    demo: bool,
+    suite_path: Option<&'a Path>,
+    repos: &'a [PathBuf],
+    workspace_roots: &'a [PathBuf],
+    prepare_only: bool,
+    job_id: Option<&'a str>,
+    harness_bin: Option<&'a Path>,
+    json_out: bool,
+}
+
+fn execute_prepared_suite(
+    state_dir: &Path,
+    suite: self::runner::PreparedSuite,
+    job_id: Option<&str>,
+    harness_bin: Option<&Path>,
+) -> Result<self::runner::CompletedRun> {
+    let source_env: BTreeMap<String, String> = std::env::vars().collect();
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            source_env
+                .get("HOME")
+                .map(|h| PathBuf::from(h).join(".cargo"))
+        });
+    let state_for_prog = state_dir.to_path_buf();
+    let job_for_prog = job_id.map(str::to_owned);
+    let on_progress = move |progress: &self::runner::ProgressSnapshot| {
+        if let Some(ref jid) = job_for_prog {
+            let _ = self::runner::write_job_progress(&state_for_prog, jid, progress);
+        }
+    };
+    let state_for_grp = state_dir.to_path_buf();
+    let job_for_grp = job_id.map(str::to_owned);
+    let on_groups = move |pgids: &[u32]| {
+        if let Some(ref jid) = job_for_grp {
+            let _ = self::runner::write_job_active_groups(&state_for_grp, jid, pgids);
+        }
+    };
+    self::runner::run_suite(&self::runner::RunConfig {
+        state_dir: state_dir.to_path_buf(),
+        suite,
+        run_id: None,
+        harness_bin: harness_bin.map(Path::to_path_buf),
+        baseline_harness_bin: None,
+        challenger_harness_bin: None,
+        source_env,
+        cargo_home,
+        cancel: None,
+        on_progress: if job_id.is_some() {
+            Some(&on_progress)
+        } else {
+            None
+        },
+        on_active_groups: if job_id.is_some() {
+            Some(&on_groups)
+        } else {
+            None
+        },
+        readiness_check: None,
+    })
+}
+
+fn run_try_command(args: TryArgs<'_>, out: &mut impl Write) -> Result<ExitCode> {
+    let model = args.model;
+    let against = args.against;
+    let explicit_harness = args.explicit_harness;
+    let thorough = args.thorough;
+    let apply = args.apply;
+    let demo = args.demo;
+    let json_out = args.json_out;
+    reject_secrets(model)?;
+    ensure!(
+        label(model),
+        "invalid challenger model identifier (must be <= 64 safe ASCII chars)"
+    );
+    let rev = model.to_ascii_lowercase();
+    ensure!(
+        !matches!(rev.as_str(), "auto" | "latest" | "default") && !rev.ends_with("-latest"),
+        "latest-style model aliases are not allowed"
+    );
+    if let Some(base) = against {
+        reject_secrets(base)?;
+        ensure!(label(base), "invalid baseline model identifier");
+    }
+    let parsed_harness =
+        match explicit_harness {
+            Some(raw) => Some(harness::HarnessKind::parse(raw).ok_or_else(|| {
+                anyhow::anyhow!("unsupported harness `{raw}` (use claude or codex)")
+            })?),
+            None => None,
+        };
+
+    if demo {
+        let payload = demo_try_payload(
+            model,
+            against,
+            parsed_harness.map(harness::HarnessKind::as_str),
+            thorough,
+        );
+        if json_out {
+            crate::json(out, &payload)?;
+        } else {
+            writeln!(out, "Demo · Simulated data (no model calls, no writes)")?;
+            writeln!(
+                out,
+                "\n  {model}  vs  {}  ({})",
+                payload["baseline"].as_str().unwrap_or("model-current"),
+                payload["profile"].as_str().unwrap_or("quick")
+            )?;
+            writeln!(
+                out,
+                "  Harness  {} ({})",
+                payload["harness"].as_str().unwrap_or("claude"),
+                payload["cost_limit_mode"].as_str().unwrap_or("enforced")
+            )?;
+            if let Some(tasks) = payload["tasks"].as_array() {
+                for (i, t) in tasks.iter().enumerate() {
+                    writeln!(
+                        out,
+                        "  {:>2}. {:<46} {:<13} {} / {}",
+                        i + 1,
+                        t["title"].as_str().unwrap_or("-"),
+                        t["repo"].as_str().unwrap_or("-"),
+                        t["baseline"].as_str().unwrap_or("-"),
+                        t["challenger"].as_str().unwrap_or("-")
+                    )?;
+                }
+            }
+            writeln!(
+                out,
+                "\n  Verdict: {} ({})",
+                payload["verdict"]["headline"].as_str().unwrap_or("-"),
+                payload["verdict"]["reason"].as_str().unwrap_or("-")
+            )?;
+            writeln!(
+                out,
+                "  Passed: 2 / 3 challenger vs 3 / 3 baseline · $3.76 / $7.50"
+            )?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let profile = if thorough {
+        verdict::Profile::Thorough
+    } else {
+        verdict::Profile::Quick
+    };
+    let lim = profile.limits();
+    let baseline = against.unwrap_or("model-current");
+    let chosen = harness::choose_harness(model, parsed_harness, None, harness::HarnessKind::Claude);
+    let caps = chosen.capabilities();
+
+    if args.prepare_only || apply {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .context("HOME is not set")?;
+        let state_dir = std::env::var_os("KEEL_JOB_STATE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".keel"));
+        let env_job_id = std::env::var("KEEL_JOB_ID").ok().filter(|v| !v.is_empty());
+        let effective_job_id = args.job_id.or(env_job_id.as_deref());
+
+        let suite = if let Some(path) = args.suite_path {
+            self::runner::read_prepared_suite(path)?
+        } else {
+            let roots = if args.workspace_roots.is_empty() {
+                crate::workspace_roots::resolve(&home)?
+            } else {
+                crate::workspace_roots::resolve_from(args.workspace_roots, None, &home)?
+            };
+            let mut cfg = self::runner::PrepareConfig::for_model(
+                state_dir.clone(),
+                home.clone(),
+                roots,
+                model.to_owned(),
+                baseline.to_owned(),
+                chosen,
+                profile,
+            );
+            cfg.explicit_repos = args.repos.to_vec();
+            cfg.cargo_home = std::env::var_os("CARGO_HOME")
+                .map(PathBuf::from)
+                .or_else(|| Some(home.join(".cargo")));
+            self::runner::prepare_suite(&cfg, None)?
+        };
+
+        if args.prepare_only {
+            let payload = serde_json::to_value(&suite)?;
+            if json_out {
+                crate::json(out, &payload)?;
+            } else {
+                writeln!(
+                    out,
+                    "Prepared suite {} ({} ready, {} rejected)",
+                    suite.suite_id,
+                    suite.tasks.len(),
+                    suite.rejected.len()
+                )?;
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+
+        ensure!(
+            suite.tasks.len() >= lim.max_tasks.min(3),
+            "only {} checked task(s) available (need at least 3)",
+            suite.tasks.len()
+        );
+        let completed =
+            execute_prepared_suite(&state_dir, suite, effective_job_id, args.harness_bin)?;
+        let payload = serde_json::to_value(&completed)?;
+        if json_out {
+            crate::json(out, &payload)?;
+        } else {
+            writeln!(
+                out,
+                "\n  {} ({})",
+                completed.verdict.headline,
+                serde_json::to_string(&completed.verdict.reason).unwrap_or_default()
+            )?;
+            writeln!(
+                out,
+                "  Passed: {} / {} challenger vs {} / {} baseline · ${:.2} / ${:.2}",
+                completed.summary.challenger_passed,
+                completed.summary.valid_pairs,
+                completed.summary.baseline_passed,
+                completed.summary.valid_pairs,
+                completed.summary.spent_microdollars as f64 / 1_000_000.0,
+                completed.summary.ceiling_microdollars as f64 / 1_000_000.0
+            )?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let preview = json!({
+        "version": 1,
+        "status": "preview",
+        "execution_authorized": false,
+        "profile": profile.as_str(),
+        "challenger": model,
+        "baseline": baseline,
+        "harness": chosen.as_str(),
+        "cost_limit_mode": caps.cost_label,
+        "enforces_cost_cap": caps.enforces_cost_cap,
+        "limits": {
+            "tasks": lim.max_tasks,
+            "pairs_per_task": lim.pairs_per_task,
+            "attempts": lim.max_tasks * usize::from(lim.pairs_per_task) * 2,
+            "agent_timeout_seconds": lim.agent_timeout_seconds,
+            "verifier_timeout_seconds": lim.verifier_timeout_seconds,
+            "cost_cap_microdollars": lim.cost_cap_microdollars,
+            "run_ceiling_microdollars": lim.run_ceiling_microdollars,
+            "deadline_seconds": lim.deadline_seconds,
+            "can_propose": lim.can_propose,
+        },
+        "note": "Preview only (no model calls). Pass --apply after preparing tasks, or --demo for simulated output."
+    });
+    if json_out {
+        crate::json(out, &preview)?;
+    } else {
+        writeln!(out, "\n  {model}  vs  {baseline}")?;
+        writeln!(
+            out,
+            "  Harness  {}, your current setup ({})",
+            chosen.as_str(),
+            caps.cost_label
+        )?;
+        writeln!(
+            out,
+            "  Limits   {} attempts · up to {}s · up to ${:.2} list price",
+            lim.max_tasks * usize::from(lim.pairs_per_task) * 2,
+            lim.deadline_seconds,
+            lim.run_ceiling_microdollars as f64 / 1_000_000.0
+        )?;
+        writeln!(
+            out,
+            "  Preview only. No model calls started. Use --demo to inspect simulated output."
+        )?;
+    }
+    Ok(ExitCode::SUCCESS)
 }

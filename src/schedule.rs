@@ -58,9 +58,12 @@ pub struct Job<'a> {
     pub platform: Platform,
     pub id: &'a str,
     pub kind: &'static str,
+    pub status: &'static str,
     cron: &'a str,
     #[serde(skip)]
     schedule: &'a Schedule,
+    #[serde(skip)]
+    local: bool,
 }
 
 impl Job<'_> {
@@ -89,14 +92,21 @@ pub fn jobs(fleet: &Fleet) -> Vec<Job<'_>> {
                 ScheduleKind::CiHealth => "ci-health",
                 ScheduleKind::ToolUpdate => "tool-update",
                 ScheduleKind::StateBackup => "state-backup",
+                ScheduleKind::NotifyEval => "notify-eval",
             };
             jobs.push(Job {
                 host: id,
                 platform: host.profile.into(),
                 id: &schedule.id,
                 kind,
+                status: if schedule.kind.implemented() {
+                    "implemented"
+                } else {
+                    "unimplemented"
+                },
                 cron: &schedule.cron,
                 schedule,
+                local: matches!(host.connection, crate::schema::Connection::Local {}),
             });
         }
     }
@@ -488,7 +498,19 @@ fn render(job: &Job<'_>, cron: &Cron, config: &Path) -> Result<Vec<Rendered>> {
     let mut argv = vec!["/usr/bin/env"];
     let backup_dest;
     let mlflow_db;
+    let executable;
     match job.schedule.kind {
+        ScheduleKind::Backpass => {
+            executable =
+                keel::schedule_provider::binary(job.local, job.platform == Platform::Launchd)?;
+            argv = vec![&executable, "retro", "digest", "--json"];
+            if job.local {
+                argv.extend([
+                    "--config",
+                    config.to_str().context("config path must be UTF-8")?,
+                ]);
+            }
+        }
         ScheduleKind::InspectClean => {
             argv.extend(["keel", "inspect", "--clean", "--json"]);
             if job.schedule.dry_run == Some(false) {
@@ -496,6 +518,15 @@ fn render(job: &Job<'_>, cron: &Cron, config: &Path) -> Result<Vec<Rendered>> {
             }
         }
         ScheduleKind::WatchResources => argv.extend(["keel", "governor", "status", "--json"]),
+        ScheduleKind::NotifyEval => argv.extend([
+            "keel",
+            "notify",
+            "eval",
+            "--config",
+            config.to_str().context("config path must be UTF-8")?,
+            "--json",
+        ]),
+        ScheduleKind::ToolUpdate => argv.extend(["keel", "doctor", "--json"]),
         ScheduleKind::StateBackup => {
             argv.extend([
                 "keel",
@@ -516,20 +547,7 @@ fn render(job: &Job<'_>, cron: &Cron, config: &Path) -> Result<Vec<Rendered>> {
                 argv.push("--apply");
             }
         }
-        _ => {}
-    }
-    let adapter;
-    if argv.len() == 1 {
-        adapter = format!("keel-job-{}", job.kind);
-        argv.extend([
-            &adapter,
-            "--config",
-            config.to_str().context("config path must be UTF-8")?,
-            "--schedule",
-            job.id,
-            "--host",
-            job.host,
-        ]);
+        _ => anyhow::bail!("schedule kind {} has no implemented provider", job.kind),
     }
     let label = job.label();
     let file = |extension, content| Rendered {
@@ -618,8 +636,8 @@ pub fn run(options: Options, out: &mut impl Write) -> Result<std::process::ExitC
                     };
                     writeln!(
                         out,
-                        "{}  {}  {}  {}  {}",
-                        job.host, platform, job.id, job.kind, job.cron
+                        "{}  {}  {}  {}  {}  {}",
+                        job.host, platform, job.id, job.kind, job.cron, job.status
                     )?;
                 }
             }
@@ -627,8 +645,20 @@ pub fn run(options: Options, out: &mut impl Write) -> Result<std::process::ExitC
         Action::Render { output_dir, apply } => {
             let config = schedule_path(config)?;
             let mut files = Vec::new();
+            let mut warnings = Vec::new();
             let mut size = 0;
             for job in &jobs {
+                if !job.schedule.kind.implemented() {
+                    let warning = format!(
+                        "skipping unimplemented schedule kind {} on {}",
+                        job.kind, job.host
+                    );
+                    if !options.json {
+                        eprintln!("warning: {warning}");
+                    }
+                    warnings.push(warning);
+                    continue;
+                }
                 let cron = crons.get(job.id).context("missing parsed schedule")?;
                 for file in render(job, cron, &config)? {
                     size += file.content.len();
@@ -643,7 +673,7 @@ pub fn run(options: Options, out: &mut impl Write) -> Result<std::process::ExitC
             if options.json {
                 json(
                     out,
-                    &serde_json::json!({"status": if apply {"applied"} else {"planned"}, "files": files}),
+                    &serde_json::json!({"status": if apply {"applied"} else {"planned"}, "files": files, "warnings":warnings}),
                 )?;
             } else {
                 for file in &files {
@@ -658,6 +688,10 @@ pub fn run(options: Options, out: &mut impl Write) -> Result<std::process::ExitC
             };
             let offsets: BTreeMap<_, _> = crons
                 .iter()
+                .filter(|(id, _)| {
+                    jobs.iter()
+                        .any(|job| job.id == **id && job.schedule.kind.implemented())
+                })
                 .filter_map(|(id, cron)| cron.next(now.seconds).map(|due| (*id, due)))
                 .collect();
             let next = offsets.values().copied().min();
@@ -665,10 +699,19 @@ pub fn run(options: Options, out: &mut impl Write) -> Result<std::process::ExitC
                 .iter()
                 .filter(|job| next.is_some() && offsets.get(job.id).copied() == next)
                 .collect();
+            let skipped: Vec<_> = jobs
+                .iter()
+                .filter(|job| !job.schedule.kind.implemented())
+                .collect();
+            if !options.json {
+                for job in &skipped {
+                    writeln!(out, "{}  {}  unimplemented (skipped)", job.host, job.id)?;
+                }
+            }
             if options.json {
                 json(
                     out,
-                    &serde_json::json!({"next_at": next.map(|seconds| now.format(seconds)), "schedules": due}),
+                    &serde_json::json!({"next_at": next.map(|seconds| now.format(seconds)), "schedules": due,"skipped":skipped}),
                 )?;
             } else if let Some(next) = next {
                 writeln!(out, "{}", now.format(next))?;

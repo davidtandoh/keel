@@ -1,4 +1,4 @@
-//! Offline MCP write adapter. Queue reads are capped at 128 records of 64 KiB.
+//! Offline MCP write adapter. Keep at most 128 pending records of 64 KiB each.
 use anyhow::{Context, Result, bail, ensure};
 use keel::{input, local_file, managed_fs};
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const LIMIT: usize = 64 * 1024;
+const MAX_PENDING: usize = 128;
 const TTL: u64 = 300;
 type Confirmer<'a> = dyn Fn(&str) -> Result<Value> + 'a;
 type Planner<'a> = dyn Fn(&str, &Value) -> Result<Value> + 'a;
@@ -75,6 +76,7 @@ fn reject_any_secret(text: &str) -> Result<()> {
             "password",
             "token=",
             "api-key",
+            "api_key",
             "-----begin",
         ]
         .iter()
@@ -295,6 +297,10 @@ fn propose(ctx: &WriteContext<'_>, name: &str, args: &Value) -> Result<Value> {
             "noncanonical conflicting record"
         );
     } else {
+        ensure!(
+            scan_pending(&dir, |_| {})? < MAX_PENDING,
+            "proposal queue is full ({MAX_PENDING} pending)"
+        );
         write(&path, &record)?;
     }
     let mut out = json!({"status":"pending_review","auto_applied":false,"requires_human_approval":true,"queue":if method {"method_proposals"} else {"decisions"},"proposal_id":hash,"digest":hash});
@@ -307,27 +313,45 @@ fn propose(ctx: &WriteContext<'_>, name: &str, args: &Value) -> Result<Value> {
     }
     scrub(ctx, &out)
 }
+// The caller holds the directory lock. Stream retained history without storing it.
+fn scan_pending(dir: &Path, mut visit: impl FnMut(Value)) -> Result<usize> {
+    let mut count = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let record = read(&path)?;
+        reject_any_secret_in_value(&record, 0)?;
+        match record["status"].as_str() {
+            Some("approved" | "dismissed") => continue,
+            Some("pending_review") => {
+                ensure!(
+                    count < MAX_PENDING,
+                    "more than {MAX_PENDING} pending proposals"
+                );
+                count += 1;
+                visit(record);
+            }
+            _ => bail!("invalid proposal status"),
+        }
+    }
+    Ok(count)
+}
+
 pub fn list_pending_proposals(state_dir: &Path) -> Result<Vec<Value>> {
     let dir = managed_fs::absolute(&state_dir.join("mcp-proposals"))?;
     if managed_fs::directory(&dir)?.is_none() {
         return Ok(Vec::new());
     }
     let _lock = managed_fs::lock_directory(&dir, false)?;
-    let entries =
-        managed_fs::complete_entries(&dir, 128)?.context("proposal queue exceeds 128 entries")?;
     let mut result = Vec::new();
-    for entry in entries {
-        if entry.path().extension().is_some_and(|e| e == "json") {
-            let v = read(&entry.path())?;
-            reject_any_secret_in_value(&v, 0)?;
-            if v["status"] == "pending_review" {
-                result.push(v);
-            }
-        }
-    }
+    scan_pending(&dir, |record| result.push(record))?;
+    result.sort_unstable_by(|a, b| a["proposal_id"].as_str().cmp(&b["proposal_id"].as_str()));
     Ok(result)
 }
-pub fn decide_proposal(state_dir: &Path, proposal_id: &str, approve: bool) -> Result<Value> {
+
+fn pending_record(dir: &Path, proposal_id: &str) -> Result<(PathBuf, Value)> {
     ensure!(
         proposal_id.len() == 64
             && proposal_id
@@ -335,10 +359,24 @@ pub fn decide_proposal(state_dir: &Path, proposal_id: &str, approve: bool) -> Re
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
         "invalid proposal id"
     );
-    let (dir, _lock) = directory(state_dir, "mcp-proposals")?;
     let path = dir.join(format!("{proposal_id}.json"));
-    let mut record = read(&path)?;
+    let record = read(&path)?;
+    reject_any_secret_in_value(&record, 0)?;
+    ensure!(record["proposal_id"] == proposal_id, "proposal id mismatch");
     ensure!(record["status"] == "pending_review", "proposal not pending");
+    Ok((path, record))
+}
+
+pub fn pending_proposal(state_dir: &Path, proposal_id: &str) -> Result<Value> {
+    let dir = managed_fs::absolute(&state_dir.join("mcp-proposals"))?;
+    let _lock = managed_fs::lock_directory(&dir, false)?;
+    let (_, record) = pending_record(&dir, proposal_id)?;
+    Ok(record)
+}
+
+pub fn decide_proposal(state_dir: &Path, proposal_id: &str, approve: bool) -> Result<Value> {
+    let (dir, _lock) = directory(state_dir, "mcp-proposals")?;
+    let (path, mut record) = pending_record(&dir, proposal_id)?;
     record["status"] = json!(if approve { "approved" } else { "dismissed" });
     write(&path, &record)?;
     Ok(
@@ -373,11 +411,11 @@ fn plan(ctx: &WriteContext<'_>, args: &Value) -> Result<Value> {
     let action = string(args, "action_id")?;
     let tier = tier(&action)?;
     let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
+    let readiness = scrub(ctx, &json!((ctx.read_readiness)()?))?;
     let preview = scrub(ctx, &(ctx.plan_action)(&action, &params)?)?;
     let plan_id = string(&preview, "plan_id")?;
     id(&plan_id)?;
     let expires = now()? + TTL;
-    let readiness = scrub(ctx, &json!((ctx.read_readiness)()?))?;
     let hash = digest(&preview)?;
     let grant = json!({"plan_id":plan_id,"action_id":action,"tier":tier,"digest":hash,"expires_epoch_s":expires,"used":false});
     let (dir, _lock) = directory(&ctx.state_dir, "mcp-grants")?;
@@ -393,6 +431,9 @@ fn plan(ctx: &WriteContext<'_>, args: &Value) -> Result<Value> {
 }
 fn apply(ctx: &WriteContext<'_>, args: &Value) -> Result<Value> {
     if args["apply"] == false {
+        if let Some(pid) = args.get("plan_id").and_then(Value::as_str) {
+            id(pid)?;
+        }
         return Ok(json!({"status":"dry_run","applied":false}));
     }
     let plan_id = string(args, "plan_id")?;

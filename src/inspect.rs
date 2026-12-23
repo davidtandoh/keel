@@ -9,20 +9,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::housekeep::caches::{self, CacheSet, Cleaner};
+use crate::managed_paths::{self, EXPAND_SH, Template};
 use crate::process::{Target, bounded_output};
+use crate::workspace_settings::{self, Settings};
 use crate::{exit, json, ops_files, terminal};
 
 const MAX_CODEX_BYTES: usize = 1024 * 1024;
-pub const SPOTLIGHT_DIRS: &[&str] = &[
-    ".npm",
-    ".cache/uv",
-    ".cache/pnpm",
-    ".treehouse",
-    ".no-mistakes/worktrees",
-    ".agents/state/observation",
-    ".agents/state/observation/serve/generations",
-];
-
 #[derive(Debug, Serialize)]
 pub struct Finding {
     pub kind: &'static str,
@@ -187,9 +180,10 @@ pub fn audit(target: Target<'_>, check_spotlight: bool, detailed: bool) -> Resul
     } else {
         "no-markers"
     };
+    let settings = workspace_settings::load(None)?;
     std::thread::scope(|scope| -> Result<()> {
-        let inventory = scope.spawn(|| inventory_with_keel_status(target, &["sizes", marker_mode]));
-        let worktrees = scope.spawn(|| worktrees(target));
+        let inventory = scope.spawn(|| inventory(target, &settings, "sizes", marker_mode));
+        let worktrees = scope.spawn(|| worktrees(target, &settings));
         let codex = scope.spawn(|| dead_codex_projects(target));
         let observation = scope.spawn(|| observation_generations(target));
         let tmpfs =
@@ -201,7 +195,11 @@ pub fn audit(target: Target<'_>, check_spotlight: bool, detailed: bool) -> Resul
             ("observation generations", observation.join()),
         ];
 
-        let (findings, keel_installed) = inventory
+        let Inventory {
+            findings,
+            keel_installed,
+            ..
+        } = inventory
             .map_err(|_| anyhow::anyhow!("inventory worker failed"))?
             .context("probe managed directories")?;
         audit.findings = findings;
@@ -262,29 +260,33 @@ pub(crate) fn diagnostic_audit(target: Target<'_>, check_spotlight: bool) -> Res
     } else {
         "no-markers"
     };
-    let (inventory_findings, keel_installed) =
-        match inventory_with_keel_status(target, &["sizes", marker_mode]) {
-            Ok(res) => res,
-            Err(err) => {
-                if !target.is_local() {
-                    let reason = probe_unavailable_reason(target, &err);
-                    if reason == "ssh_unreachable" {
-                        return Err(err.context("ssh_unreachable"));
-                    }
-                    if let Ok(mut fallback) = ssh_python_fallback(target) {
-                        if reason == "keel_not_installed" {
-                            fallback.unavailable_reason = Some("keel_not_installed");
-                            fallback.keel_installed = Some(false);
-                        } else if reason == "probe_failed" {
-                            fallback.keel_installed = Some(true);
-                        }
-                        return Ok(fallback);
-                    }
-                    return Err(err.context(reason));
+    let settings = workspace_settings::load(None)?;
+    let Inventory {
+        findings: inventory_findings,
+        keel_installed,
+        ..
+    } = match inventory(target, &settings, "sizes", marker_mode) {
+        Ok(res) => res,
+        Err(err) => {
+            if !target.is_local() {
+                let reason = probe_unavailable_reason(target, &err);
+                if reason == "ssh_unreachable" {
+                    return Err(err.context("ssh_unreachable"));
                 }
-                return Err(err);
+                if let Ok(mut fallback) = ssh_python_fallback(target, &settings) {
+                    if reason == "keel_not_installed" {
+                        fallback.unavailable_reason = Some("keel_not_installed");
+                        fallback.keel_installed = Some(false);
+                    } else if reason == "probe_failed" {
+                        fallback.keel_installed = Some(true);
+                    }
+                    return Ok(fallback);
+                }
+                return Err(err.context(reason));
             }
-        };
+            return Err(err);
+        }
+    };
     let mut audit = Audit {
         findings: inventory_findings,
         keel_installed: if target.is_local() {
@@ -302,12 +304,14 @@ pub(crate) fn diagnostic_audit(target: Target<'_>, check_spotlight: bool) -> Res
     for (label, probe) in [
         (
             "Git worktrees",
-            worktrees as fn(Target<'_>) -> Result<Vec<Finding>>,
+            &(|| worktrees(target, &settings)) as &dyn Fn() -> Result<Vec<Finding>>,
         ),
-        ("Codex config", dead_codex_projects),
-        ("observation generations", observation_generations),
+        ("Codex config", &|| dead_codex_projects(target)),
+        ("observation generations", &|| {
+            observation_generations(target)
+        }),
     ] {
-        match probe(target) {
+        match probe() {
             Ok(findings) => audit.findings.extend(findings),
             Err(error) => audit.errors.push(format!("{label}: {error:#}")),
         }
@@ -334,7 +338,7 @@ pub(crate) fn diagnostic_audit(target: Target<'_>, check_spotlight: bool) -> Res
 }
 
 const SSH_PYTHON_FALLBACK: &str = r#"
-import json, os, re, stat, tempfile, time
+import json, os, re, stat, sys, tempfile, time
 from pathlib import Path
 
 DEADLINE = time.monotonic() + 4.0
@@ -394,35 +398,29 @@ def safe_dir(path):
         return False
 
 home = Path.home()
+inventory = json.loads(sys.argv[1])
+
+# Mirror Template::expand in managed_paths.rs on this host.
+def expand(alternatives):
+    for name, sub in alternatives:
+        if not name:
+            return Path(sub)
+        value = Path(home if name == "HOME" else os.environ.get(name, ""))
+        if name == "HOME" or (value.is_absolute() and value != home and value not in home.parents):
+            return value / sub
+    return None
 
 # 1. Allowlisted cache and temp build directories (aligned with housekeep.rs logical sizes).
-npm_found = False
-for rel in (".npm/_cacache", ".npm/_npx", ".npm/_logs"):
-    candidate = home / rel
-    if safe_dir(candidate):
-        stats = dir_stats(candidate)
-        if stats is not None:
-            npm_found = True
-            findings.append({
-                "kind": "dev_cache",
-                "path": str(candidate),
-                "detail": "logical cache size, before any cleanup policy",
-                "estimated_reclaimable_bytes": stats[0],
-            })
-if not npm_found:
-    candidate = home / ".npm"
-    if safe_dir(candidate):
-        stats = dir_stats(candidate)
-        if stats is not None:
-            findings.append({
-                "kind": "dev_cache",
-                "path": str(candidate),
-                "detail": "logical cache size, before any cleanup policy",
-                "estimated_reclaimable_bytes": stats[0],
-            })
-for rel in (".cache/uv", ".cache/pnpm", "Library/Caches/pnpm"):
-    candidate = home / rel
-    if safe_dir(candidate):
+seen = set()
+for cache in inventory["caches"]:
+    root = expand(cache["root"])
+    if root is None or root in seen:
+        continue
+    seen.add(root)
+    present = [root / sub for sub in cache["subdirs"] if safe_dir(root / sub)]
+    if not present and cache["whole_root"] and safe_dir(root):
+        present = [root]
+    for candidate in present:
         stats = dir_stats(candidate)
         if stats is not None:
             findings.append({
@@ -492,58 +490,64 @@ try:
 except OSError:
     pass
 
-# 3. ~/.treehouse and ~/.no-mistakes/worktrees worktree metadata check.
-for rel in (".treehouse", ".no-mistakes/worktrees"):
-    root = home / rel
-    if not safe_dir(root):
-        continue
+# 3. Linked worktrees below hidden home directories and managed roots.
+def check_worktree(wt):
+    kind = detail = None
     try:
-        with os.scandir(root) as entries:
-            for idx, entry in enumerate(entries):
-                if idx >= 128 or time.monotonic() >= DEADLINE:
-                    break
-                if not entry.is_dir(follow_symlinks=False):
-                    continue
-                wt = Path(entry.path)
-                dot_git = wt / ".git"
-                try:
-                    gst = dot_git.lstat()
-                except FileNotFoundError:
-                    continue
-                except OSError:
-                    continue
-                if stat.S_ISREG(gst.st_mode):
-                    try:
-                        fd = os.open(dot_git, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                        with os.fdopen(fd, "rb") as fh:
-                            ptr = fh.read(4096).decode("utf-8", "replace").strip()
-                        if ptr.startswith("gitdir: "):
-                            target = Path(ptr[8:].strip())
-                            if not target.is_absolute():
-                                target = (wt / target).resolve()
-                            if not target.exists():
-                                findings.append({
-                                    "kind": "prunable_git_worktree",
-                                    "path": str(wt),
-                                    "detail": "Git worktree metadata target is missing",
-                                    "estimated_reclaimable_bytes": None,
-                                })
-                        else:
-                            findings.append({
-                                "kind": "broken_git_worktree",
-                                "path": str(wt),
-                                "detail": "Git worktree .git pointer is invalid",
-                                "estimated_reclaimable_bytes": None,
-                            })
-                    except OSError:
-                        findings.append({
-                            "kind": "broken_git_worktree",
-                            "path": str(wt),
-                            "detail": "Git worktree metadata could not be read",
-                            "estimated_reclaimable_bytes": None,
-                        })
-    except OSError as exc:
-        errors.append(f"worktrees: {exc}")
+        fd = os.open(wt / ".git", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as fh:
+            ptr = fh.read(4096).decode("utf-8", "replace").strip()
+        if not ptr.startswith("gitdir: "):
+            kind, detail = "broken_git_worktree", "Git worktree .git pointer is invalid"
+        else:
+            target = Path(ptr[8:].strip())
+            if not target.is_absolute():
+                target = (wt / target).resolve()
+            if not target.exists():
+                kind, detail = "prunable_git_worktree", "Git worktree metadata target is missing"
+    except OSError:
+        kind, detail = "broken_git_worktree", "Git worktree metadata could not be read"
+    if kind:
+        findings.append({
+            "kind": kind,
+            "path": str(wt),
+            "detail": detail,
+            "estimated_reclaimable_bytes": None,
+        })
+
+skipped = {home / name for name in inventory["skip"]}
+level = [(root, 0) for root in map(expand, inventory["worktree_roots"]) if root and safe_dir(root)]
+try:
+    with os.scandir(home) as entries:
+        for entry in entries:
+            path = Path(entry.path)
+            if entry.name.startswith(".") and entry.is_dir(follow_symlinks=False) and path not in skipped:
+                level.append((path, 0))
+except OSError as exc:
+    errors.append(f"worktrees: {exc}")
+visited = 0
+# Breadth first, so shallow pools are found before the entry budget ends.
+while level and visited < MAX_ENTRIES and time.monotonic() < DEADLINE:
+    following = []
+    for directory, depth in level:
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    visited += 1
+                    if visited >= MAX_ENTRIES or time.monotonic() >= DEADLINE:
+                        break
+                    if entry.name == ".git" and entry.is_file(follow_symlinks=False):
+                        check_worktree(directory)
+                    elif (depth < 4 and entry.name not in (".git", "node_modules", ".venv")
+                            and entry.is_dir(follow_symlinks=False)):
+                        following.append((Path(entry.path), depth + 1))
+        except OSError:
+            continue
+        if visited >= MAX_ENTRIES or time.monotonic() >= DEADLINE:
+            break
+    level = following
+if level:
+    errors.append("worktrees: scan stopped at its budget")
 
 print(json.dumps({"findings": findings[:256], "errors": errors[:32]}))
 "#;
@@ -622,28 +626,83 @@ pub fn parse_ssh_python_fallback(raw_json: &[u8]) -> Result<Audit> {
 }
 
 /// Run the bounded read-only Python 3 inline hygiene probe over SSH when `keel` is missing remotely.
-pub fn ssh_python_fallback(target: Target<'_>) -> Result<Audit> {
-    let output = target.shell("exec python3 -IBS -c \"$1\"", &[SSH_PYTHON_FALLBACK], 15)?;
+pub(crate) fn ssh_python_fallback(target: Target<'_>, settings: &Settings) -> Result<Audit> {
+    let inventory = managed_paths::python_inventory(settings);
+    let output = target.shell(
+        "exec python3 -IBS -c \"$1\" \"$2\"",
+        &[SSH_PYTHON_FALLBACK, &inventory],
+        15,
+    )?;
     parse_ssh_python_fallback(&output)
 }
 
+/// Managed directories that exist and lack an index marker (macOS only).
 pub fn spotlight(target: Target<'_>) -> Result<Vec<Finding>> {
-    inventory(target, &["no-sizes", "markers"])
+    let settings = workspace_settings::load(None)?;
+    Ok(inventory(target, &settings, "no-sizes", "markers")?
+        .findings
+        .into_iter()
+        .filter(|finding| finding.kind == MISSING_MARKER)
+        .collect())
 }
 
-fn inventory(target: Target<'_>, args: &[&str]) -> Result<Vec<Finding>> {
-    let (findings, _) = inventory_with_keel_status(target, args)?;
-    Ok(findings)
+/// Every managed directory on this host, and whether its marker is missing.
+pub(crate) fn local_markers(settings: &Settings) -> Result<Vec<(PathBuf, bool)>> {
+    Ok(inventory(Target::local(), settings, "no-sizes", "markers")?.markers)
 }
 
-fn inventory_with_keel_status(
+/// Arguments for `INVENTORY`. `g` starts a cache root and holds its template,
+/// `c` is a directory below it, `f` is the root itself when no `c` was found,
+/// `m` is the template of a directory that needs a marker, and `s` is a hidden
+/// home directory that holds no worktrees.
+fn inventory_args(settings: &Settings, sizes: &str, markers: &str) -> Vec<String> {
+    let mut args = vec![sizes.to_owned(), markers.to_owned()];
+    for cache in caches::cache_roots() {
+        let root = format!("g:{}", cache.root.encode());
+        match sizes {
+            "sizes" => {
+                args.push(root);
+                args.extend(cache.subdirs.iter().map(|sub| format!("c:{sub}")));
+                if cache.whole_root {
+                    args.push("f:".into());
+                }
+            }
+            "cleanable" if cache.cleaner.is_some() => args.extend([root, "c:".into()]),
+            _ => {}
+        }
+    }
+    if markers == "markers" {
+        args.extend(
+            managed_paths::marker_dirs(settings)
+                .iter()
+                .map(|dir| format!("m:{}", dir.encode())),
+        );
+        args.extend(
+            managed_paths::skipped_names()
+                .iter()
+                .map(|name| format!("s:{name}")),
+        );
+    }
+    args
+}
+
+#[derive(Default)]
+struct Inventory {
+    findings: Vec<Finding>,
+    keel_installed: Option<bool>,
+    markers: Vec<(PathBuf, bool)>,
+}
+
+fn inventory(
     target: Target<'_>,
-    args: &[&str],
-) -> Result<(Vec<Finding>, Option<bool>)> {
-    let args: Vec<_> = args.iter().chain(SPOTLIGHT_DIRS).copied().collect();
-    let bytes = target.shell(INVENTORY, &args, 35)?;
-    let mut findings = Vec::new();
-    let mut keel_installed = None;
+    settings: &Settings,
+    sizes: &str,
+    markers: &str,
+) -> Result<Inventory> {
+    let args = inventory_args(settings, sizes, markers);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let bytes = target.shell(&INVENTORY.replace("@EXPAND@", EXPAND_SH), &args, 35)?;
+    let mut inventory = Inventory::default();
     let mut fields = null_fields(std::str::from_utf8(&bytes)?);
     while let Some(kind) = fields.next() {
         let path = fields
@@ -652,8 +711,15 @@ fn inventory_with_keel_status(
             .to_owned();
         let value = fields.next().context("incomplete inspection record")?;
         if kind == "keel_installed" {
-            keel_installed = Some(value == "1");
+            inventory.keel_installed = Some(value == "1");
             continue;
+        }
+        if matches!(kind, "metadata_present" | "metadata_never_index") {
+            let missing = kind == "metadata_never_index";
+            inventory.markers.push((PathBuf::from(&path), missing));
+            if !missing {
+                continue;
+            }
         }
         let finding = match kind {
             "metadata_never_index" => Finding::new(
@@ -676,9 +742,9 @@ fn inventory_with_keel_status(
             "unavailable" => Finding::new("inspection_unavailable", path, value),
             _ => anyhow::bail!("unknown inspection record"),
         };
-        findings.push(finding);
+        inventory.findings.push(finding);
     }
-    Ok((findings, keel_installed))
+    Ok(inventory)
 }
 
 pub const MISSING_MARKER: &str = "missing_metadata_never_index";
@@ -696,11 +762,13 @@ markers=$2
 shift 2
 base="${HOME:?HOME is not set}"
 os=$(uname -s)
+@EXPAND@
 record() { printf '%s\0%s\0%s\0' "$1" "$2" "$3"; }
 managed_directory() {
   [ -d "$1" ] || return 1
   candidate=$1
-  while [ "$candidate" != "$base" ]; do
+  # A relocated directory sits outside the home directory, so also stop at /.
+  while [ -n "$candidate" ] && [ "$candidate" != "$base" ]; do
     [ ! -L "$candidate" ] || return 1
     candidate=${candidate%/*}
   done
@@ -712,8 +780,17 @@ size() {
   fi
   record unavailable "$2" "allocated size could not be measured"
 }
+# GNU find prints sizes itself, which is several times faster than ls.
+if find / -maxdepth 0 -printf '' >/dev/null 2>&1; then gnu_find=1; else gnu_find=0; fi
+file_sizes() {
+  if [ "$gnu_find" = 1 ]; then
+    find "$1" -xdev -type f -printf '%s\n' 2>/dev/null
+  else
+    find "$1" -xdev -type f -exec ls -ln {} + 2>/dev/null | awk '{print $5}'
+  fi
+}
 logical_size() {
-  if bytes=$(find "$2" -xdev ! -type l -type f -exec ls -ln {} + 2>/dev/null | awk '{sum += $5} END {printf "%.0f", sum + 0}'); then
+  if bytes=$(file_sizes "$2" | awk '{sum += $1} END {printf "%.0f", sum + 0}'); then
     record "$1" "$2" "$bytes"
     return
   fi
@@ -726,32 +803,73 @@ if [ "$sizes" = sizes ]; then
   else
     record keel_installed "" "0"
   fi
-  npm_found=0
-  for path in "$base/.npm/_cacache" "$base/.npm/_npx" "$base/.npm/_logs"; do
-    if managed_directory "$path"; then
-      logical_size cache "$path"
-      npm_found=1
-    fi
-  done
-  if [ "$npm_found" = 0 ] && managed_directory "$base/.npm"; then
-    logical_size cache "$base/.npm"
-  fi
-  for path in "$base/.cache/uv" "$base/.cache/pnpm" "$base/Library/Caches/pnpm"; do
-    if managed_directory "$path"; then logical_size cache "$path"; fi
-  done
-elif [ "$sizes" = cache-only ]; then
-  for path in "$base/.npm" "$base/.cache/uv" "$base/.cache/pnpm"; do
-    if managed_directory "$path"; then logical_size cache "$path"; fi
-  done
 fi
 
+# Start no further size reads after this many seconds, so one large cache does
+# not cost the whole inventory. The caller still bounds the complete probe.
+size_seconds=20
+started=$(date +%s)
+found=0
+root=
+seen=$newline
+marked=$newline
+skips=
+marker() {
+  # Report each existing directory once, whatever names it.
+  case "$marked" in *"$newline$1$newline"*) return 0 ;; esac
+  marked=$marked$1$newline
+  managed_directory "$1" || return 0
+  if [ ! -f "$1/.metadata_never_index" ] || [ -L "$1/.metadata_never_index" ]; then
+    record metadata_never_index "$1" ""
+  else
+    record metadata_present "$1" ""
+  fi
+}
+for entry do
+  value=${entry#?:}
+  case "$entry" in
+    g:*)
+      found=0
+      expand "$value" || root=
+      case "$seen" in *"$newline$root$newline"*) root= ;; esac
+      seen=$seen$root$newline
+      continue ;;
+    c:*) path=$root${value:+/$value} ;;
+    f:*) [ "$found" = 0 ] || continue; path=$root ;;
+    m:*)
+      if [ "$os" = Darwin ] && expand "$value"; then marker "$root"; fi
+      continue ;;
+    s:*) skips="$skips $value"; continue ;;
+    *) continue ;;
+  esac
+  if [ -z "$root" ] || ! managed_directory "$path"; then continue; fi
+  found=1
+  if [ $(($(date +%s) - started)) -ge "$size_seconds" ]; then
+    record unavailable "$path" "size skipped at the inventory time budget"
+  else
+    logical_size cache "$path"
+  fi
+done
+
+# Mark one worktree pool per hidden home directory: the deepest directory that
+# contains every linked worktree below it. Skipped names never contain spaces.
 if [ "$markers" = markers ] && [ "$os" = Darwin ]; then
-  for managed do
-    path="$base/$managed"
-    if managed_directory "$path" &&
-        { [ ! -f "$path/.metadata_never_index" ] || [ -L "$path/.metadata_never_index" ]; }; then
-      record metadata_never_index "$path" ""
-    fi
+  hidden_roots $skips | while IFS= read -r hidden; do
+    find "$hidden" -maxdepth 5 \( -name node_modules -o -name .venv \) -prune -o \
+      -name .git -type f -print 2>/dev/null | {
+      pool=
+      while IFS= read -r git_file; do
+        parent=${git_file%/.git}
+        parent=${parent%/*}
+        if [ "$parent" = "$base" ]; then continue; fi
+        [ -n "$pool" ] || pool=$parent
+        while [ -n "$pool" ]; do
+          case "$parent/" in "$pool"/*) break ;; esac
+          pool=${pool%/*}
+        done
+      done
+      if [ -n "$pool" ] && [ "$pool" != "$base" ]; then marker "$pool"; fi
+    }
   done
 fi
 
@@ -915,29 +1033,79 @@ fn scan_tmpfs(
     Ok((findings, status))
 }
 
-fn worktrees(target: Target<'_>) -> Result<Vec<Finding>> {
-    worktree_inventory(target, false)
+fn worktrees(target: Target<'_>, settings: &Settings) -> Result<Vec<Finding>> {
+    let roots: Vec<_> = managed_paths::worktree_roots(settings)
+        .iter()
+        .map(Template::encode)
+        .collect();
+    let count = roots.len().to_string();
+    let mut args = vec![count.as_str()];
+    args.extend(roots.iter().map(String::as_str));
+    args.extend(managed_paths::skipped_names());
+    let script = WORKTREES.replace("@EXPAND@", EXPAND_SH);
+    let output = target.shell(&script, &args, 35)?;
+    ensure!(output != b"symlink\0", "symlinked managed worktree path");
+    Ok(parse_worktree_records(std::str::from_utf8(&output)?))
 }
 
-fn worktree_inventory(target: Target<'_>, include_protected: bool) -> Result<Vec<Finding>> {
-    let output = target.shell(WORKTREES, &[], 35)?;
-    ensure!(output != b"symlink\0", "symlinked managed worktree path");
-    Ok(parse_worktree_records(
-        std::str::from_utf8(&output)?,
-        include_protected,
-    ))
+/// Live worktrees in the shared cleanup buckets, so `keel inspect --clean`
+/// and `keel cleanup` classify every worktree the same way.
+fn live_worktree_findings(
+    home: &Path,
+    settings: &Settings,
+    fleet: Option<&crate::schema::Fleet>,
+) -> Result<Vec<Finding>> {
+    let buckets = crate::housekeep::live_worktree_buckets(home, settings, fleet)?;
+    Ok(buckets
+        .all()
+        .map(|worktree| {
+            let (kind, detail) = match worktree.bucket {
+                "merged_clean" => (
+                    "merged_clean",
+                    "merged and clean; remove with keel cleanup --apply --tier safe --approve-merged-worktrees".to_owned(),
+                ),
+                "unmerged_clean" => (
+                    "unmerged_clean",
+                    "unmerged but clean; remove only with --approve-unmerged-worktrees".to_owned(),
+                ),
+                "prunable" => (
+                    "prunable_git_worktree",
+                    "Git marked worktree metadata as prunable".to_owned(),
+                ),
+                _ => (
+                    "dirty_or_active",
+                    format!("protected: {}", worktree.reasons.join(", ")),
+                ),
+            };
+            Finding::sized(kind, worktree.path.clone(), &detail, worktree.bytes)
+        })
+        .collect())
 }
 
 const WORKTREES: &str = r#"
 set -eu
 base="${HOME:?HOME is not set}"
-for rel in .treehouse .no-mistakes .no-mistakes/worktrees; do
-  if [ -L "$base/$rel" ]; then printf 'symlink\0'; exit 0; fi
+count=$1
+shift
+@EXPAND@
+# Collect the managed roots, one per line.
+roots=
+while [ "$count" -gt 0 ]; do
+  template=$1
+  shift
+  count=$((count - 1))
+  expand "$template" || continue
+  candidate=$root
+  while [ -n "$candidate" ] && [ "$candidate" != "$base" ]; do
+    if [ -L "$candidate" ]; then printf 'symlink\0'; exit 0; fi
+    candidate=${candidate%/*}
+  done
+  roots="$roots$root$newline"
 done
-for rel in .treehouse .no-mistakes/worktrees; do
-  if [ -d "$base/$rel" ] && [ ! -L "$base/$rel" ]; then
-    managed=$(cd -P "$base/$rel" && pwd -P)
-    printf 'managed %s\0\0' "$managed"
+roots="$roots$(hidden_roots "$@")"
+printf '%s\n' "$roots" | while IFS= read -r root; do
+  if [ -n "$root" ] && [ -d "$root" ]; then
+    printf 'managed %s\0\0' "$(cd -P "$root" && pwd -P)"
   fi
 done
 if ! command -v git >/dev/null 2>&1; then
@@ -947,12 +1115,11 @@ fi
 if git rev-parse --git-dir >/dev/null 2>&1; then
   git --no-optional-locks worktree list --porcelain -z --expire now || :
 fi
-for rel in .treehouse .no-mistakes/worktrees; do
-  root="$base/$rel"
-  if [ ! -d "$root" ] || [ -L "$root" ]; then continue; fi
+printf '%s\n' "$roots" | while IFS= read -r root; do
+  if [ -z "$root" ] || [ ! -d "$root" ]; then continue; fi
   root=$(cd -P "$root" && pwd -P)
   if ! find "$root" -maxdepth 5 \( -name node_modules -o -name .venv \) -prune -o \
-      -name .git -prune ! -type l -exec sh -c '
+      -name .git -type f -exec sh -c '
         for metadata do
           repo=${metadata%/.git}
           git --no-optional-locks -C "$repo" worktree list --porcelain -z --expire now ||
@@ -964,7 +1131,7 @@ for rel in .treehouse .no-mistakes/worktrees; do
 done
 "#;
 
-fn parse_worktree_records(text: &str, include_protected: bool) -> Vec<Finding> {
+fn parse_worktree_records(text: &str) -> Vec<Finding> {
     let mut managed_roots = Vec::new();
     let mut candidates = BTreeMap::new();
     let mut findings = Vec::new();
@@ -1006,14 +1173,6 @@ fn parse_worktree_records(text: &str, include_protected: bool) -> Vec<Finding> {
                             "Git marked worktree metadata as prunable",
                         ),
                     );
-                } else if include_protected {
-                    candidates.insert(
-                        path,
-                        (
-                            "protected_worktree",
-                            "live or locked worktree; Git worktree cleanup is disabled",
-                        ),
-                    );
                 }
             }
         }
@@ -1022,10 +1181,9 @@ fn parse_worktree_records(text: &str, include_protected: bool) -> Vec<Finding> {
     findings.extend(candidates.into_iter().filter_map(|(path, (kind, detail))| {
         let path = Path::new(path);
         (absolute_without_traversal(path)
-            && (include_protected
-                || managed_roots.iter().any(|root| {
-                    absolute_without_traversal(root) && path != *root && path.starts_with(root)
-                })))
+            && managed_roots.iter().any(|root| {
+                absolute_without_traversal(root) && path != *root && path.starts_with(root)
+            }))
         .then(|| Finding::new(kind, path.to_string_lossy().into_owned(), detail))
     }));
     findings
@@ -1253,7 +1411,7 @@ pub fn clean(
     let check_markers = local
         .model
         .is_none_or(|host| host.resources.spotlight_exclude_managed_dirs);
-    let mut plan = cleanup_plan(&home, check_markers)?;
+    let mut plan = cleanup_plan(&home, check_markers, fleet)?;
     if let Some(fleet) = fleet {
         for (id, host) in &fleet.hosts {
             if matches!(host.connection, crate::schema::Connection::Ssh { .. }) {
@@ -1355,7 +1513,11 @@ fn output_plan(out: &mut impl Write, plan: &CleanupPlan, machine_output: bool) -
     Ok(())
 }
 
-fn cleanup_plan(home: &Path, check_markers: bool) -> Result<CleanupPlan> {
+fn cleanup_plan(
+    home: &Path,
+    check_markers: bool,
+    fleet: Option<&crate::schema::Fleet>,
+) -> Result<CleanupPlan> {
     let mut plan = CleanupPlan {
         status: "planned",
         estimated_reclaimable_bytes: 0,
@@ -1367,17 +1529,15 @@ fn cleanup_plan(home: &Path, check_markers: bool) -> Result<CleanupPlan> {
     } else {
         "no-markers"
     };
-    let findings = inventory(Target::local(), &["cache-only", marker_mode])?;
-    for finding in findings {
+    let settings = workspace_settings::load(None)?;
+    let env = |name: &str| std::env::var_os(name);
+    let sets = caches::cache_sets(home, env);
+    let inventory = inventory(Target::local(), &settings, "cleanable", marker_mode)?;
+    for finding in inventory.findings {
         let path = Path::new(&finding.path);
-        let relative = path.strip_prefix(home).ok().and_then(Path::to_str);
-        match (finding.kind, relative) {
-            (
-                MISSING_MARKER,
-                Some(
-                    ".npm" | ".cache/uv" | ".cache/pnpm" | ".treehouse" | ".no-mistakes/worktrees",
-                ),
-            ) => {
+        let set = sets.iter().find(|set| set.root == path);
+        match (finding.kind, set) {
+            (MISSING_MARKER, _) => {
                 let candidate =
                     ops_files::checked_path(path).map(|path| path.join(".metadata_never_index"));
                 if let Ok(marker) = candidate
@@ -1394,8 +1554,8 @@ fn cleanup_plan(home: &Path, check_markers: bool) -> Result<CleanupPlan> {
                     ));
                 }
             }
-            ("dev_cache", Some(kind @ (".npm" | ".cache/uv"))) => {
-                if let Some(action) = plan_cache(path, kind)? {
+            ("dev_cache", Some(set)) => {
+                if let Some(action) = plan_cache(set)? {
                     if let CleanupAction::CleanCache {
                         estimated_bytes, ..
                     } = &action
@@ -1420,19 +1580,20 @@ fn cleanup_plan(home: &Path, check_markers: bool) -> Result<CleanupPlan> {
             )),
         }
     }
-    for relative in [
-        ".treehouse",
-        ".no-mistakes/worktrees",
-        ".codex/sessions",
-        ".agents/state",
-        "/opt/omnigent",
-    ] {
-        let path = home.join(relative);
+    let protected = managed_paths::worktree_roots(&settings)
+        .iter()
+        .filter_map(|root| root.expand(home, env))
+        .chain([
+            keel::state_dir::for_home(home)?,
+            home.join(".codex/sessions"),
+        ])
+        .collect::<BTreeSet<_>>();
+    for path in protected {
         if fs::symlink_metadata(&path).is_ok() {
             plan.skipped.push(Finding::new("protected_state", path.display().to_string(), "all Git worktrees (including dirty worktrees) and active session state are preserved"));
         }
     }
-    match worktree_inventory(Target::local(), true) {
+    match worktrees(Target::local(), &settings) {
         Ok(findings) => plan.skipped.extend(findings),
         Err(error) => plan.skipped.push(Finding::new(
             "inspection_unavailable",
@@ -1440,6 +1601,8 @@ fn cleanup_plan(home: &Path, check_markers: bool) -> Result<CleanupPlan> {
             &format!("Git worktree inventory: {error:#}"),
         )),
     }
+    plan.skipped
+        .extend(live_worktree_findings(home, &settings, fleet)?);
     let config_home =
         std::env::var_os("CODEX_HOME").map_or_else(|| home.join(".codex"), PathBuf::from);
     ensure!(config_home.is_absolute(), "CODEX_HOME must be absolute");
@@ -1449,39 +1612,20 @@ fn cleanup_plan(home: &Path, check_markers: bool) -> Result<CleanupPlan> {
     Ok(plan)
 }
 
-fn plan_cache(path: &Path, kind: &str) -> Result<Option<CleanupAction>> {
-    let Ok(path) = ops_files::checked_path(path) else {
+fn plan_cache(set: &CacheSet) -> Result<Option<CleanupAction>> {
+    let Some(Cleaner { tool, args }) = set.cleaner else {
         return Ok(None);
     };
-    let path_text = path
-        .to_str()
-        .context("cache path must be UTF-8")?
-        .to_owned();
-    let (name, args, measured) = if kind == ".npm" {
-        (
-            "npm",
-            vec![
-                "cache".into(),
-                "clean".into(),
-                "--force".into(),
-                "--cache".into(),
-                path_text,
-            ],
-            path.join("_cacache"),
-        )
-    } else {
-        (
-            "uv",
-            vec![
-                "cache".into(),
-                "clean".into(),
-                "--cache-dir".into(),
-                path_text,
-            ],
-            path,
-        )
+    let Ok(root) = ops_files::checked_path(&set.root) else {
+        return Ok(None);
     };
-    let Some(tool) = find_tool(name) else {
+    let root_text = root.to_str().context("cache path must be UTF-8")?;
+    let measured = set
+        .paths
+        .first()
+        .and_then(|path| path.strip_prefix(&set.root).ok())
+        .map_or_else(|| root.clone(), |sub| root.join(sub));
+    let Some(tool) = find_tool(tool) else {
         return Ok(None);
     };
     if cache_is_safe(&measured).is_err() {
@@ -1489,7 +1633,7 @@ fn plan_cache(path: &Path, kind: &str) -> Result<Option<CleanupAction>> {
     }
     let estimated_bytes = usage(&measured)?;
     let mut argv = vec![tool];
-    argv.extend(args);
+    argv.extend(args.iter().map(|arg| arg.replace("{root}", root_text)));
     Ok(Some(CleanupAction::CleanCache {
         path: measured,
         argv,
@@ -1704,16 +1848,16 @@ mod tests {
     #[test]
     fn worktree_parser_filters_locked_live_external_and_duplicate_entries() {
         let records = concat!(
-            "managed /home/example/.treehouse\0\0",
-            "worktree /home/example/.treehouse/old task\0prunable gitdir file points to non-existent location\0\0",
-            "worktree /home/example/.treehouse/old task\0prunable duplicate\0\0",
-            "worktree /home/example/.treehouse/line\nbreak\0prunable\0\0",
-            "worktree /home/example/.treehouse/held\0prunable missing\0locked maintenance\0\0",
-            "worktree /home/example/.treehouse/active\0branch refs/heads/main\0\0",
-            "worktree /home/example/.treehouse/../outside\0prunable\0\0",
-            "worktree /home/example/.treehouse-other/task\0prunable missing\0\0",
+            "managed /home/example/.pool\0\0",
+            "worktree /home/example/.pool/old task\0prunable gitdir file points to non-existent location\0\0",
+            "worktree /home/example/.pool/old task\0prunable duplicate\0\0",
+            "worktree /home/example/.pool/line\nbreak\0prunable\0\0",
+            "worktree /home/example/.pool/held\0prunable missing\0locked maintenance\0\0",
+            "worktree /home/example/.pool/active\0branch refs/heads/main\0\0",
+            "worktree /home/example/.pool/../outside\0prunable\0\0",
+            "worktree /home/example/.pool-other/task\0prunable missing\0\0",
         );
-        let findings = parse_worktree_records(records, false);
+        let findings = parse_worktree_records(records);
         assert_eq!(findings.len(), 2);
         assert!(
             findings
@@ -1871,8 +2015,9 @@ mod tests {
             format!("gitdir: {}\n", root.join("missing-gitdir").display()),
         )?;
 
+        let inventory = managed_paths::python_inventory(&Settings::default());
         let out = Command::new("python3")
-            .args(["-IBS", "-c", SSH_PYTHON_FALLBACK])
+            .args(["-IBS", "-c", SSH_PYTHON_FALLBACK, &inventory])
             .env("HOME", &root)
             .output()?;
         assert!(
@@ -1903,6 +2048,24 @@ mod tests {
         assert!(groups.contains_key("dev_cache"));
         assert!(groups.contains_key("codex_sessions"));
         assert!(groups.contains_key("prunable_git_worktree"));
+
+        let moved = root.join("moved/uv");
+        fs::create_dir_all(&moved)?;
+        let out = Command::new("python3")
+            .args(["-IBS", "-c", SSH_PYTHON_FALLBACK, &inventory])
+            .env("HOME", &root)
+            .env("UV_CACHE_DIR", &moved)
+            .env("PIP_CACHE_DIR", &root)
+            .output()?;
+        let parsed = parse_ssh_python_fallback(&out.stdout)?;
+        let caches: Vec<&str> = parsed
+            .findings
+            .iter()
+            .filter(|finding| finding.kind == "dev_cache")
+            .map(|finding| finding.path.as_str())
+            .collect();
+        assert!(caches.iter().any(|path| Path::new(path) == moved));
+        assert!(caches.iter().all(|path| Path::new(path) != root));
 
         // Reject traversal paths and unknown finding kinds.
         assert!(

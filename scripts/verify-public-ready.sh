@@ -8,6 +8,16 @@ if (( $# > 1 )) || [[ $# == 1 && $1 != --standalone ]]; then
 fi
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+# Optional private terms, one per line. The Cargo scan reads the same variable.
+# Check the real path here because later steps scan a copy of this tree.
+if [[ -n ${KEEL_PRIVATE_DENYLIST:-} ]]; then
+    KEEL_PRIVATE_DENYLIST=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$KEEL_PRIVATE_DENYLIST")
+    export KEEL_PRIVATE_DENYLIST
+    if [[ ! -f $KEEL_PRIVATE_DENYLIST || $KEEL_PRIVATE_DENYLIST == "$root/"* ]]; then
+        printf 'KEEL_PRIVATE_DENYLIST must name a file outside the Keel source tree.\n' >&2
+        exit 2
+    fi
+fi
 # Respect the caller's scratch directory and never copy the workspace into itself.
 scratch=$(cd -- "${TMPDIR:-/tmp}" && pwd -P)
 if [[ "$scratch/" == "$root/"* ]]; then

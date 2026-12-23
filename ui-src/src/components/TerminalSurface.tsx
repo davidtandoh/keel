@@ -148,10 +148,17 @@ export default function TerminalSurface({
       terminal.current.options.disableStdin = !session.current?.writable;
   }, [writeEnabled, attempt]);
   return (
-    <section className="terminal-surface">
+    <section
+      className="terminal-surface"
+      role="region"
+      aria-label={`Terminal for ${workerId}`}
+    >
       <div className="terminal-status">
-        <span>{status}</span>
+        <span role="status" aria-live="polite">
+          {status}
+        </span>
         <button
+          type="button"
           onClick={() => {
             disconnect.current();
             setAttempt((n) => n + 1);

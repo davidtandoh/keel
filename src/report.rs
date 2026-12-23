@@ -295,7 +295,7 @@ impl ShareSummary {
                 .filter(|home| home.is_absolute())
             {
                 Some(home) => {
-                    let default_dir = home.join(".keel/receipts");
+                    let default_dir = keel::state_dir::for_home(&home)?.join("receipts");
                     match fs::symlink_metadata(&default_dir) {
                         Err(error) if error.kind() == ErrorKind::NotFound => Counters::default(),
                         Ok(_) => aggregate(&default_dir, true, observe).map_err(|_| {

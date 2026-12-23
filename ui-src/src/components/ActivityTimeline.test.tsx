@@ -68,7 +68,8 @@ describe("ActivityTimeline", () => {
     expect(codexBtn.classList.contains("is-working")).toBe(true);
 
     const claudeBtn = within(lanes[1]).getByRole("button", {
-      name: "Watch Claude #102 · node-2 · Waiting · 12m",
+      // The canonical lifecycle word, not the coarse "Waiting" category.
+      name: "Watch Claude #102 · node-2 · You're in control · 12m",
     });
     expect(claudeBtn.classList.contains("is-waiting")).toBe(true);
 
@@ -79,5 +80,49 @@ describe("ActivityTimeline", () => {
 
     await user.click(codexBtn);
     expect(onSelect).toHaveBeenCalledWith(workers[0]);
+  });
+
+  it("names each bar with its lifecycle state, not the timeline category", () => {
+    const workers: Worker[] = [
+      {
+        host: "linux-box",
+        pid: 3101,
+        harness: "codex",
+        state: "waiting",
+        lifecycle: "needs_captain",
+        elapsed: "12m",
+      },
+      {
+        host: "linux-box",
+        pid: 3102,
+        harness: "codex",
+        state: "stopped",
+        lifecycle: "stopped",
+      },
+      {
+        host: "linux-box",
+        pid: 3103,
+        harness: "codex",
+        state: "unknown",
+        lifecycle: "unknown",
+      },
+    ];
+    render(<ActivityTimeline workers={workers} />);
+    const needs = screen.getByRole("button", {
+      name: "Watch Codex #3101 · linux-box · Needs you · 12m",
+    });
+    // The bar keeps its coarse colour; the word beside the glyph is exact.
+    expect(needs.classList.contains("is-waiting")).toBe(true);
+    expect(needs.querySelector(".tl-bar-state")?.textContent).toBe("Needs you");
+    expect(needs.querySelector(".tl-bar-meta")?.textContent).toBe("12m");
+    expect(needs.querySelector("[data-state='Needs you']")).toBeTruthy();
+    const stopped = screen.getByRole("button", {
+      name: "Watch Codex #3102 · linux-box · Stopped",
+    });
+    expect(stopped.querySelector(".tl-bar-state")?.textContent).toBe("Stopped");
+    const unknown = screen.getByRole("button", {
+      name: "Watch Codex #3103 · linux-box · Unknown",
+    });
+    expect(unknown.textContent).not.toContain("Idle");
   });
 });

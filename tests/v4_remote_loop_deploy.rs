@@ -37,9 +37,9 @@ esac"#,
         fixture.metrics(0, Some(0));
         fixture
     }
-    fn metrics(&self, swap: u64, workers: Option<u32>) {
+    fn metrics(&self, psi: u8, workers: Option<u32>) {
         let count = workers.map_or_else(String::new, |n| format!("active_workers\t{n}\n"));
-        fs::write(self.0.join("metrics"), format!("hostname\tfixture\nos\tLinux\narch\tx86_64\nram_total_bytes\t17179869184\nram_used_bytes\t8589934592\nfree_disk_bytes\t1073741824000\nload_1m\t0.1\ncpu_cores\t8\nswap_used_bytes\t{swap}\n{count}")).unwrap();
+        fs::write(self.0.join("metrics"), format!("hostname\tfixture\nos\tLinux\narch\tx86_64\nram_total_bytes\t17179869184\nram_used_bytes\t8589934592\nfree_disk_bytes\t1073741824000\nload_1m\t0.1\ncpu_cores\t8\npsi_some_avg10\t{psi}\nswap_used_bytes\t0\n{count}")).unwrap();
     }
     fn cmd(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_keel"))
@@ -334,8 +334,8 @@ fn milestone_rechecks_advisory_selection_before_creating_worktrees_or_running_co
     assert_eq!(plan["selected_host"], "local");
 
     let milestone = f.0.join(".keel/milestones/admission");
-    for (swap, workers) in [(65535 * 1024 * 1024_u64 + 1, Some(0)), (0, None)] {
-        f.metrics(swap, workers);
+    for (psi, workers) in [(25, Some(0)), (0, None)] {
+        f.metrics(psi, workers);
         let result = f.json(
             &[
                 args.as_slice(),
@@ -368,7 +368,7 @@ fn milestone_reviewer_checks_use_the_fresh_background_verdict() {
     let repo = f.repo();
     f.start("review-check", &repo);
     fs::copy(f.0.join("metrics"), f.0.join("green")).unwrap();
-    f.metrics(65535 * 1024 * 1024_u64 + 1, Some(0));
+    f.metrics(10, Some(0));
     f.script(
         "bin/sh",
         r#"

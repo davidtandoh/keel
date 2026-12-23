@@ -117,7 +117,10 @@ fn project_scanner_reports_hubs_members_and_refuses_symlink() {
         .find(|p| p["name"] == "org/nested_repo")
         .unwrap();
     assert_eq!(nested["kind"], "unlinked");
-    assert_eq!(nested["proposals"][0]["title"], "Link to a context hub");
+    // A repository without a hub is a normal state, not a gap to fix.
+    let report_text = nested["proposals"].to_string();
+    assert!(!report_text.contains("context hub"), "{report_text}");
+    assert!(!report_text.contains("suggested_skill"), "{report_text}");
     let beta = report["projects"]
         .as_array()
         .unwrap()
@@ -325,4 +328,51 @@ fn context_audit_bounds_input_and_recognizes_infra_style_records() {
         f.write(&format!("adr/extra-{n}"), "");
     }
     assert_eq!(run().1["findings"][0]["kind"], "directory_limit");
+}
+
+#[test]
+fn project_discovery_merges_roots_and_disambiguates_names() {
+    let f = Fixture::new();
+    for repo in ["code/demo", "code/solo", "dev/demo"] {
+        fs::create_dir_all(f.0.join(repo).join(".git")).unwrap();
+    }
+    let names = |report: &Value| -> Vec<String> {
+        report["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let report = f.run(&["projects", "--json"]);
+    assert_eq!(names(&report), ["demo", "solo", "dev/demo"]);
+    assert_eq!(report["workspace_root"], json!(f.0.join("code")));
+    assert_eq!(
+        report["workspace_roots"],
+        json!([f.0.join("code"), f.0.join("dev")])
+    );
+    // Linked worktrees in a later root stay classified, named and uncounted.
+    let metadata = f.0.join("code/demo/.git/worktrees/solo");
+    fs::create_dir_all(&metadata).unwrap();
+    fs::write(metadata.join("commondir"), "../..\n").unwrap();
+    fs::create_dir_all(f.0.join("dev/solo")).unwrap();
+    f.write(
+        "dev/solo/.git",
+        &format!("gitdir: {}\n", metadata.display()),
+    );
+    let report = f.run(&["projects", "--json"]);
+    assert_eq!(names(&report), ["demo", "solo", "dev/demo", "dev/solo"]);
+    assert_eq!(report["projects"][3]["is_linked_worktree"], true);
+    assert_eq!(report["total_projects"], 3);
+    fs::remove_dir_all(f.0.join("dev/solo")).unwrap();
+    let output = f
+        .command()
+        .env("KEEL_WORKSPACE_ROOTS", "~/dev")
+        .args(["projects", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(names(&report), ["demo"]);
+    assert_eq!(report["workspace_root"], json!(f.0.join("dev")));
 }

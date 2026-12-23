@@ -356,44 +356,88 @@ fn merge_prediction_reports_exact_paths_without_touching_worktrees() -> Result<(
 }
 
 #[test]
-fn migration_previews_import_and_leaves_dirty_tree_and_legacy_state_intact() -> Result<()> {
+fn import_previews_then_leases_only_clean_unlocked_idle_worktrees() -> Result<()> {
     let fixture = Fixture::new()?;
     let repo = fixture.repo()?;
-    let legacy = fixture.0.join(".treehouse");
-    let pool = legacy.join("pool");
-    fs::create_dir_all(&pool)?;
-    let clean = pool.join("clean");
-    let dirty = pool.join("dirty");
-    fixture.git(&repo, &["worktree", "add", "-b", "clean", utf8(&clean)?])?;
-    fixture.git(&repo, &["worktree", "add", "-b", "dirty", utf8(&dirty)?])?;
-    fs::write(dirty.join("shared"), "local change")?;
-    let state_path = pool.join("treehouse-state.json");
-    let state = serde_json::to_vec(&serde_json::json!({"version": 3, "worktrees": [
-        {"path": clean}, {"path": dirty}
-    ]}))?;
-    fs::write(&state_path, &state)?;
-    let command = [
-        "worktree",
-        "migrate-treehouse",
-        "--repo",
-        utf8(&repo)?,
-        "--legacy-root",
-        utf8(&legacy)?,
-    ];
+    let trees = fixture.0.join("trees");
+    fs::create_dir(&trees)?;
+    for name in ["clean", "dirty", "locked", "merging"] {
+        let tree = trees.join(name);
+        fixture.git(&repo, &["worktree", "add", "-b", name, utf8(&tree)?])?;
+    }
+    fixture.git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            utf8(&trees.join("detached"))?,
+        ],
+    )?;
+    fs::write(trees.join("dirty/shared"), "local change")?;
+    fixture.git(&repo, &["worktree", "lock", utf8(&trees.join("locked"))?])?;
+    fs::write(repo.join(".git/worktrees/merging/MERGE_HEAD"), "")?;
+    let command = ["worktree", "import", "--repo", utf8(&repo)?];
     let preview = fixture.keel(&command)?;
     assert_eq!(preview["applied"], false);
-    assert_eq!(preview["candidates"][0]["path"], utf8(&clean)?);
-    assert_eq!(preview["warnings"][0]["reason"], "dirty_worktree");
+    assert_eq!(preview["candidates"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        preview["candidates"][0]["path"],
+        utf8(&trees.join("clean"))?
+    );
+    let mut reasons: Vec<_> = preview["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|warning| warning["reason"].as_str())
+        .collect();
+    reasons.sort_unstable();
+    assert_eq!(
+        reasons,
+        [
+            "active_worktree",
+            "detached_worktree",
+            "dirty_worktree",
+            "locked_worktree"
+        ]
+    );
     assert!(!fixture.0.join(".keel").exists());
-    let applied = fixture.keel(&[command.as_slice(), &["--apply"]].concat())?;
-    assert_eq!(applied["applied"], true);
+
+    let apply = [command.as_slice(), &["--apply"]].concat();
+    assert_eq!(fixture.keel(&apply)?["applied"], true);
     let status = fixture.keel(&["worktree", "status"])?;
     assert_eq!(status["leases"].as_array().map(Vec::len), Some(1));
-    assert_eq!(status["leases"][0]["path"], utf8(&clean)?);
-    assert_eq!(fs::read_to_string(dirty.join("shared"))?, "local change");
-    assert_eq!(fs::read(state_path)?, state);
-    let second = fixture.keel(&[command.as_slice(), &["--apply"]].concat())?;
-    assert_eq!(second["candidates"], serde_json::json!([]));
+    assert_eq!(status["leases"][0]["path"], utf8(&trees.join("clean"))?);
+    assert_eq!(
+        fs::read_to_string(trees.join("dirty/shared"))?,
+        "local change"
+    );
+    assert_eq!(fixture.keel(&apply)?["candidates"], serde_json::json!([]));
+    // Release forgets an imported lease. It does not delete the worktree.
+    let id = status["leases"][0]["id"].as_str().unwrap_or_default();
+    fixture.keel(&["worktree", "release", "--id", id, "--apply"])?;
+    assert!(trees.join("clean/shared").exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn import_refuses_a_worktree_with_a_running_process() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let repo = fixture.repo()?;
+    let tree = fixture.0.join("busy");
+    fixture.git(&repo, &["worktree", "add", "-b", "busy", utf8(&tree)?])?;
+    let mut child = Command::new("cat")
+        .current_dir(&tree)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()?;
+    let plan = fixture.keel(&["worktree", "import", "--repo", utf8(&repo)?]);
+    drop(child.stdin.take());
+    child.wait()?;
+    let plan = plan?;
+    assert_eq!(plan["candidates"], serde_json::json!([]));
+    assert_eq!(plan["warnings"][0]["reason"], "active_worktree");
     Ok(())
 }
 
@@ -415,14 +459,7 @@ fn all_completion_scripts_are_repeatable_and_cover_cli_choices() -> Result<()> {
         assert!(first.status.success());
         assert_eq!(first.stdout, second.stdout);
         let script = std::str::from_utf8(&first.stdout)?;
-        for choice in [
-            marker,
-            "worktree",
-            "doctor",
-            "migrate-treehouse",
-            "schema",
-            "config",
-        ] {
+        for choice in [marker, "worktree", "doctor", "import", "schema", "config"] {
             assert!(script.contains(choice), "missing {choice} in {shell}");
         }
         let path = fixture.0.join(shell);
@@ -441,20 +478,11 @@ fn all_completion_scripts_are_repeatable_and_cover_cli_choices() -> Result<()> {
 }
 
 #[test]
-fn missing_legacy_root_has_empty_migration_plan() -> Result<()> {
+fn import_without_linked_worktrees_has_an_empty_plan() -> Result<()> {
     let fixture = Fixture::new()?;
     let repo = fixture.repo()?;
-    let plan = fixture.keel(&[
-        "worktree",
-        "migrate-treehouse",
-        "--repo",
-        utf8(&repo)?,
-        "--legacy-root",
-        utf8(&fixture.0.join("missing"))?,
-        "--json",
-    ])?;
     assert_eq!(
-        plan,
+        fixture.keel(&["worktree", "import", "--repo", utf8(&repo)?, "--json"])?,
         serde_json::json!({"applied":false,"candidates":[],"warnings":[]})
     );
     Ok(())

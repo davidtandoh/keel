@@ -1,4 +1,3 @@
-import { shellWord } from "./format";
 import { harnessName } from "./vocab";
 
 export type Row = Record<string, unknown>;
@@ -46,7 +45,7 @@ export interface Worker {
   resume_command?: string;
   attach_command?: string;
   /** Context-aware glass handoff metadata and loop lease marker. */
-  glass_kind?: "rex" | "omnigent" | "herdr" | "tmux" | "cli" | string;
+  glass_kind?: string;
   glass_url?: string;
   glass_session?: string;
   has_loop_lease?: boolean;
@@ -65,7 +64,7 @@ export const MAX_PINNED_WORKERS = 4;
 export const MAX_PINS = MAX_PINNED_WORKERS;
 export const workerKey = (w: Worker) => w.id ?? `${w.host}:${w.pid}`;
 
-/** Context-aware external handoff URL (Rex, Omnigent, Herdr) when safe HTTP(S). */
+/** Context-aware external handoff URL for any session adapter when safe HTTP(S). */
 export function glassHandoff(
   worker: Worker,
 ): { label: string; url: string } | null {
@@ -73,14 +72,11 @@ export function glassHandoff(
     typeof worker.glass_url === "string" ? worker.glass_url.trim() : "";
   if (!/^https?:\/\//i.test(url)) return null;
   const kind = (worker.glass_kind ?? "").toLowerCase();
+  // "cli" is a plain terminal, so there is no session manager to name.
   const label =
-    kind === "rex"
-      ? "Open in Rex"
-      : kind === "omnigent"
-        ? "Open in Omnigent"
-        : kind === "herdr"
-          ? "Open in Herdr"
-          : "Open session";
+    kind && kind !== "cli"
+      ? `Open in ${kind[0].toUpperCase()}${kind.slice(1).replace(/-/g, " ")}`
+      : "Open session";
   return { label, url };
 }
 export function pinWorker(
@@ -214,9 +210,31 @@ export function workerState(worker: Worker): string {
   return state === "working" || state === "running" ? "Working" : "Idle";
 }
 
+/**
+ * The one status word a worker row and its detail pane show: an open
+ * decision wins, then operator control, then the probe's state.
+ */
+export function workerStatus(
+  worker: Worker,
+  hasDecision: boolean,
+  controlled: boolean,
+): string {
+  const state = workerState(worker);
+  const failed = /fail/i.test(worker.state);
+  if (hasDecision || (state === "Needs you" && !failed)) return "Needs you";
+  if (controlled) return "You're in control";
+  if (state === "Human Driving") return "Handed back";
+  return failed ? "Failed" : state;
+}
+
+/** What the worker is doing in a few words, or its harness when unknown. */
+export const workerSummary = (worker: Worker): string =>
+  (typeof worker.summary === "string" && worker.summary.trim()) ||
+  harnessName(worker.harness);
+
 /** Who controls a worker. Studio only reserves a CLI lease; it never types. */
 export const controllerLabel = (human: boolean) =>
-  human ? "You're in control" : "Watching";
+  human ? "You're in control" : "Agent driving";
 
 export interface ServerMode {
   label: string;
@@ -240,8 +258,7 @@ export function serverMode(session: unknown): ServerMode {
         label: "Local interactive",
         tone: "good",
         interactive: true,
-        detail:
-          "Loopback console: guarded actions and CLI leases need an explicit confirm.",
+        detail: "Confirm before taking control or making changes.",
       }
     : {
         label: "Read-only",
@@ -418,7 +435,7 @@ export function attachPreview(worker: Worker, receipt?: Row): AttachPreview {
       note: `Session-reopen command for ${harnessName(worker.harness)} (generated). Targets a recent session ${where} and cannot guarantee attaching to exact worker process PID ${worker.pid} unless the backend supplies resume_command.`,
     };
   return {
-    command: `keel workers --host ${shellWord(worker.host)}`,
+    command: "",
     source: "generated",
     note: `${harnessName(worker.harness)} reports no resume command. Find PID ${worker.pid} ${where} and switch to its terminal.`,
   };

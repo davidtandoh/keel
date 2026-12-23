@@ -251,6 +251,7 @@ pub struct Options {
 
 #[derive(Subcommand)]
 enum Command {
+    Digest(RetroDigestOptions),
     Hygiene(HygieneOptions),
     Dataset(DatasetOptions),
     /// Preview or record findings from recent traces.
@@ -263,6 +264,192 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Args)]
+struct RetroDigestOptions {
+    #[arg(long, conflicts_with = "window")]
+    date: Option<String>,
+    #[arg(long, value_parser = ["24h"])]
+    window: Option<String>,
+    #[arg(long)]
+    config: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+}
+
+fn run_retro_digest(options: RetroDigestOptions, out: &mut impl Write) -> Result<()> {
+    use serde_json::json;
+    let date = options.date.clone().map_or_else(
+        || {
+            crate::utc::date_from_days(
+                crate::utc::now_days()? - i64::from(options.window.is_none()),
+            )
+        },
+        Ok,
+    )?;
+    let day = crate::utc::date_days(&date).context("date must be YYYY-MM-DD")?;
+    let (start, end) = if options.window.is_some() {
+        let end = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis();
+        let end = u64::try_from(end)?;
+        (end.saturating_sub(86_400_000), end)
+    } else {
+        let start = u64::try_from(day * DAY_SECONDS * 1000).context("date predates Unix epoch")?;
+        (start, start + 86_400_000)
+    };
+    let fleet = options
+        .config
+        .as_deref()
+        .map(crate::schema::load)
+        .transpose()?;
+    let local = crate::traces::retro_window(None, start, end);
+    let sessions = crate::traces::retro_sessions(start, end);
+    let mut sources = vec![
+        json!({"source":"local_traces", "evidence":local}),
+        json!({"source":"harness_sessions", "evidence":sessions}),
+    ];
+    if fleet
+        .as_ref()
+        .is_some_and(|f| crate::traces::backend(Some(f)) == crate::schema::TracingBackend::Mlflow)
+    {
+        sources.push(json!({"source":"mlflow", "evidence":crate::traces::retro_window(fleet.as_ref(), start, end)}));
+    }
+    let findings =
+        crate::ratchet::ratchet().unwrap_or_else(|_| json!({"status":"source_unavailable"}));
+    sources.push(json!({"source":"retro_findings", "scope":"current ledger", "evidence":findings}));
+    let hygiene = fleet.as_ref().map(|f| hygiene(f, None, None));
+    let standalone_hygiene = || -> Result<Value> {
+        let home = crate::sessions::home()?;
+        let mut oversized = 0;
+        for path in instruction_paths(&home)? {
+            oversized += usize::from(read_text(&path, INSTRUCTION_BYTES)?.lines().count() > 200);
+        }
+        Ok(json!({"status":"ok","oversized_instructions":oversized}))
+    };
+    sources.push(
+        json!({"source":"local_hygiene", "scope":"this host only", "evidence":match hygiene {
+            Some(Ok((summary, _))) => json!({"status":"ok","summary":summary}),
+            Some(Err(_)) => json!({"status":"source_unavailable"}),
+            None => standalone_hygiene().unwrap_or_else(|_| json!({"status":"source_unavailable"})),
+        }}),
+    );
+    let trace_sources = &sources[..sources.len() - 2];
+    let unavailable = trace_sources
+        .iter()
+        .all(|source| source["evidence"]["status"] != "ok");
+    let source_partial = trace_sources.iter().any(|source| {
+        !matches!(
+            source["evidence"]["status"].as_str(),
+            Some("ok" | "not_configured")
+        )
+    });
+    let incomplete_day = options.window.is_none() && day >= crate::utc::now_days()?;
+    let truncated = trace_sources
+        .iter()
+        .any(|source| source["evidence"]["truncated"] == true);
+    let empty = trace_sources.iter().all(|source| {
+        source["evidence"]["traces"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    });
+    sources.push(
+        json!({"source":"loop_findings","evidence":retro_loop_findings(start, end)
+        .unwrap_or_else(|_| json!({"status":"source_unavailable"}))}),
+    );
+    let mut hosts_missing: Vec<_> = fleet
+        .as_ref()
+        .into_iter()
+        .flat_map(|f| f.hosts.values())
+        .enumerate()
+        .filter(|(_, host)| !matches!(host.connection, crate::schema::Connection::Local {}))
+        .map(|(index, _)| format!("configured_remote_{}: unknown coverage", index + 1))
+        .collect();
+    if local["status"] != "ok" && sessions["status"] != "ok" {
+        hosts_missing.push("this host: unknown coverage".to_owned());
+    }
+    let status = if unavailable {
+        "source_unavailable"
+    } else if truncated {
+        "truncated"
+    } else if incomplete_day || source_partial {
+        "partial"
+    } else if empty && hosts_missing.is_empty() {
+        "zero_activity"
+    } else if empty {
+        "unknown"
+    } else {
+        "activity"
+    };
+    let report = json!({"date":date,"timezone":"UTC","start_ms":start,"end_ms":end,
+        "status":status,"incomplete_day":incomplete_day,"status_scope":"dated traces","coverage":if unavailable || !hosts_missing.is_empty() {"unknown"} else if truncated || incomplete_day || source_partial {"partial"} else {"this host only"},
+        "hosts_covered":if local["status"] == "ok" || sessions["status"] == "ok" {vec!["this host"]} else {vec![]},
+        "hosts_missing":hosts_missing,"sources":sources});
+    let root = crate::sessions::home()?.join(".keel/retro");
+    let stem = if options.window.is_some() {
+        format!("{date}-window-24h")
+    } else {
+        date.clone()
+    };
+    let markdown = format!(
+        "# Retro digest: {date}\n\nTimezone: UTC\n\nStatus: {status}\n\n```json\n{}\n```\n",
+        serde_json::to_string_pretty(&report)?
+    );
+    crate::managed_fs::atomic_write(&root.join(format!("{stem}.md")), markdown.as_bytes(), None)?;
+    crate::managed_fs::atomic_write(
+        &root.join(format!("{stem}.json")),
+        &serde_json::to_vec_pretty(&report)?,
+        None,
+    )?;
+    if options.json {
+        crate::json(out, &report)
+    } else {
+        write!(out, "{markdown}").map_err(Into::into)
+    }
+}
+
+fn retro_loop_findings(start: u64, end: u64) -> Result<Value> {
+    use serde_json::json;
+    let root = crate::sessions::home()?.join(".keel/receipts");
+    let Some(entries) = crate::managed_fs::complete_entries(&root, 512)? else {
+        return Ok(json!({"status":"truncated"}));
+    };
+    let mut counts = BTreeMap::<String, usize>::new();
+    let mut remaining = 2 * 1024 * 1024;
+    for entry in entries {
+        let path = entry.path();
+        if !entry.file_name().to_string_lossy().starts_with("loop-run-") {
+            continue;
+        }
+        let metadata = crate::managed_fs::regular_file_without_links(&path)?
+            .context("missing loop receipt")?;
+        let time = u64::try_from(
+            metadata
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis(),
+        )?;
+        if time < start || time >= end {
+            continue;
+        }
+        let limit = remaining.min(1024 * 1024);
+        let bytes = crate::managed_fs::read_prefix(&path, limit + 1)?;
+        if bytes.len() > limit {
+            return Ok(json!({"status":"truncated","counts":counts}));
+        }
+        remaining -= bytes.len();
+        let row: Value = serde_json::from_slice(&bytes)?;
+        let status = match row["status"].as_str() {
+            Some("applied") => "applied",
+            Some("planned") => "planned",
+            _ => "unknown",
+        };
+        *counts.entry(status.to_owned()).or_default() += 1;
+    }
+    Ok(
+        json!({"status":if counts.is_empty() {"zero_activity"} else {"ok"},"time_basis":"receipt modification time","counts":counts}),
+    )
 }
 
 #[derive(Args)]
@@ -322,6 +509,7 @@ impl Options {
     pub fn json_requested(&self) -> bool {
         self.json
             || self.command.as_ref().is_some_and(|command| match command {
+                Command::Digest(options) => options.json,
                 Command::Hygiene(options) => options.json,
                 Command::Dataset(options) => options.json,
                 Command::IngestTraces(options) => options.json,
@@ -820,6 +1008,7 @@ fn analyze<'a>(
 
 pub fn run(options: Options, out: &mut impl Write) -> Result<()> {
     match options.command {
+        Some(Command::Digest(digest)) => return run_retro_digest(digest, out),
         Some(Command::Hygiene(hygiene)) => return run_hygiene(hygiene, out),
         Some(Command::Dataset(dataset)) => return run_dataset(dataset, out),
         Some(Command::IngestTraces(ingest)) => {
@@ -997,54 +1186,7 @@ struct DatasetPlan {
 }
 
 fn dataset_redact(text: &str) -> String {
-    let mut output = String::new();
-    let mut offset = 0;
-    while offset < text.len() {
-        let rest = &text[offset..];
-        if rest.starts_with("-----BEGIN ") && rest.contains("PRIVATE KEY-----") {
-            if let Some(end) = rest.find("-----END ")
-                && let Some(close) = rest[end + "-----END ".len()..].find("-----")
-            {
-                offset += end + "-----END ".len() + close + 5;
-                output.push_str("[REDACTED]");
-                continue;
-            }
-            output.push_str("[REDACTED]");
-            break;
-        }
-        let prefix = [
-            "sk-",
-            concat!("gh", "p_"),
-            "gho_",
-            "tskey-",
-            concat!("AK", "IA"),
-            "AIza",
-            "xoxb-",
-            "Bearer ",
-            "password=",
-            "token=",
-        ]
-        .into_iter()
-        .find(|prefix| rest.starts_with(prefix));
-        if let Some(prefix) = prefix {
-            let value = &rest[prefix.len()..];
-            let len = value
-                .find(|ch: char| {
-                    ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | '}' | ']' | '&')
-                })
-                .unwrap_or(value.len());
-            if len > 0 {
-                output.push_str("[REDACTED]");
-                offset += prefix.len() + len;
-                continue;
-            }
-        }
-        if let Some(ch) = rest.chars().next() {
-            output.push(ch);
-            offset += ch.len_utf8();
-        }
-    }
-    output
+    keel::local_file::redact(text)
 }
 
 fn dataset_message(role: &str, text: &str) -> Result<DatasetMessage> {

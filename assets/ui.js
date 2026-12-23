@@ -256,9 +256,9 @@ function mapLinks(views, {control_plane: plane, tracing}) {
   const known = new Map(views.map((view) => [view.id, view]));
   if (plane?.exposure === "tailscale-serve") {
     for (const {id} of views) {
-      if (id !== plane.omnigent_host) {
-        links.push({from: id, to: plane.omnigent_host, type: "control", label: "Tailscale Serve",
-          tip: ["Control plane", `${id} → ${plane.omnigent_host}`, "Tailscale Serve"]});
+      if (id !== plane.host) {
+        links.push({from: id, to: plane.host, type: "control", label: "Tailscale Serve",
+          tip: ["Control plane", `${id} → ${plane.host}`, "Tailscale Serve"]});
       }
     }
   }
@@ -351,7 +351,7 @@ function renderFloor() {
   }
   if (topology.control_plane?.exposure === "tailscale-serve") {
     manifolds.push({kind: "control", title: "Control manifold", tone: "", plate: [["Tailscale Serve", ""]],
-      tip: ["Control manifold", `Omnigent on ${topology.control_plane.omnigent_host}`, "Tailscale Serve"]});
+      tip: ["Control manifold", `Control plane on ${topology.control_plane.host}`, "Tailscale Serve"]});
   }
   const providers = (ui.quota?.providers ?? []).map(providerView);
   const gh = Object.values(snap.tool_matrix?.gh?.hosts ?? {}).filter((tool) => tool?.present).length;
@@ -388,7 +388,7 @@ function renderFloor() {
   const plane = topology.control_plane;
   if (plane) {
     const exposure = plane.exposure === "tailscale-serve" ? "Tailscale Serve" : "loopback";
-    reading.append(element("li", `Control plane · Omnigent on ${plane.omnigent_host} via ${exposure}.`));
+    reading.append(element("li", `Control plane on ${plane.host} via ${exposure}.`));
   }
   for (const {type, from, to, label, paused} of links) {
     if (type === "ssh") reading.append(element("li", `Execution · ${from} reaches ${to} over SSH, one way.${paused ? " Dispatch paused." : ""}`));
@@ -723,7 +723,7 @@ function traceInspector(id) {
   const tracing = "keel tracing status --config fleet.yaml";
   if (id === "control") {
     const plane = ui.snapshot.topology.control_plane;
-    return openDrawer("Tailnet manifold", "Control manifold", [values([["Omnigent host", plane.omnigent_host], ["Exposure", plane.exposure]]),
+    return openDrawer("Tailnet manifold", "Control manifold", [values([["Control host", plane.host], ["Exposure", plane.exposure]]),
       element("p", "Every host reaches the control plane through this private tailnet service.", "hint"), command(statusCommand)]);
   }
   const entry = [...sources, ...hops, ...branches].find((hop) => hop.id === id);

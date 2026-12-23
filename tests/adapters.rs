@@ -269,8 +269,9 @@ fn external_mcp_render_describes_the_configuration_boundary() {
 }
 
 #[test]
-fn relay_checks_accept_legacy_programs_and_component_selectors() {
-    for name in ["external-relay", "grok-bot"] {
+fn relay_checks_accept_the_generic_program_and_component_selector() {
+    {
+        let name = "external-relay";
         let fixture = Fixture::new();
         fixture.tool(name, "#!/bin/sh\nexit 99\n");
         fs::write(

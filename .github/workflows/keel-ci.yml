@@ -1,9 +1,11 @@
+# Copy to .github/workflows/keel-ci.yml in the standalone Keel repository.
 name: Keel CI
 
 on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read

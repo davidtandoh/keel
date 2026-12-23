@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+include!("support/fixture_disk.rs");
+
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 const LOCAL: &str =
     "schema_version: '2'\nrung: 1\nhosts:\n  local: {profile: laptop, connection: {kind: local}}\n";
@@ -234,6 +236,7 @@ fn doctor_rejects_oversized_deep_and_repetitive_yaml_promptly() {
 #[test]
 fn inspect_bounds_config_and_worktree_input() {
     let fixture = Fixture::new();
+    confine_disk_probes(&fixture.0.join("bin"));
     fs::create_dir(fixture.0.join("home/.codex")).unwrap();
     fixture.write("home/.codex/config.toml", vec![b'x'; 1_300_000]);
     fixture.mock(
@@ -262,6 +265,7 @@ esac
 #[test]
 fn inspect_rejects_symlinked_config_and_managed_workspaces() {
     let fixture = Fixture::new();
+    confine_disk_probes(&fixture.0.join("bin"));
     for path in ["home/.codex", "outside", "outside/worktrees"] {
         fs::create_dir(fixture.0.join(path)).unwrap();
     }
@@ -271,7 +275,9 @@ fn inspect_rejects_symlinked_config_and_managed_workspaces() {
         fixture.0.join("home/.codex/config.toml"),
     )
     .unwrap();
-    symlink("../outside", fixture.0.join("home/.no-mistakes")).unwrap();
+    symlink("../outside", fixture.0.join("home/.keel")).unwrap();
+    // Discovery skips a linked directory that no setting declares.
+    symlink("../outside", fixture.0.join("home/.linked-pool")).unwrap();
     let (_, value) = fixture.run(&["inspect", "--json"]);
     let audit = &value["hosts"][0]["data"];
     assert!(

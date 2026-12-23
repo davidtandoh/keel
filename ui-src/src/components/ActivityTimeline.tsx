@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { BrandMark } from "./BrandMark";
-import { InfoTip } from "./kit";
+import { InfoTip, StateGlyph, stateGlyph } from "./kit";
 import { workerKey, workerState, type Worker } from "../model";
 import { harnessName } from "../vocab";
 
@@ -16,12 +16,6 @@ const HARNESS_ORDER: Record<string, number> = {
   "cursor-cli": 3,
   kiro: 4,
   "kiro-cli": 4,
-};
-
-const STATUS_LABELS: Record<TimelineStatus, string> = {
-  working: "Working",
-  waiting: "Waiting",
-  idle: "Idle",
 };
 
 export function timelineStatus(worker: Worker): TimelineStatus {
@@ -144,17 +138,17 @@ export function ActivityTimeline({
         {workers.length > 0 && (
           <div className="tl-legend" aria-label="Activity summary">
             <span className="tl-leg-item">
-              <i className="tl-dot is-working" aria-hidden="true" />
+              <StateGlyph state="Working" decorative animate={false} />
               {counts.working} working
             </span>
             {counts.waiting > 0 && (
               <span className="tl-leg-item">
-                <i className="tl-dot is-waiting" aria-hidden="true" />
+                <StateGlyph state="Waiting" decorative animate={false} />
                 {counts.waiting} waiting
               </span>
             )}
             <span className="tl-leg-item">
-              <i className="tl-dot is-idle" aria-hidden="true" />
+              <StateGlyph state="Idle" decorative animate={false} />
               {counts.idle} idle
             </span>
           </div>
@@ -176,17 +170,19 @@ export function ActivityTimeline({
               <div className="tl-lane-bars">
                 {lane.workers.map((worker) => {
                   const status = timelineStatus(worker);
-                  const statusLabel = STATUS_LABELS[status];
+                  // The bar's colour is the coarse timeline category; the
+                  // word and glyph are the worker's own lifecycle state.
+                  const state = workerState(worker);
+                  const stateWord = stateGlyph(state).word;
                   const { x, width } = barExtent(worker, status);
                   const detail = [
-                    worker.summary || worker.current_action || statusLabel,
+                    worker.summary || worker.current_action || stateWord,
                     worker.branch,
                     worker.elapsed,
                   ]
                     .filter(Boolean)
                     .join(" · ");
-                  const metaLabel =
-                    worker.elapsed || worker.branch || statusLabel;
+                  const metaLabel = worker.elapsed || worker.branch;
                   return (
                     <button
                       key={workerKey(worker)}
@@ -196,8 +192,8 @@ export function ActivityTimeline({
                       aria-label={[
                         `Watch ${lane.harness} #${worker.pid}`,
                         lane.host,
-                        statusLabel,
-                        metaLabel !== statusLabel ? metaLabel : null,
+                        stateWord,
+                        metaLabel,
                       ]
                         .filter(Boolean)
                         .join(" · ")}
@@ -226,7 +222,11 @@ export function ActivityTimeline({
                           className={`tl-fill is-${status}`}
                         />
                       </svg>
-                      <span className="tl-bar-meta">{metaLabel}</span>
+                      <StateGlyph state={state} decorative />
+                      <span className="tl-bar-state">{stateWord}</span>
+                      {metaLabel && (
+                        <span className="tl-bar-meta">{metaLabel}</span>
+                      )}
                     </button>
                   );
                 })}

@@ -33,7 +33,7 @@ factories:
     max_concurrent_loops: 9
 ";
 
-const METRICS: &str = r#"printf 'hostname\tfixture\nos\tLinux\narch\tx86_64\nram_total_bytes\t16000000000\nram_used_bytes\t4000000000\nfree_disk_bytes\t100000000000\ncpu_cores\t8\nload_1m\t0\nactive_workers\t0\nswap_used_bytes\t%s\n' "${SWAP_BYTES:-0}""#;
+const METRICS: &str = r#"printf 'hostname\tfixture\nos\tLinux\narch\tx86_64\nram_total_bytes\t16000000000\nram_used_bytes\t4000000000\nfree_disk_bytes\t100000000000\ncpu_cores\t8\nload_1m\t0\nactive_workers\t0\npsi_some_avg10\t%s\nswap_used_bytes\t0\n' "${FIXTURE_PSI:-0}""#;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -62,8 +62,8 @@ for arg do last=$arg; done
 export REMOTE=1
 case "${REMOTE_HEALTH:-ok}" in
     offline) exit 1 ;;
-    yellow) export SWAP_BYTES=1073741825 ;;
-    red) export SWAP_BYTES=99999999999 ;;
+    yellow) export FIXTURE_PSI=10 ;;
+    red) export FIXTURE_PSI=25 ;;
 esac
 case "$last" in
     *ram_total_bytes*) exec sh -c ram_total_bytes ;;

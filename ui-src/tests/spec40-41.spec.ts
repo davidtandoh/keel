@@ -129,7 +129,7 @@ test("Spec 40 — all 8 worker lifecycle states, fail-closed unknown, and projec
   const workers = page.locator("#workers");
   await expect(workers).toBeVisible();
   await expect(
-    workers.getByText(/8 workers · 1 working · 1 needs you · 1 unknown/),
+    workers.getByText("1 needs you · 2 need a look · 3 working · 2 idle"),
   ).toBeVisible();
 
   const needsRow = workers.getByRole("row", { name: /Retry budget exceeded/ });
@@ -138,17 +138,19 @@ test("Spec 40 — all 8 worker lifecycle states, fail-closed unknown, and projec
 
   const unknownRow = workers.getByRole("row", { name: /Incomplete probe/ });
   await expect(unknownRow.getByText("Unknown")).toBeVisible();
-  await expect(unknownRow.locator(".pill.bad")).toBeVisible();
+  await expect(
+    unknownRow.locator(".worker-status .square-bad.bad"),
+  ).toBeVisible();
 
   const filterGroup = workers.getByRole("group", {
-    name: "Filter workers by lifecycle",
+    name: "Filter workers",
   });
   await filterGroup.getByRole("button", { name: "Needs you · 1" }).click();
-  await expect(workers.locator("tbody tr")).toHaveCount(1);
+  await expect(workers.locator("tbody tr.worker-row")).toHaveCount(1);
   await expect(workers.locator("tbody")).toContainText("Retry budget exceeded");
 
-  await filterGroup.getByRole("button", { name: "All states" }).click();
-  await expect(workers.locator("tbody tr")).toHaveCount(8);
+  await filterGroup.getByRole("button", { name: "All · 8" }).click();
+  await expect(workers.locator("tbody tr.worker-row")).toHaveCount(8);
 });
 
 test("Spec 40 & 41 — MCP proposal Approve/Dismiss and Method -> Experiments workflows", async ({
@@ -366,7 +368,7 @@ test("Spec 40 & 41 — MCP proposal Approve/Dismiss and Method -> Experiments wo
   // Overview Needs you count includes unlisted mcp_proposals (1 item + 2 extra = 3 waiting)
   await page.goto("/#/overview");
   const overview = page.locator("#overview");
-  await expect(overview.getByText("3 things need you")).toBeVisible();
+  await expect(overview.getByText("Needs you · 3")).toBeVisible();
   await expect(
     overview.getByRole("button", { name: /Needs you/ }),
   ).toContainText("3 waiting");

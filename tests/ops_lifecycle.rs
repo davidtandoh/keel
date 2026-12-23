@@ -15,7 +15,7 @@ hosts:
   local-host: {profile: station, connection: {kind: local}}
   build-host: {profile: linux-worker, connection: {kind: ssh, identity: relay.example.ts.net}}
 topology:
-  control_plane: {omnigent_host: local-host, exposure: tailscale-serve, omnigent_url: "https://console.example.org"}
+  control_plane: {host: local-host, label: Private console, adapter: private-cli, exposure: tailscale-serve, url: "https://console.example.org"}
 schedules:
   - id: audit
     host: all
@@ -24,6 +24,162 @@ schedules:
 knowledge:
   source_path: /home/example/knowledge
 "#;
+
+#[test]
+fn retro_schedule_uses_absolute_builtin_on_both_platforms() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "fleet.yaml",
+        &FLEET.replace("kind: inspect-clean", "kind: backpass"),
+    );
+    let output = fixture.run(&[
+        "schedule",
+        "render",
+        "--config",
+        "fleet.yaml",
+        "--output-dir",
+        "units",
+        "--apply",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    for path in [
+        "units/local-host/io.keel.audit.plist",
+        "units/build-host/io.keel.audit.service",
+    ] {
+        let unit = fs::read_to_string(fixture.0.join(path)).unwrap();
+        if path.ends_with(".service") {
+            assert!(unit.contains("/usr/local/bin/keel"));
+            assert!(!unit.contains("--config"));
+            assert!(!unit.contains(env!("CARGO_BIN_EXE_keel")));
+        } else {
+            assert!(unit.contains(env!("CARGO_BIN_EXE_keel")));
+            assert!(unit.contains("--config"));
+        }
+        assert!(unit.contains("retro") && unit.contains("digest"));
+        assert!(!unit.contains("keel-job-") && !unit.contains("/usr/bin/env"));
+    }
+    fixture.write(
+        "fleet.yaml",
+        &FLEET.replace("knowledge:", "  - id: unsupported\n    host: all\n    kind: fork-sync\n    cron: '0 2 * * *'\nknowledge:"),
+    );
+    let output = fixture.run(&[
+        "schedule",
+        "render",
+        "--config",
+        "fleet.yaml",
+        "--output-dir",
+        "unsupported",
+        "--apply",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unimplemented"));
+    let list = fixture.run(&["schedule", "list", "--config", "fleet.yaml", "--json"]);
+    assert!(list.status.success());
+    assert!(list.stderr.is_empty());
+    let rows: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == "unsupported" && row["status"] == "unimplemented")
+    );
+    let next = fixture.json(&["schedule", "next", "--config", "fleet.yaml", "--json"]);
+    assert_eq!(next["skipped"][0]["status"], "unimplemented");
+    assert!(
+        next["schedules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["id"] != "unsupported")
+    );
+    let validation = fixture.run(&["validate", "--config", "fleet.yaml", "--json"]);
+    assert!(validation.status.success());
+    assert!(validation.stderr.is_empty());
+    let validation: Value = serde_json::from_slice(&validation.stdout).unwrap();
+    assert_eq!(validation["warnings"].as_array().unwrap().len(), 1);
+    assert!(
+        fixture
+            .0
+            .join("unsupported/local-host/io.keel.audit.plist")
+            .exists()
+    );
+    assert!(
+        !fixture
+            .0
+            .join("unsupported/local-host/io.keel.unsupported.plist")
+            .exists()
+    );
+}
+
+#[test]
+fn notify_and_retro_schedules_render_together() {
+    let schema: Value = serde_json::from_str(include_str!("../schema/fleet-v2.json")).unwrap();
+    let kinds = schema["$defs"]["ScheduleKind"]["enum"].as_array().unwrap();
+    for kind in ["backpass", "retro", "notify-eval"] {
+        assert!(kinds.iter().any(|value| value == kind), "{kind}");
+    }
+
+    let fixture = Fixture::new();
+    fixture.write(
+        "fleet.yaml",
+        &FLEET.replace("kind: inspect-clean", "kind: retro").replace(
+            "knowledge:",
+            "  - id: notify\n    host: local-host\n    kind: notify-eval\n    cron: '*/5 * * * *'\nknowledge:",
+        ),
+    );
+    let plan = fixture.json(&["schedule", "render", "--config", "fleet.yaml", "--json"]);
+    assert_eq!(plan["warnings"].as_array().unwrap().len(), 0);
+    let unit = |name: &str| {
+        plan["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["path"] == name)
+            .and_then(|file| file["content"].as_str())
+            .unwrap()
+    };
+    assert!(
+        unit("local-host/io.keel.notify.plist")
+            .contains("<string>notify</string><string>eval</string><string>--config</string>")
+    );
+    assert!(
+        unit("local-host/io.keel.audit.plist")
+            .contains("<string>retro</string><string>digest</string>")
+    );
+    let list = fixture.json(&["schedule", "list", "--config", "fleet.yaml", "--json"]);
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["status"] == "implemented")
+    );
+}
+
+#[test]
+fn retro_schedule_preserves_stable_symlink_install() {
+    let fixture = Fixture::new();
+    let link = fixture.0.join("bin/keel");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_keel"), &link).unwrap();
+    for kind in ["retro", "inspect-clean", "watch-resources", "state-backup"] {
+        fixture.write(
+            "fleet.yaml",
+            &FLEET.replace("kind: inspect-clean", &format!("kind: {kind}")),
+        );
+        let output = Command::new(&link)
+            .current_dir(&fixture.0)
+            .env("HOME", &fixture.0)
+            .env_remove("CODEX_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .args(["schedule", "render", "--config", "fleet.yaml"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{kind}: {output:?}");
+        if kind == "retro" {
+            assert!(String::from_utf8_lossy(&output.stdout).contains(link.to_str().unwrap()));
+        }
+    }
+}
 
 struct Fixture(PathBuf);
 
@@ -51,10 +207,9 @@ impl Fixture {
         Command::new(env!("CARGO_BIN_EXE_keel"))
             .args(args)
             .current_dir(&self.0)
+            // Inherited variables such as Cargo's CARGO_HOME relocate caches to the host.
+            .env_clear()
             .env("HOME", &self.0)
-            .env_remove("CODEX_HOME")
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("CLAUDE_CONFIG_DIR")
             .env(
                 "PATH",
                 format!("{}:/usr/bin:/bin", self.0.join("bin").display()),
@@ -110,6 +265,81 @@ fn cleanup_previews_then_backs_up_and_prunes_only_dead_projects() {
     assert!(after.contains("# keep this comment"));
     assert!(after.contains("/active"));
     assert!(!after.contains("/dead"));
+}
+
+#[test]
+fn cleanup_follows_relocated_caches_and_marks_discovered_worktree_pools() {
+    let fixture = Fixture::new();
+    for (tool, body) in [
+        ("uname", "printf 'Darwin\\n'"),
+        ("npm", "exit 0"),
+        ("uv", "exit 0"),
+    ] {
+        let path = format!("bin/{tool}");
+        fixture.write(&path, &format!("#!/bin/sh\n{body}\n"));
+        fs::set_permissions(fixture.0.join(path), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    for worktree in [
+        ".tool/pools/a/one",
+        ".tool/pools/b/two",
+        ".single",
+        "visible/three",
+    ] {
+        let dir = fixture.0.join(worktree);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".git"), "gitdir: /missing/worktrees/x\n").unwrap();
+    }
+    for dir in [
+        "moved-npm/_cacache",
+        ".cache/uv",
+        "extra pool",
+        ".config/keel",
+    ] {
+        fs::create_dir_all(fixture.0.join(dir)).unwrap();
+    }
+    fixture.write(
+        ".config/keel/workspace.toml",
+        "managed_dirs = ['~/extra pool']\n",
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_keel"))
+        .args(["inspect", "--clean", "--json"])
+        .current_dir(&fixture.0)
+        .env_clear()
+        .env("HOME", &fixture.0)
+        .env("npm_config_cache", fixture.0.join("moved-npm"))
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", fixture.0.join("bin").display()),
+        )
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let paths = |kind: &str| -> Vec<String> {
+        let mut paths: Vec<_> = plan["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|action| action["kind"] == kind)
+            .map(|action| {
+                let path = PathBuf::from(action["path"].as_str().unwrap());
+                let rel = path.strip_prefix(&fixture.0).unwrap();
+                rel.to_str().unwrap().to_owned()
+            })
+            .collect();
+        paths.sort();
+        paths
+    };
+    assert_eq!(paths("clean_cache"), [".cache/uv", "moved-npm/_cacache"]);
+    assert_eq!(
+        paths("add_spotlight_marker"),
+        [
+            ".cache/uv/.metadata_never_index",
+            ".tool/pools/.metadata_never_index",
+            "extra pool/.metadata_never_index",
+            "moved-npm/.metadata_never_index",
+        ]
+    );
 }
 
 #[test]
@@ -184,7 +414,7 @@ fn yield_card_counts_receipts_and_escapes_html_evidence() {
         ),
         (
             "upgrade",
-            r#"{"component":"firstmate","target_sha":"abc","mode":"apply","status":"upgraded","hosts":[]}"#,
+            r#"{"component":"console","target_sha":"abc","mode":"apply","status":"upgraded","hosts":[]}"#,
         ),
         (
             "backpass",
@@ -224,7 +454,7 @@ fn public_export_projects_typed_settings_and_blocks_leaks() {
         "fleet.yaml",
         &FLEET.replace(
             "profile: station",
-            "profile: station, tracing_endpoint: 'http://internal-trace.example:4318', firstmate_checkout: '/srv/internal-checkout'",
+            "profile: station, tracing_endpoint: 'http://internal-trace.example:4318', coordinator_checkout: '/srv/internal-checkout'",
         ),
     );
     let output = fixture.run(&query);
@@ -236,7 +466,8 @@ fn public_export_projects_typed_settings_and_blocks_leaks() {
     assert!(!yaml.contains("internal-trace.example"));
     assert!(!yaml.contains("internal-checkout"));
     assert!(!yaml.contains("console.example.org"));
-    assert!(!yaml.contains("omnigent_url"));
+    assert!(!yaml.contains("Private console"));
+    assert!(!yaml.contains("private-cli"));
     for value in [
         "x.example.ts.net",
         "acct@example.invalid",

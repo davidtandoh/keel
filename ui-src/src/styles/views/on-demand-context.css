@@ -1,0 +1,74 @@
+/* Spec 53 on-demand context & context efficiency summary. Uses verified theme tokens only. */
+.view-projects {
+  grid-template-rows: minmax(12rem, 1fr) minmax(0, auto) minmax(0, auto) minmax(
+      0,
+      auto
+    );
+}
+.odc-panel {
+  max-height: 45vh;
+}
+.odc-body {
+  display: grid;
+  gap: 0.75rem;
+  min-height: 0;
+  overflow: auto;
+  padding: 0.65rem 0.85rem 0.85rem;
+}
+.odc-body h3 {
+  margin-bottom: 0.3rem;
+  font: 500 var(--text-sm) / 1.3 var(--sans);
+}
+.odc-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.5rem;
+}
+.odc-refresh {
+  margin-inline-start: auto;
+}
+.odc-alert {
+  padding: 0.35rem 0.55rem;
+  border-left: 3px solid var(--status-bad);
+  background: var(--bad-tint);
+  color: var(--ink);
+}
+.odc-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: 0.6rem;
+}
+.odc-card {
+  display: grid;
+  gap: 0.25rem;
+  padding: var(--card-pad);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-control);
+  background: var(--card);
+  color: var(--ink);
+  font: 400 var(--text-xs) / 1.45 var(--sans);
+}
+.odc-card-value {
+  font: 500 var(--text-sm) / 1.3 var(--mono);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.odc-mono {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+.odc-list {
+  margin: 0;
+  padding-left: 1.1rem;
+  font: 400 var(--text-xs) / 1.45 var(--sans);
+  color: var(--ink-muted);
+}
+@media (max-width: 640px) {
+  .odc-panel {
+    max-height: none;
+  }
+  .odc-grid {
+    grid-template-columns: 1fr;
+  }
+}

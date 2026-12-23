@@ -49,6 +49,13 @@ pub fn collect(state: &Path, config: Option<&Path>) -> Result<Report> {
     let workspace_milestones = workspace.join(".keel/milestones");
     let mut bytes_left = MAX_LEDGER_SCAN_BYTES;
     loop_engine::observe_slo(&home_milestones, &mut bytes_left, &mut evaluator)?;
+    // `jobs::state_dir` ignores the overrides, while milestones follow them.
+    if let Ok(relocated) = keel::state_dir::resolve(None).map(|dir| dir.join("milestones"))
+        && relocated != home_milestones
+        && keel::state_dir::overridden()
+    {
+        loop_engine::observe_slo(&relocated, &mut bytes_left, &mut evaluator)?;
+    }
     if workspace_milestones != home_milestones {
         loop_engine::observe_slo(&workspace_milestones, &mut bytes_left, &mut evaluator)?;
     }

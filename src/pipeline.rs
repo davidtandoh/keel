@@ -106,7 +106,11 @@ pub enum Gate {
         #[schemars(range(min = 1, max = 3600))]
         timeout_secs: u64,
     },
-    NoMistakes {
+    // `keel schema` still publishes the earlier type names, so the generated
+    // schema file stays in sync until it can be regenerated. Both names parse.
+    #[serde(alias = "no_mistakes")]
+    #[schemars(rename = "no_mistakes")]
+    Validation {
         #[serde(default)]
         open_pr: bool,
         #[serde(default)]
@@ -115,7 +119,9 @@ pub enum Gate {
         #[schemars(range(min = 1, max = 3600))]
         timeout_secs: u64,
     },
-    Lavish {
+    #[serde(alias = "lavish")]
+    #[schemars(rename = "lavish")]
+    ArtifactReview {
         #[serde(default)]
         publish_html: bool,
         #[serde(default = "require_signoff")]
@@ -123,6 +129,12 @@ pub enum Gate {
     },
     HumanApproval {
         artifact: Option<PathBuf>,
+    },
+    // Run the factory's verify command, or one detected from the repository.
+    #[schemars(skip)]
+    ProjectVerify {
+        #[serde(default = "default_timeout")]
+        timeout_secs: u64,
     },
 }
 
@@ -143,13 +155,18 @@ impl Mechanism {
     pub const fn name(self) -> &'static str {
         match self {
             Self::KeelNative => "keel-native",
-            Self::KunchenAxi => "kunchen-axi",
+            Self::KunchenAxi => "review-gate",
             Self::AwsAidlc => "aws-aidlc",
             Self::AnthropicHarness => "anthropic-harness",
             Self::GoogleSpec => "google-spec",
-            Self::Poteto => "poteto",
+            Self::Poteto => "standard",
             Self::Custom => "custom",
         }
+    }
+
+    /// Match the preset name or the fleet config's `ai_dlc.mechanism` value.
+    pub fn matches(self, name: &str) -> bool {
+        self.name() == name || serde_json::to_value(self).is_ok_and(|value| value == name)
     }
 
     fn yaml(self) -> Option<&'static str> {
@@ -158,18 +175,18 @@ impl Mechanism {
                 r#"
 name: keel-native
 stages:
-  - {id: build, pattern: builder_verifier, gate: {type: command, run: [cargo, test, --locked]}}
-  - {id: milestone-pr, pattern: verbatim_handoff, gate: {type: no_mistakes, open_pr: true}}
+  - {id: build, pattern: builder_verifier, gate: {type: project_verify}}
+  - {id: milestone-pr, pattern: verbatim_handoff, gate: {type: validation, open_pr: true}}
 "#
             }
             Self::KunchenAxi => {
                 r#"
-name: kunchen-axi
+name: review-gate
 stages:
   - {id: spec, pattern: model_council, gate: {type: human_approval, artifact: spec.md}}
-  - {id: build, pattern: parallel_lanes, gate: {type: command, run: [cargo, test, --locked]}}
-  - {id: review-board, pattern: specialist_reviewers, gate: {type: lavish, publish_html: true}}
-  - {id: ship, pattern: builder_verifier, gate: {type: no_mistakes, open_pr: true}}
+  - {id: build, pattern: parallel_lanes, gate: {type: project_verify}}
+  - {id: review-board, pattern: specialist_reviewers, gate: {type: artifact_review, publish_html: true}}
+  - {id: ship, pattern: builder_verifier, gate: {type: validation, open_pr: true}}
 "#
             }
             Self::AwsAidlc => {
@@ -177,8 +194,8 @@ stages:
 name: aws-aidlc
 stages:
   - {id: inception, pattern: model_council, gate: {type: human_approval, artifact: spec.md}}
-  - {id: construction, pattern: builder_verifier, gate: {type: command, run: [cargo, test, --locked]}}
-  - {id: operations, pattern: specialist_reviewers, gate: {type: no_mistakes}}
+  - {id: construction, pattern: builder_verifier, gate: {type: project_verify}}
+  - {id: operations, pattern: specialist_reviewers, gate: {type: validation}}
 "#
             }
             Self::AnthropicHarness => {
@@ -186,7 +203,7 @@ stages:
 name: anthropic-harness
 stages:
   - {id: initializer, pattern: verbatim_handoff, gate: {type: human_approval, artifact: FEATURES.md}}
-  - {id: incremental-build, pattern: builder_verifier, gate: {type: command, run: [cargo, test, --locked]}}
+  - {id: incremental-build, pattern: builder_verifier, gate: {type: project_verify}}
 "#
             }
             Self::GoogleSpec => {
@@ -195,15 +212,15 @@ name: google-spec
 stages:
   - {id: design, pattern: model_council, gate: {type: human_approval, artifact: design.md}}
   - {id: tasks, pattern: verbatim_handoff, gate: {type: human_approval, artifact: tasks.md}}
-  - {id: review, pattern: specialist_reviewers, gate: {type: no_mistakes, open_pr: true}}
+  - {id: review, pattern: specialist_reviewers, gate: {type: validation, open_pr: true}}
 "#
             }
             Self::Poteto => {
                 r#"
-name: poteto
+name: standard
 stages:
-  - {id: build, pattern: builder_verifier, gate: {type: command, run: [cargo, check, --locked]}}
-  - {id: test, pattern: verbatim_handoff, gate: {type: command, run: [cargo, test, --locked]}}
+  - {id: build, pattern: builder_verifier, gate: {type: project_verify}}
+  - {id: test, pattern: verbatim_handoff, gate: {type: project_verify}}
 "#
             }
             Self::Custom => return None,
@@ -255,7 +272,7 @@ impl StagePipeline {
             Self::parse(yaml)?
         };
         ensure!(
-            mechanism == Mechanism::Custom || pipeline.name == mechanism.name(),
+            mechanism == Mechanism::Custom || mechanism.matches(&pipeline.name),
             "pipeline name must match the requested mechanism"
         );
         Ok(pipeline)
@@ -708,14 +725,17 @@ impl Gate {
                 ensure!(schema::valid_argv(run), "invalid gate command");
                 ensure!((1..=3600).contains(timeout_secs), "invalid gate timeout");
             }
-            Self::NoMistakes { timeout_secs, .. } => {
+            Self::Validation { timeout_secs, .. } | Self::ProjectVerify { timeout_secs } => {
                 ensure!((1..=3600).contains(timeout_secs), "invalid gate timeout");
             }
-            Self::Lavish {
+            Self::ArtifactReview {
                 require_owner_signoff,
                 ..
             } => {
-                ensure!(*require_owner_signoff, "lavish requires owner signoff");
+                ensure!(
+                    *require_owner_signoff,
+                    "artifact_review requires owner signoff"
+                );
             }
             Self::HumanApproval { artifact } => {
                 ensure!(
@@ -728,14 +748,18 @@ impl Gate {
     }
 
     fn requires_human(&self) -> bool {
-        matches!(self, Self::HumanApproval { .. } | Self::Lavish { .. })
+        matches!(
+            self,
+            Self::HumanApproval { .. } | Self::ArtifactReview { .. }
+        )
     }
 
     fn name(&self) -> &'static str {
         match self {
             Self::Command { .. } => "command",
-            Self::NoMistakes { .. } => "no_mistakes",
-            Self::Lavish { .. } => "lavish",
+            Self::ProjectVerify { .. } => "project_verify",
+            Self::Validation { .. } => "validation",
+            Self::ArtifactReview { .. } => "artifact_review",
             Self::HumanApproval { .. } => "human_approval",
         }
     }
@@ -767,10 +791,12 @@ pub struct GateContext<'a> {
     pub repo: &'a Path,
     /// Operator-installed adapter to the local validation CLI. It must honor the
     /// publication mode and emit {passed, pr_url, merged} as JSON on stdout.
-    pub no_mistakes: Option<&'a [String]>,
-    /// Operator-installed publisher to the configured Lavish board.
-    pub lavish_publish: Option<&'a [String]>,
-    pub lavish_artifact: Option<&'a Path>,
+    pub validation: Option<&'a [String]>,
+    /// Operator-installed publisher to the configured review surface.
+    pub artifact_publish: Option<&'a [String]>,
+    pub review_artifact: Option<&'a Path>,
+    /// The factory's effective verify command. `None` asks for detection.
+    pub verify_cmd: Option<&'a str>,
 }
 
 pub trait GateAdapter {
@@ -798,9 +824,23 @@ impl GateAdapter for Gate {
             pr_url: None,
             merge_authority: None,
         };
+        let detected;
         let (argv, extra, timeout) = match self {
             Self::Command { run, timeout_secs } => (run.as_slice(), Vec::new(), *timeout_secs),
-            Self::NoMistakes {
+            Self::ProjectVerify { timeout_secs } => {
+                detected = match context.verify_cmd {
+                    Some(command) => ["sh", "-c", command].map(str::to_owned).to_vec(),
+                    None => match detect_project_verify(context.repo) {
+                        Ok(command) => command,
+                        Err(reason) => {
+                            receipt.reason = reason;
+                            return Ok(receipt);
+                        }
+                    },
+                };
+                (detected.as_slice(), Vec::new(), *timeout_secs)
+            }
+            Self::Validation {
                 open_pr,
                 merge_authority,
                 timeout_secs,
@@ -811,7 +851,7 @@ impl GateAdapter for Gate {
                 } else {
                     "--validate-only"
                 };
-                let Some(command) = context.no_mistakes else {
+                let Some(command) = context.validation else {
                     receipt.reason = "validation_adapter_unconfigured";
                     return Ok(receipt);
                 };
@@ -821,12 +861,13 @@ impl GateAdapter for Gate {
                     *timeout_secs,
                 )
             }
-            Self::Lavish {
+            Self::ArtifactReview {
                 publish_html: true, ..
             } => {
-                let Some((command, artifact)) = context.lavish_publish.zip(context.lavish_artifact)
+                let Some((command, artifact)) =
+                    context.artifact_publish.zip(context.review_artifact)
                 else {
-                    receipt.reason = "lavish_publisher_or_artifact_unconfigured";
+                    receipt.reason = "review_publisher_or_artifact_unconfigured";
                     return Ok(receipt);
                 };
                 ensure!(safe_artifact(artifact), "invalid review artifact");
@@ -840,7 +881,7 @@ impl GateAdapter for Gate {
                     default_timeout(),
                 )
             }
-            Self::Lavish { .. } | Self::HumanApproval { .. } => {
+            Self::ArtifactReview { .. } | Self::HumanApproval { .. } => {
                 receipt.outcome = GateOutcome::AwaitingHuman;
                 receipt.reason = "owner_approval_required";
                 return Ok(receipt);
@@ -850,7 +891,7 @@ impl GateAdapter for Gate {
         let (bin, args) = argv.split_first().context("missing gate executable")?;
         let mut command = Command::new(bin);
         command.args(args).args(extra).current_dir(context.repo);
-        let structured = matches!(self, Self::NoMistakes { .. });
+        let structured = matches!(self, Self::Validation { .. });
         let (status, bytes) = match capture(command, timeout, structured) {
             Ok(output) => output,
             Err(reason) => {
@@ -864,8 +905,8 @@ impl GateAdapter for Gate {
             return Ok(receipt);
         }
         match self {
-            Self::NoMistakes { open_pr, .. } => receipt.read_validation(&bytes, *open_pr),
-            Self::Lavish { .. } => {
+            Self::Validation { open_pr, .. } => receipt.read_validation(&bytes, *open_pr),
+            Self::ArtifactReview { .. } => {
                 receipt.outcome = GateOutcome::AwaitingHuman;
                 receipt.reason = "owner_approval_required";
             }
@@ -875,6 +916,83 @@ impl GateAdapter for Gate {
             }
         }
         Ok(receipt)
+    }
+}
+
+/// Find the repository's own verification command from its root files.
+///
+/// A Make target is an explicit project entry point, so it wins. Several
+/// language manifests without one are ambiguous: running a single suite would
+/// pass the gate with the rest untested. Both failures ask for a `verify_cmd`.
+pub fn detect_project_verify(repo: &Path) -> Result<Vec<String>, &'static str> {
+    const MAX_MANIFEST: usize = 256 * 1024;
+    let present = |name: &str| {
+        managed_fs::regular_file(&repo.join(name))
+            .ok()
+            .flatten()
+            .is_some()
+    };
+    let read = |name: &str| {
+        present(name)
+            .then(|| managed_fs::read_prefix(&repo.join(name), MAX_MANIFEST).ok())
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+    };
+    let argv = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect();
+
+    if let Some(makefile) = ["GNUmakefile", "makefile", "Makefile"]
+        .into_iter()
+        .find_map(read)
+        && let Some(target) = ["verify", "check", "test"].into_iter().find(|target| {
+            makefile.lines().any(|line| {
+                line.strip_prefix(target)
+                    .and_then(|rest| rest.trim_start().strip_prefix(':'))
+                    .is_some_and(|rest| !rest.starts_with('='))
+            })
+        })
+    {
+        return Ok(argv(&["make", target]));
+    }
+
+    let mut found: Vec<Vec<String>> = Vec::new();
+    if present("Cargo.toml") {
+        found.push(if present("Cargo.lock") {
+            argv(&["cargo", "test", "--locked"])
+        } else {
+            argv(&["cargo", "test"])
+        });
+    }
+    let test_script = read("package.json")
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|package| package["scripts"]["test"].as_str().map(str::to_owned))
+        // `npm init` writes a placeholder that always fails.
+        .is_some_and(|script| !script.trim().is_empty() && !script.contains("no test specified"));
+    if test_script {
+        let manager = [
+            ("pnpm-lock.yaml", "pnpm"),
+            ("yarn.lock", "yarn"),
+            ("bun.lock", "bun"),
+            ("bun.lockb", "bun"),
+        ]
+        .into_iter()
+        .find_map(|(lock, manager)| present(lock).then_some(manager))
+        .unwrap_or("npm");
+        found.push(argv(&[manager, "run", "test"]));
+    }
+    if present("pyproject.toml") {
+        found.push(if present("uv.lock") {
+            argv(&["uv", "run", "--locked", "pytest"])
+        } else {
+            argv(&["python3", "-m", "pytest"])
+        });
+    }
+    if present("go.mod") {
+        found.push(argv(&["go", "test", "./..."]));
+    }
+    match (found.pop(), found.is_empty()) {
+        (Some(command), true) => Ok(command),
+        (Some(_), false) => Err("project_verify_ambiguous_configure_verify_cmd"),
+        (None, _) => Err("project_verify_unconfigured_configure_verify_cmd"),
     }
 }
 

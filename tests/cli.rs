@@ -23,6 +23,8 @@ mod fixture {
     use super::*;
     use serde_json::Value;
 
+    include!("support/fixture_disk.rs");
+
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
     struct Fixture(PathBuf);
@@ -49,6 +51,8 @@ mod fixture {
         fn probe(&self, args: &[&str]) -> (bool, Value) {
             let output = Command::new(env!("CARGO_BIN_EXE_keel"))
                 .args(args)
+                // Inherited variables such as Cargo's CARGO_HOME relocate caches to the host.
+                .env_clear()
                 .env("HOME", self.0.join("local"))
                 .env("KEEL_TEST_REMOTE_HOME", self.0.join("remote"))
                 .env(
@@ -91,6 +95,7 @@ mod fixture {
     #[test]
     fn configured_status_and_inspect_reach_ssh_host_without_writes() {
         let fixture = Fixture::new();
+        confine_disk_probes(&fixture.0.join("bin"));
         fixture.write(
             "fleet.yaml",
             r#"

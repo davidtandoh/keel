@@ -131,13 +131,13 @@ fn method_sync_dry_run_and_apply_preserves_user_notes_and_credentials() {
     );
 
     let claude = fixture.read("home/.claude/CLAUDE.md");
-    assert!(claude.starts_with("before\r\n\r\n<!-- agent-kit:claude-global:begin -->"));
-    assert!(claude.ends_with("<!-- agent-kit:claude-global:end -->\r\n\r\nafter"));
+    assert!(claude.starts_with("before\r\n\r\n<!-- keel:method:claude-global:begin -->"));
+    assert!(claude.ends_with("<!-- keel:method:claude-global:end -->\r\n\r\nafter"));
     assert!(claude.contains("# Shared core"));
     assert!(!claude.contains("old Claude"));
     let codex = fixture.read("home/.codex/AGENTS.md");
-    assert!(codex.starts_with("start\n<!-- agent-kit:codex-global:begin -->"));
-    assert!(codex.ends_with("<!-- agent-kit:codex-global:end -->\nend\n\n"));
+    assert!(codex.starts_with("start\n<!-- keel:method:codex-global:begin -->"));
+    assert!(codex.ends_with("<!-- keel:method:codex-global:end -->\nend\n\n"));
     assert!(codex.contains("# Shared core"));
     assert!(codex.contains("Rust rule"));
     assert!(
@@ -188,6 +188,23 @@ fn method_sync_dry_run_and_apply_preserves_user_notes_and_credentials() {
         "symlink",
     );
     assert!(!fixture.0.join("new").exists());
+}
+
+#[test]
+fn method_sync_replaces_neutral_blocks_and_rejects_mixed_markers() {
+    let fixture = Fixture::new();
+    let neutral = CODEX.replace("agent-kit:", "keel:method:");
+    fixture.write("home/.codex/AGENTS.md", &neutral);
+    fixture.sync(&["--harness", "codex", "--apply"]);
+    let codex = fixture.read("home/.codex/AGENTS.md");
+    assert_eq!(codex.matches("codex-global:begin").count(), 1);
+    assert!(!codex.contains("old Codex"));
+
+    fixture.write("home/.codex/AGENTS.md", &format!("{neutral}{CODEX}"));
+    fixture.reject(
+        &["--harness", "codex", "--apply"],
+        "malformed managed block",
+    );
 }
 
 #[test]

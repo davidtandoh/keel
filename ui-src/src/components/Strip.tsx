@@ -1,18 +1,17 @@
 // The v6 navigation shell: a tinted monochrome sidebar rail and a whisper
 // 42px top bar. Counts and alert dots appear only when something is active.
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { plural } from "../format";
-import { serverMode, workerState } from "../model";
+import { serverMode, workerKey, workerState } from "../model";
 import {
+  controlPlaneLabel,
   dispatchState,
-  extraDecisionMcpProposals,
   priorities,
   providers,
   tracingState,
 } from "../console/model";
 import {
   ciStates,
-  decisionItems,
   jobLive,
   modeView,
   openCi,
@@ -22,7 +21,13 @@ import {
   openProvider,
   openTriage,
   governorTones,
+  workerDecision,
 } from "../console/inspectors";
+import {
+  fleetSnapshot,
+  needsYouLabel,
+  needsYouQueue,
+} from "../console/headline";
 import {
   RAIL_SECTIONS,
   useConsole,
@@ -31,8 +36,13 @@ import {
   type ViewId,
 } from "../console/store";
 import { scopedWorkers } from "../views/Workers";
+import { THEME_MODES, type ThemeMode } from "../lib/theme";
 import { BrandMark } from "./BrandMark";
 import { DomainIcon } from "./icons";
+import { NotificationBadge, type NotificationsPayload } from "./Notifications";
+
+/** Revealed rail items drop their animation class after this (CSS: 160 ms). */
+const REVEAL_CLEAR_MS = 400;
 
 /** The network checks that make the rail show a red dot when they fail. */
 const CORE_NETWORK_KEYS = [
@@ -173,6 +183,7 @@ interface Badge {
   text: string;
   tone: "" | "warn" | "bad";
   label: string;
+  title?: string;
 }
 interface Dot {
   tone: "warn" | "bad";
@@ -187,7 +198,10 @@ function NavItem({
   badge,
   dot,
   onClick,
+  reveal,
 }: {
+  /** Revealed by "Show all views": fades and slides in once (P2-8). */
+  reveal?: boolean;
   icon: IconName;
   label: string;
   active?: boolean;
@@ -199,7 +213,7 @@ function NavItem({
   return (
     <button
       type="button"
-      className="rail-item"
+      className={reveal ? "rail-item is-revealed" : "rail-item"}
       aria-current={active ? "page" : undefined}
       title={title}
       onClick={onClick}
@@ -210,7 +224,7 @@ function NavItem({
         <span
           className={`rail-count ${badge.tone}`}
           aria-label={badge.label}
-          title={badge.label}
+          title={badge.title ?? badge.label}
         >
           {badge.text}
         </span>
@@ -275,14 +289,26 @@ export function SidebarRail({
   onClose: () => void;
 }) {
   const c = useConsole();
-  const origin = c.e.shell?.topology?.control_plane?.omnigent_url;
+  const plane = c.e.shell?.topology?.control_plane;
+  const origin = plane?.url;
   const meta = c.e.shell?.meta;
-  const decisions = decisionItems(c);
-  const extraMcp = extraDecisionMcpProposals(c.e.decisions, decisions);
-  const urgent = decisions.filter((d) => d.severity === "urgent").length;
-  const warnings = decisions.filter((d) => d.severity === "warning").length;
-  const waiting = urgent + warnings + extraMcp.length;
-  const active = scopedWorkers(c).filter((worker) => {
+  // The badge and the footer headline share one factory-scoped snapshot.
+  const { headline, waiting, urgent } = fleetSnapshot(c);
+  const scoped = scopedWorkers(c);
+  const queue = needsYouQueue(c);
+  const workersNeedingYou = scoped.filter(
+    (worker) =>
+      workerState(worker) === "Needs you" ||
+      Boolean(
+        workerDecision(
+          queue.items,
+          worker,
+          c.leases?.[workerKey(worker)]?.milestone,
+          c.e.loops,
+        ),
+      ),
+  ).length;
+  const active = scoped.filter((worker) => {
     const s = workerState(worker);
     return s !== "Idle" && s !== "Stopped" && s !== "Unknown";
   }).length;
@@ -303,19 +329,24 @@ export function SidebarRail({
       badge: active
         ? {
             text: String(active),
-            tone: "",
-            label: `${active} active workers`,
+            tone: workersNeedingYou > 0 ? "warn" : "",
+            label:
+              workersNeedingYou > 0
+                ? `${active} active workers · ${workersNeedingYou} need you`
+                : `${active} active workers`,
           }
         : null,
     },
     decisions: {
+      // Needs you stays amber across Studio; urgent count remains in title.
       badge: waiting
         ? {
             text: String(waiting),
             tone: "warn",
-            label: urgent
-              ? `${waiting} waiting on you, ${urgent} urgent`
-              : `${waiting} waiting on you`,
+            label: needsYouLabel(waiting),
+            title: urgent
+              ? `${needsYouLabel(waiting)} · ${urgent} urgent`
+              : undefined,
           }
         : null,
     },
@@ -324,6 +355,21 @@ export function SidebarRail({
   };
   const expanded = Boolean(c.expanded);
   const visible = visibleViews(expanded, c.view, waiting ? ["decisions"] : []);
+  const core = visibleViews(false, c.view, waiting ? ["decisions"] : []);
+  // Reveal motion plays once, on the collapsed → expanded transition only;
+  // navigating while expanded never replays it.
+  const [wasExpanded, setWasExpanded] = useState(expanded);
+  const [revealing, setRevealing] = useState<readonly ViewId[]>([]);
+  if (wasExpanded !== expanded) {
+    setWasExpanded(expanded);
+    setRevealing(expanded ? visible.filter((id) => !core.includes(id)) : []);
+  }
+  useEffect(() => {
+    if (!revealing.length) return;
+    const timer = window.setTimeout(() => setRevealing([]), REVEAL_CLEAR_MS);
+    return () => window.clearTimeout(timer);
+  }, [revealing]);
+  const revealed = (id: ViewId) => revealing.includes(id);
   const hidden = VIEWS.length - visible.length;
   const signals = c.signals ?? [];
   const suggested = !expanded && signals.length > 0;
@@ -360,6 +406,7 @@ export function SidebarRail({
           index < 9 ? `${VIEWS[index][1]} (${index + 1})` : VIEWS[index][1]
         }
         onClick={() => go(id)}
+        reveal={revealed(id)}
         {...extra}
       />
     );
@@ -394,8 +441,12 @@ export function SidebarRail({
                 target="_blank"
                 rel="noopener noreferrer"
               >
-                <BrandMark id="omnigent" size={14} className="inline-icon" />
-                Omnigent <span aria-hidden="true">↗</span>
+                <BrandMark
+                  id="control-plane"
+                  size={14}
+                  className="inline-icon"
+                />
+                {controlPlaneLabel(plane)} <span aria-hidden="true">↗</span>
               </a>
             )}
           {meta && (
@@ -432,7 +483,14 @@ export function SidebarRail({
                 className="rail-group"
                 aria-labelledby={`rail-g-${section.id}`}
               >
-                <h2 id={`rail-g-${section.id}`} className="rail-label">
+                <h2
+                  id={`rail-g-${section.id}`}
+                  className={
+                    ids.every(revealed)
+                      ? "rail-label is-revealed"
+                      : "rail-label"
+                  }
+                >
                   {section.label}
                 </h2>
                 <nav className="rail-nav" aria-label={section.label}>
@@ -473,11 +531,8 @@ export function SidebarRail({
               )}
             </button>
           )}
-        </div>
-
-        <div className="rail-foot">
           {(ciRed || running > 0 || recs.length > 0) && (
-            <nav className="rail-nav" aria-label="Attention">
+            <nav className="rail-nav rail-attention" aria-label="Attention">
               {ciRed && (
                 <NavItem
                   icon="ci"
@@ -504,10 +559,11 @@ export function SidebarRail({
                 <div
                   className="rail-advisor"
                   role="group"
-                  aria-label="Advisor findings"
+                  aria-label="Advice, not blocking"
+                  title="Suggestions from the advisor. They never block work and are not counted in Needs you."
                 >
                   <Icon name="advisor" />
-                  <span className="rail-text">Advisor</span>
+                  <span className="rail-text">Advice</span>
                   {(["high", "medium", "low"] as const).map((priority) => {
                     const count = recs.filter(
                       (rec) => rec.priority === priority,
@@ -519,8 +575,8 @@ export function SidebarRail({
                         key={priority}
                         type="button"
                         className={`rail-chip ${tone}`}
-                        title={`${plural(count, "finding")} at ${priority} priority`}
-                        aria-label={`${plural(count, "finding")} at ${priority} priority`}
+                        title={`${plural(count, "suggestion")} at ${priority} priority`}
+                        aria-label={`${plural(count, "suggestion")} at ${priority} priority`}
                         onClick={act(() => openTriage(c, priority))}
                       >
                         {priority === "medium" ? "Med" : label} {count}
@@ -531,17 +587,21 @@ export function SidebarRail({
               )}
             </nav>
           )}
+        </div>
+
+        {/* The footer holds only Health, so evidence that arrives when the
+            rail expands (Advisor, CI) never changes its height. */}
+        <div className="rail-foot">
           <details className="rail-system">
             <summary>
               <Icon name="system" />
               <span className="rail-text">Health</span>
-              {governor && (
-                <span
-                  className={`rail-state ${governorTones[governor.state] ?? ""}`}
-                >
-                  {governor.state}
-                </span>
-              )}
+              <span
+                className={`rail-state ${headline.tone}`}
+                title={headline.title}
+              >
+                {headline.short}
+              </span>
             </summary>
             <div className="rail-system-body">
               <button
@@ -630,29 +690,44 @@ export function StopBanner() {
         : "new dispatch blocked"),
     control.revoke_l3 === true && "Autonomous actions revoked",
   ].filter(Boolean);
+  if (c.e.governor?.stopped && !dispatch.paused)
+    flags.unshift("new dispatch blocked");
   if (!flags.length) return null;
   return (
     <div className="stop-alert" role="alert">
       <DomainIcon name="stop" className="inline-icon" />
       Stop active: {flags.join(" / ")}
+      {control.reason && ` · ${control.reason}`}
+      {control.updated_utc && ` · ${control.updated_utc}`}
+      {(dispatch.paused || c.e.governor?.stopped) && (
+        <>
+          {" "}
+          · <code>keel stop --clear</code>
+        </>
+      )}
     </div>
   );
 }
 
 export function TopBar({
-  onTheme,
+  themeMode = "system",
+  onThemeMode,
   onToggleRail,
   railOpen,
   busy,
+  notifications,
 }: {
-  onTheme: () => void;
+  themeMode?: ThemeMode;
+  onThemeMode: (mode: ThemeMode) => void;
   onToggleRail: () => void;
   railOpen: boolean;
   busy: boolean;
+  notifications?: NotificationsPayload | null;
 }) {
   const c = useConsole();
   const label = VIEWS.find(([id]) => id === c.view)?.[1] ?? "";
   const mode = serverMode(c.e.session);
+  const demo = c.e.shell?.meta?.demo === true;
   return (
     <header className="topbar">
       <div className="topbar-left">
@@ -682,25 +757,33 @@ export function TopBar({
           <span className="crumb-root">Keel /</span>
           <b aria-current="page">{label}</b>
         </nav>
-        <span
-          className={`topbar-live ${c.connected ? "" : "is-snapshot"}`}
-          role="status"
-          title={
-            c.unavailable
-              ? `${c.unavailable} data sources unavailable · check configuration`
-              : "Single-origin operator console"
-          }
-        >
-          <i className={`live-dot ${c.connected ? "good" : ""}`} />
-          <span className="topbar-live-text">
-            {c.connected ? "Live" : "Snapshot"}
-            {c.unavailable ? ` · ${c.unavailable} unavailable` : ""}
+        {demo ? (
+          <span
+            className="topbar-live topbar-demo"
+            role="status"
+            title="Deterministic simulated fixture data (--demo). Not live fleet evidence."
+          >
+            <i className="live-dot warn" />
+            <span className="topbar-live-text">Demo · Simulated data</span>
           </span>
-        </span>
-        <span
-          className={`pill mode-pill topbar-mode ${mode.tone}`}
-          title={mode.detail}
-        >
+        ) : (
+          <span
+            className={`topbar-live ${c.connected ? "" : "is-snapshot"}`}
+            role="status"
+            title={
+              c.unavailable
+                ? `${c.unavailable} data sources unavailable · check configuration`
+                : "Single-origin operator console"
+            }
+          >
+            <i className={`live-dot ${c.connected ? "good" : ""}`} />
+            <span className="topbar-live-text">
+              {c.connected ? "Live" : "Snapshot"}
+              {c.unavailable ? ` · ${c.unavailable} unavailable` : ""}
+            </span>
+          </span>
+        )}
+        <span className="hint topbar-mode" title={mode.detail}>
           {mode.label}
         </span>
       </div>
@@ -739,17 +822,31 @@ export function TopBar({
           onClick={() => c.refresh(true)}
         >
           <DomainIcon name="sync" />
-          Refresh
+          <span className="tbtn-label">Refresh</span>
         </button>
-        <button
-          type="button"
-          className="tbtn"
-          aria-label="Toggle theme"
-          title="Switch between dark and light"
-          onClick={onTheme}
+        <NotificationBadge data={notifications ?? null} onNavigate={c.show} />
+        <select
+          className="theme-select"
+          aria-label="Theme"
+          title={
+            themeMode === "system"
+              ? `Following your system (${c.theme === "light" ? "light" : "dark"} now)`
+              : "Your saved choice wins over the system setting"
+          }
+          value={themeMode}
+          onChange={(event) => {
+            const next = THEME_MODES.find(
+              ([mode]) => mode === event.target.value,
+            );
+            if (next) onThemeMode(next[0]);
+          }}
         >
-          {c.theme === "dark" ? "Light" : "Dark"}
-        </button>
+          {THEME_MODES.map(([mode, label]) => (
+            <option key={mode} value={mode}>
+              {label}
+            </option>
+          ))}
+        </select>
       </div>
     </header>
   );

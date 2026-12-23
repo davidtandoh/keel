@@ -25,7 +25,7 @@ hosts:
     connection: {kind: ssh, identity: probe@worker.example}
     capabilities: [collector]
 topology:
-  control_plane: {omnigent_host: relay-a, exposure: localhost}
+  control_plane: {host: relay-a, exposure: localhost}
   tracing:
     primary_host: relay-a
     export_from: [worker]
@@ -36,14 +36,18 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 struct Fixture(PathBuf);
 
 impl Fixture {
-    fn new() -> Self {
+    fn empty() -> Self {
         let path = std::env::temp_dir().join(format!(
             "keel-reconcile-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
-        let fixture = Self(path.canonicalize().unwrap());
+        Self(path.canonicalize().unwrap())
+    }
+
+    fn new() -> Self {
+        let fixture = Self::empty();
         fs::write(fixture.0.join("fleet.yaml"), FLEET).unwrap();
         fixture
     }
@@ -94,7 +98,8 @@ fn plan_and_apply_dry_run_are_identical_and_read_only() {
         "relay-a/host-policy.json",
         "relay-b/host-policy.json",
         "worker/host-policy.json",
-        "relay-a/.treehouse/.metadata_never_index",
+        "relay-a/.npm/.metadata_never_index",
+        "relay-a/.keel/worktrees/.metadata_never_index",
     ] {
         assert!(paths.iter().any(|actual| actual.ends_with(path)), "{path}");
     }
@@ -388,6 +393,130 @@ fn host_add_previews_then_writes_a_valid_config_and_exact_backup() {
             .unwrap()
             .contains("already exists")
     );
+    assert_eq!(fs::read_to_string(&backup).unwrap(), FLEET);
+}
+
+fn install_interleaved_tailscale(fixture: &Fixture, nested_args: &str) {
+    let script = fixture.0.join("tailscale");
+    let marker = fixture.0.join("tailscale-fired");
+    let keel_bin = env!("CARGO_BIN_EXE_keel");
+    let body = format!(
+        "#!/bin/sh\nset -eu\nif [ ! -e '{marker}' ]; then\n  : > '{marker}'\n  '{keel_bin}' {nested_args} >/dev/null\nfi\nprintf '{{\"BackendState\":\"Stopped\"}}\\n'\n",
+        marker = marker.display(),
+        keel_bin = keel_bin,
+        nested_args = nested_args,
+    );
+    fs::write(&script, body).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn host_add_rejects_concurrent_peer_without_overwriting_or_corrupting_backup() {
+    let fixture = Fixture::new();
+    let config = fixture.0.join("fleet.yaml");
+    let backup = fixture.0.join("fleet.yaml.bak");
+    install_interleaved_tailscale(
+        &fixture,
+        "host add --id beta --profile linux-worker --ssh probe@beta.example --config fleet.yaml --apply --json",
+    );
+    let result = fixture.run(
+        &[
+            "host",
+            "add",
+            "alpha",
+            "--profile",
+            "linux-worker",
+            "--ssh",
+            "probe@alpha.example",
+            "--apply",
+        ],
+        false,
+    );
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("changed since preview"),
+        "unexpected error: {result}"
+    );
+    let saved = fs::read_to_string(&config).unwrap();
+    let parsed = keel::schema::parse(&saved).unwrap();
+    assert!(parsed.hosts.contains_key("beta"));
+    assert!(!parsed.hosts.contains_key("alpha"));
+    assert_eq!(fs::read_to_string(&backup).unwrap(), FLEET);
+}
+
+#[test]
+fn host_add_rejects_concurrent_initial_creation_without_backup() {
+    let fixture = Fixture::empty();
+    let config = fixture.0.join("fleet.yaml");
+    let backup = fixture.0.join("fleet.yaml.bak");
+    install_interleaved_tailscale(
+        &fixture,
+        "host add beta --profile linux-worker --ssh probe@beta.example --config fleet.yaml --apply --json",
+    );
+    let result = fixture.run(
+        &[
+            "host",
+            "add",
+            "alpha",
+            "--profile",
+            "linux-worker",
+            "--ssh",
+            "probe@alpha.example",
+            "--apply",
+        ],
+        false,
+    );
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("created since preview"),
+        "unexpected error: {result}"
+    );
+    let saved = fs::read_to_string(&config).unwrap();
+    let parsed = keel::schema::parse(&saved).unwrap();
+    assert!(parsed.hosts.contains_key("local"));
+    assert!(parsed.hosts.contains_key("beta"));
+    assert!(!parsed.hosts.contains_key("alpha"));
+    assert!(!backup.exists());
+}
+
+#[test]
+fn host_add_rejects_concurrent_same_host_id_conflict() {
+    let fixture = Fixture::new();
+    let config = fixture.0.join("fleet.yaml");
+    let backup = fixture.0.join("fleet.yaml.bak");
+    install_interleaved_tailscale(
+        &fixture,
+        "host add --id peer-one --profile linux-worker --ssh probe@beta.example --config fleet.yaml --apply --json",
+    );
+    let result = fixture.run(
+        &[
+            "host",
+            "add",
+            "peer-one",
+            "--profile",
+            "linux-worker",
+            "--ssh",
+            "probe@alpha.example",
+            "--apply",
+        ],
+        false,
+    );
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("changed since preview"),
+        "unexpected error: {result}"
+    );
+    let saved = fs::read_to_string(&config).unwrap();
+    let parsed = keel::schema::parse(&saved).unwrap();
+    assert!(parsed.hosts.contains_key("peer-one"));
+    assert!(saved.contains("probe@beta.example"));
+    assert!(!saved.contains("probe@alpha.example"));
     assert_eq!(fs::read_to_string(&backup).unwrap(), FLEET);
 }
 

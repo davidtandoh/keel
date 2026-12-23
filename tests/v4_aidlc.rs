@@ -186,34 +186,23 @@ fn factory_reports_delivery_metadata_and_checks_only_the_selected_mechanism() {
     fixture.repo("other");
     fs::create_dir(fixture.0.join("repo/progress")).unwrap();
     fs::create_dir(fixture.0.join("other/progress")).unwrap();
-    fixture.tool(
-        "lavish",
-        "#!/bin/sh\nprintf invoked > tool-was-run\nexit 1\n",
-    );
-    fs::write(fixture.0.join("bin/no-mistakes"), "").unwrap();
-
     let list = fixture.run(&["factory", "list"], true);
     let axi = &list["factories"][0]["ai_dlc"];
     assert_eq!(axi["mechanism"], "kunchen-axi");
-    assert_eq!(axi["expected_tools"], json!(["lavish", "no-mistakes"]));
+    assert_eq!(
+        axi["required_gates"],
+        json!(["artifact_review", "validation"])
+    );
     assert_eq!(
         fixture.run(&["factory", "status", "axi"], true)["factory"]["ai_dlc"],
         *axi
     );
-    let report = fixture.run(&["factory", "doctor", "axi"], false);
-    assert_eq!(
-        report["ai_dlc_checks"]["tools"],
-        json!([{"tool": "lavish", "present": true}, {"tool": "no-mistakes", "present": false}])
-    );
-    assert!(
-        report["remediation"]
-            .to_string()
-            .contains("command -v no-mistakes")
-    );
+    let report = fixture.run(&["factory", "doctor", "axi"], true);
+    assert_eq!(report["ai_dlc_checks"]["gates"], axi["required_gates"]);
     let aws = fixture.run(&["factory", "doctor", "aws"], true);
     assert_eq!(aws["factory"]["ai_dlc"]["mechanism"], "aws-aidlc");
     assert_eq!(aws["factory"]["ai_dlc"]["require_human_phase_gates"], true);
-    assert_eq!(aws["ai_dlc_checks"]["tools"], json!([]));
+    assert_eq!(aws["ai_dlc_checks"]["gates"], json!([]));
 
     fs::write(fixture.0.join("repo/FEATURES.md"), "Tasks").unwrap();
     symlink("../repo/FEATURES.md", fixture.0.join("other/FEATURES.md")).unwrap();
@@ -235,9 +224,6 @@ fn factory_reports_delivery_metadata_and_checks_only_the_selected_mechanism() {
     fs::remove_file(fixture.0.join("other/FEATURES.md")).unwrap();
     fs::write(fixture.0.join("other/FEATURES.md"), "Tasks").unwrap();
     fixture.run(&["factory", "doctor", "harness"], true);
-    fixture.tool("no-mistakes", "#!/bin/sh\nexit 1\n");
-    fixture.run(&["factory", "doctor", "axi"], true);
-    assert!(!fixture.0.join("tool-was-run").exists());
 }
 
 #[test]

@@ -53,7 +53,7 @@ hosts:
   station:
     profile: station
     connection: {kind: ssh, identity: operator@station.example}
-    capabilities: [core, hygiene, firstmate, trace-store]
+    capabilities: [core, hygiene, coordinator, trace-store]
 knowledge:
   adapter: git-markdown-fts
   source_path: ~/workspace/kb
@@ -389,6 +389,22 @@ fn method_root_validates_paths_and_applies_cleanly() {
 }
 
 #[test]
+fn schedules_example_skips_unsupported_and_uses_target_paths() {
+    let example = include_str!("../examples/fleet-v2.example.yaml");
+    let baseline = render_schedule_previews(example).unwrap();
+    assert!(!baseline.is_empty());
+    let mixed = example.replace("knowledge:", "  - id: unsupported\n    host: all\n    kind: ci-health\n    cron: '0 2 * * *'\nknowledge:");
+    let previews = render_schedule_previews(&mixed).unwrap();
+    assert_eq!(previews.len(), baseline.len());
+    let retro = previews
+        .iter()
+        .find(|preview| preview.id == "review-skills")
+        .unwrap();
+    assert!(retro.systemd_service.contains("/usr/local/bin/keel"));
+    assert!(!retro.systemd_service.contains("--config"));
+}
+
+#[test]
 fn rejects_symlinked_destination_fleet_yaml() {
     let temp = TempDir::new("symlink-fleet");
     let real_target = temp.path().join("real-fleet.yaml");
@@ -524,6 +540,14 @@ fn schedules_replace_preserves_custom_entries_and_emits_valid_commands() {
     assert!(
         backpass_preview
             .systemd_service
-            .contains("\"backpass\" \"hygiene\" \"--config\"")
+            .contains("\"retro\" \"digest\" \"--json\"")
+    );
+    assert_eq!(
+        backpass_preview.systemd_service.contains("--config"),
+        cfg!(target_os = "linux")
+    );
+    assert_eq!(
+        backpass_preview.launchd_plist.contains("--config"),
+        cfg!(target_os = "macos")
     );
 }

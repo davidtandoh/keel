@@ -44,25 +44,21 @@ button:active:not(:disabled) {
   transform: none !important;
 }
 
-/* 1. Tactile card hover lift + top-edge specular hairline (clickable cards only). */
-@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
-  .ov-host,
-  .proj,
-  .ph-card {
-    transition:
-      transform 180ms var(--ease-out),
-      border-color 160ms var(--ease-out),
-      box-shadow 180ms var(--ease-out),
-      background-color 160ms var(--ease-out);
-  }
+/* 1. Calm card hover: a flat border and surface change. No lift, no shadow,
+   no transform, so scanning a grid of cards never moves anything. */
+.ov-host,
+.proj,
+.ph-card {
+  transition:
+    border-color var(--duration-hover) var(--ease-out),
+    background-color var(--duration-hover) var(--ease-out);
+}
+@media (hover: hover) and (pointer: fine) {
   .ov-host:hover,
   .proj:hover,
   .ph-card:hover {
-    transform: translateY(-2px);
-    box-shadow: var(--card-lift-hover);
-  }
-  .ov-host:active {
-    transform: translateY(0) scale(0.992);
+    border-color: var(--select-edge);
+    background-color: var(--raised);
   }
 }
 
@@ -142,22 +138,6 @@ button:active:not(:disabled) {
     stroke-dashoffset: 18;
     animation: keel-check-draw 200ms var(--ease-out) forwards;
   }
-  .worker-status .status-dot.good,
-  .tl-dot.is-working {
-    position: relative;
-  }
-  .worker-status .status-dot.good::after,
-  .tl-dot.is-working::after {
-    content: "";
-    position: absolute;
-    inset: -3px;
-    border-radius: 999px;
-    border: 1.5px solid var(--status-good);
-    opacity: 0;
-    pointer-events: none;
-    animation: keel-pulse 2.2s var(--ease-out) infinite;
-  }
-
   /* 5. Smooth Light <-> Dark surface crossfade during explicit theme flip only. */
   html.is-theme-switching,
   html.is-theme-switching
@@ -292,21 +272,6 @@ button:active:not(:disabled) {
     stroke-dashoffset: 0;
   }
 }
-@keyframes keel-pulse {
-  0% {
-    transform: scale(0.85);
-    opacity: 0.65;
-  }
-  70% {
-    transform: scale(1.75);
-    opacity: 0;
-  }
-  100% {
-    transform: scale(1.75);
-    opacity: 0;
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .ov-fill,
   .tl-fill,
@@ -329,10 +294,7 @@ button:active:not(:disabled) {
   .app-shell {
     transition-duration: 0s;
   }
-  .ov-host:hover,
-  .ov-host:active,
-  .proj:hover,
-  .ph-card:hover {
+  .ov-host:active {
     transform: none;
   }
   .keel-spinner,
@@ -341,8 +303,6 @@ button:active:not(:disabled) {
   .drawer.is-open .drawer-body > *,
   .overlay,
   .modal,
-  .worker-status .status-dot.good::after,
-  .tl-dot.is-working::after,
   .plate,
   .bar-fill,
   .mode-line,
@@ -355,5 +315,71 @@ button:active:not(:disabled) {
   }
   .keel-check path {
     stroke-dashoffset: 0;
+  }
+}
+
+/* P2-1 / P2-7: the working arc turns only while working; state changes
+   crossfade over 140ms in a fixed slot. Reduced motion jumps to the end. */
+@media (prefers-reduced-motion: no-preference) {
+  .state-glyph.arc.is-live {
+    animation: keel-spin 1100ms linear infinite;
+  }
+  .glyph-layer.is-out {
+    animation: keel-glyph-out 140ms var(--ease-out) forwards;
+  }
+  .glyph-layer.is-in {
+    animation: keel-glyph-in 140ms var(--ease-out) both;
+  }
+}
+@keyframes keel-glyph-out {
+  to {
+    opacity: 0;
+  }
+}
+@keyframes keel-glyph-in {
+  from {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .state-glyph,
+  .glyph-layer {
+    animation: none !important;
+  }
+  .glyph-layer.is-out {
+    display: none;
+  }
+}
+
+/* P2-8: views revealed by "Show all views" fade in with a 4px slide over
+   160ms. The rail list scrolls inside a fixed area, so the footer never
+   moves. Reduced motion reveals them instantly. */
+@media (prefers-reduced-motion: no-preference) {
+  .rail .is-revealed {
+    animation: keel-rail-reveal 160ms var(--ease-out) both;
+  }
+}
+@keyframes keel-rail-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
+/* Spec 46: calm notification toast entrance respecting prefers-reduced-motion. */
+@media (prefers-reduced-motion: no-preference) {
+  .notify-toast {
+    animation: keel-toast-in 180ms var(--ease-out) both;
+  }
+}
+@keyframes keel-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .notify-toast {
+    animation: none !important;
   }
 }

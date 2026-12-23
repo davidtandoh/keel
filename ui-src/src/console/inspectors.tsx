@@ -1,6 +1,15 @@
+import { isTyping } from "../keyboard";
 // Inspector drawers shared across workspaces. Each open* function names the
 // drawer and hands the console a render function, so the body follows fresh evidence.
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useContext,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import { getJson, postJson } from "../api";
 import { object, type Row } from "../model";
 import {
@@ -16,14 +25,21 @@ import {
 } from "../format";
 import { harnessName, roleNames } from "../vocab";
 import { BrandMark, hasBrandMark } from "../components/BrandMark";
-import { actionIcon, DomainIcon } from "../components/icons";
+import {
+  actionIcon,
+  DomainIcon,
+  type DomainIconName,
+} from "../components/icons";
 import {
   Banner,
   Bullets,
+  CheckDraw,
   Command,
   CommandDisclosure,
+  LiveSpinner,
+  PillIcons,
+  StateGlyph,
   GaugeRow,
-  HintNode,
   InfoTip,
   ListRow,
   Pill,
@@ -31,12 +47,38 @@ import {
   Tags,
   Values,
 } from "../components/kit";
+import { ReclaimBreakdown } from "../components/ReclaimBreakdown";
 import { RunAction } from "../components/RunAction";
 import {
+  HostConnectionCue,
+  connectionMode,
+  deliveryMode,
+} from "../components/PeerHealth";
+import { canNudge, useNudgeSender } from "../components/nudge";
+import { DeliveryReceipt } from "../components/kit";
+import {
+  checkAnswer,
+  compareDecisions,
+  contractOptions,
+  decisionContext,
+  decisionPriority,
+  DELIVERY_WORDS,
+  OPTION_KEYS,
+  priorityWord,
+  recommendationText,
+  recordAnswer,
+  replyTarget,
+  updateAnswerDelivery,
+  useDecisionAnswer,
+} from "./decisionContract";
+import { HostLiveUpdates } from "../components/LiveUpdates";
+import {
   authStates,
+  dispatchState,
   backendLabel,
   conduitModel,
   extraDecisionMcpProposals,
+  controlPlaneLabel,
   GOVERNOR_SPAWN_RULE,
   grouped,
   hardware,
@@ -73,6 +115,34 @@ function HostRecoveryBody({ c, id }: { c: Console; id: string }) {
   };
   const metrics = host.data?.metrics ?? {};
   const swapAttr = metrics.swap_attribution;
+  const report = host.governor;
+  const swapHeadroom =
+    typeof metrics.swap_total_bytes === "number" &&
+    metrics.swap_total_bytes > 0 &&
+    typeof metrics.swap_used_bytes === "number" &&
+    metrics.swap_used_bytes >= 0 &&
+    metrics.swap_used_bytes <= metrics.swap_total_bytes
+      ? storage(metrics.swap_total_bytes - metrics.swap_used_bytes)
+      : "Not reported";
+  const memoryPressure =
+    metrics.active_memory_pressure === true ||
+    swapAttr?.cause === "active_pressure"
+      ? "Active"
+      : metrics.active_memory_pressure === false
+        ? "None detected"
+        : "Not measured";
+  const admission =
+    typeof report?.allow_background_spawns !== "boolean"
+      ? "Not measured"
+      : report.allow_background_spawns
+        ? "Eligible; checked again before launch"
+        : "Held by current policy";
+  const swapActivity =
+    metrics.swap_io_quiet === true
+      ? "No swap I/O observed over 1 second"
+      : metrics.swap_io_quiet === false
+        ? "Swap I/O observed over 1 second"
+        : "Not measured";
   const swapUsedMb =
     typeof metrics.swap_used_bytes === "number"
       ? Math.round(metrics.swap_used_bytes / MIB)
@@ -166,6 +236,22 @@ function HostRecoveryBody({ c, id }: { c: Console; id: string }) {
         )}
       </Tags>
 
+      <Values
+        rows={[
+          ["Memory pressure", memoryPressure],
+          ["Swap headroom", swapHeadroom],
+          ["Recent swap activity", swapActivity],
+          ["Background jobs", admission],
+        ]}
+      />
+      {report?.idle_swap_candidate && (
+        <p className="hint">
+          Swap is nearly full but idle. It does not hold background jobs.
+        </p>
+      )}
+      {Array.isArray(report?.reasons) && report.reasons.length > 0 && (
+        <p className="hint">{report.reasons.join(" · ")}</p>
+      )}
       <div className="subhead-row">
         <H3>Swap attribution &amp; top holders</H3>
         <InfoTip
@@ -221,16 +307,18 @@ function HostRecoveryBody({ c, id }: { c: Console; id: string }) {
         )}
       </Tags>
 
+      {!hkLoading && <ReclaimBreakdown report={hkReport} />}
+
       <div className="subhead-row">
         <H3>2 · Tune pressure thresholds</H3>
         <InfoTip
           label="Threshold tuning"
-          text={`Updates cold_swap_ceiling_mb and yellow_max_background_workers for ${id} in fleet.yaml.`}
+          text={`Updates the advisory swap ceiling and Yellow worker cap for ${id} in fleet.yaml. Swap does not gate jobs.`}
         />
       </div>
       <div className="field">
         <label className="field">
-          Cold swap ceiling (MiB)
+          Advisory cold swap ceiling (MiB)
           <input
             type="number"
             min={1}
@@ -291,8 +379,8 @@ const doctorCheckLabels: Record<string, string> = {
   git: "Git",
   ssh: "SSH",
   gh: "GitHub CLI",
-  firstmate: "Firstmate",
-  omnigent: "Omnigent",
+  coordinator: "Coordinator",
+  control_plane: "Control plane",
   agent_cli: "Agent CLI",
   tailscale: "Tailscale",
   free_disk: "Free disk",
@@ -437,7 +525,14 @@ export function openHost(c: Console, id: string) {
     const meta = c.e.shell?.hosts_meta[id];
     const view = c.floor?.hosts.find((entry) => entry.id === id);
     if (!meta || !view)
-      return <span className="hint">Host evidence unavailable.</span>;
+      return (
+        <>
+          <span className="hint">Host evidence unavailable.</span>
+          {meta && meta.connection_kind !== "local" && (
+            <HostLiveUpdates c={c} host={id} />
+          )}
+        </>
+      );
     const host = c.e.status?.hosts.find((entry: Api) => entry.id === id) ?? {
       id,
     };
@@ -461,8 +556,22 @@ export function openHost(c: Console, id: string) {
           {view.roles.map((role) => (
             <Pill key={role}>{roleNames[role] ?? role}</Pill>
           ))}
+          <HostConnectionCue mode={connectionMode(c.e, id)} />
         </Tags>
         <span className="hint">{subtitle}</span>
+        {meta.connection_kind !== "local" && (
+          <HostLiveUpdates c={c} host={id} />
+        )}
+        {c.showWorkersOn && (
+          <button
+            type="button"
+            className="host-workers-link"
+            onClick={() => c.showWorkersOn?.(id)}
+          >
+            <DomainIcon name="worker" />
+            Show workers on {id}
+          </button>
+        )}
         {(view.tone === "bad" ||
           view.tone === "warn" ||
           view.red ||
@@ -609,8 +718,12 @@ export function openHost(c: Console, id: string) {
           <button
             type="button"
             onClick={() => {
-              c.show("workers");
-              c.close();
+              if (c.showWorkersOn) {
+                c.showWorkersOn(id);
+              } else {
+                c.show("workers");
+                c.close();
+              }
             }}
           >
             Open workers on this host
@@ -748,7 +861,7 @@ export function openProvider(c: Console, id: string) {
         {!profiles.length && (
           <span className="hint">No matching accounts.</span>
         )}
-        <CommandDisclosure commands="quota-axi --json --no-credential-refresh" />
+        <CommandDisclosure commands="keel accounts --json" />
       </>
     );
   });
@@ -792,46 +905,80 @@ export const governorTones: Record<string, string> = {
 };
 
 export function openGovernor(c: Console) {
-  if (!c.e.governor) return;
-  c.open("Governor", `Local governor ${c.e.governor.state}`, (c) => {
-    const governor = c.e.governor;
-    if (!governor) return <span className="hint">Governor unavailable.</span>;
-    const metrics = governor.metrics ?? {};
-    return (
-      <>
-        <Tags>
-          <Pill tone={governorTones[governor.state]}>{governor.state}</Pill>
-          <Pill tone={governor.allow_background_spawns ? "good" : "bad"}>
-            {spawnWords(governor)}
-          </Pill>
-        </Tags>
-        {governor.reasons.length > 0 && <Bullets items={governor.reasons} />}
-        <Values
-          rows={[
-            ["RAM used", gib(metrics.ram_used_bytes)],
-            ["RAM total", gib(metrics.ram_total_bytes)],
-            ["Swap used", gib(metrics.swap_used_bytes)],
-            ["Disk free", gib(metrics.free_disk_bytes)],
-            [
-              "Recommended worker idle timeout",
-              `${governor.recommended_worker_idle_timeout_s} s`,
-            ],
-          ]}
-        />
-        <div className="subhead-row">
-          <H3>Safety invariant</H3>
-          <InfoTip label="Governor spawn rule" text={GOVERNOR_SPAWN_RULE} />
-        </div>
-        <RunAction label="Re-check capacity" source="status" />
-        <CommandDisclosure
-          commands={[
-            "keel governor status --config fleet.yaml",
-            "keel inspect --clean --dry-run",
-          ]}
-        />
-      </>
-    );
-  });
+  if (!c.e.governor && !c.e.control) return;
+  c.open(
+    "Governor",
+    `Local governor ${c.e.governor?.state ?? "unknown"}`,
+    (c) => {
+      const governor = c.e.governor;
+      const stopped =
+        dispatchState(c.e.control).paused || governor?.stopped === true;
+      if (!governor)
+        return (
+          <>
+            <p className="warn">Governor unavailable.</p>
+            <p>{c.e.control?.reason}</p>
+            <Command text="keel stop --clear" />
+          </>
+        );
+      const metrics = governor.metrics ?? {};
+      return (
+        <>
+          <Tags>
+            <Pill tone={stopped ? "bad" : governorTones[governor.state]}>
+              {stopped ? "Stopped" : governor.state}
+            </Pill>
+            <Pill
+              tone={
+                !stopped && governor.allow_background_spawns ? "good" : "bad"
+              }
+            >
+              {stopped ? "New dispatch blocked" : spawnWords(governor)}
+            </Pill>
+          </Tags>
+          {stopped && (
+            <>
+              <p className="bad">
+                {c.e.control?.reason ||
+                  governor.reasons?.[0] ||
+                  "Emergency stop active"}
+              </p>
+              <Command text="keel stop --clear" />
+            </>
+          )}
+          {governor.resource_admission && (
+            <p>Resource admission: {governor.resource_admission.state}</p>
+          )}
+          {(governor.reasons?.length ?? 0) > 0 && (
+            <Bullets items={governor.reasons} />
+          )}
+          <Values
+            rows={[
+              ["RAM used", gib(metrics.ram_used_bytes)],
+              ["RAM total", gib(metrics.ram_total_bytes)],
+              ["Swap used", gib(metrics.swap_used_bytes)],
+              ["Disk free", gib(metrics.free_disk_bytes)],
+              [
+                "Recommended worker idle timeout",
+                `${governor.recommended_worker_idle_timeout_s} s`,
+              ],
+            ]}
+          />
+          <div className="subhead-row">
+            <H3>Safety invariant</H3>
+            <InfoTip label="Governor spawn rule" text={GOVERNOR_SPAWN_RULE} />
+          </div>
+          <RunAction label="Re-check capacity" source="status" />
+          <CommandDisclosure
+            commands={[
+              "keel governor status --config fleet.yaml",
+              "keel inspect --clean --dry-run",
+            ]}
+          />
+        </>
+      );
+    },
+  );
 }
 
 // --- Trace pipeline -----------------------------------------------------------
@@ -844,7 +991,7 @@ export function openTrace(c: Console, id: string) {
         <>
           <Values
             rows={[
-              ["Omnigent host", plane?.omnigent_host],
+              [`${controlPlaneLabel(plane)} host`, plane?.host],
               ["Exposure", plane?.exposure],
             ]}
           />
@@ -1162,12 +1309,8 @@ export function openMode(c: Console) {
   ));
 }
 
-const severities: Record<string, [string, string]> = {
-  urgent: ["Urgent", "bad"],
-  warning: ["Warning", "warn"],
-  info: ["Info", ""],
-};
 const sourceNames: Record<string, string> = {
+  keel_method_proposal: "Method proposal",
   keel_account: "Account",
   keel_coordinator: "Coordinator",
   keel_job: "Job",
@@ -1184,10 +1327,11 @@ export const decisionTitle = (item: Api): string =>
     : item.title;
 export const isActionableDecision = (item: Api): boolean =>
   item.severity === "urgent" || item.severity === "warning";
+/** Factory-scoped decisions in queue order (priority, oldest, id). */
 export const decisionItems = (c: Console): Api[] =>
-  (c.e.decisions?.items ?? []).filter((item: Api) =>
-    inFactory(c.e, c.factory, item),
-  );
+  (c.e.decisions?.items ?? [])
+    .filter((item: Api) => inFactory(c.e, c.factory, item))
+    .sort(compareDecisions);
 export const decisionGroups = (c: Console) =>
   grouped(decisionItems(c), (item) =>
     [item.severity, item.source, item.host, item.title, item.command_hint].join(
@@ -1232,8 +1376,281 @@ export function openGuidedAuth(c: Console, item: Api) {
   ));
 }
 
-function DecisionCard({ c, item }: { c: Console; item: Api }) {
-  const [label, tone] = severities[item.severity] ?? severities.info;
+// A hint that reads as a sentence is already a plain next step.
+const isProse = (hint: string) => /^[A-Z][a-z]+ /.test(hint);
+const NEXT_STEPS: [RegExp, (match: RegExpMatchArray) => string][] = [
+  [
+    /^keel method sync\b.*?--harness[ =]([\w-]+)/,
+    (m) => `Update the ${harnessName(m[1])} instruction kit`,
+  ],
+  [/^keel method sync\b/, () => "Update the instruction kit"],
+  [/^keel jobs logs\b/, () => "Read the job log"],
+  [/^keel loop status\b/, () => "Check the milestone status"],
+  [/^keel (?:fleet )?sync\b/, () => "Check fleet drift"],
+  [/^keel (?:cleanup|housekeep)\b/, () => "Clean up reclaimable files"],
+  [/^keel tracing\b/, () => "Check trace collection"],
+  [/^keel doctor\b/, () => "Run the machine checks"],
+  [/^keel (?:inspect|status)\b/, () => "Check this machine"],
+  // Quota adapters share these flags, whatever the configured command is.
+  [
+    /^(?:[A-Z_]+=\S+ )?(?:keel accounts\b|\S+ (?:--allow-keychain-prompt|--provider [\w-]+ --json)(?: |$))/,
+    () => "Refresh provider quota",
+  ],
+  [
+    /^(claude|codex|agy|kiro-cli|gemini)\b.*\b(?:login|auth)\b/,
+    (m) => `Sign in to ${harnessName(m[1])} again`,
+  ],
+  [/\b(?:login|auth)\b/, () => "Sign in again"],
+];
+
+/**
+ * The plain-language next step for a decision without a guarded action. The
+ * raw command, when there is one, stays behind a "Show command" disclosure.
+ */
+export function decisionNextStep(item: Api): {
+  step: string;
+  command: string | null;
+} {
+  const hint = typeof item.command_hint === "string" ? item.command_hint : "";
+  if (hint && isProse(hint)) return { step: cleanProse(hint), command: null };
+  const command = hint.trim() || null;
+  if (command)
+    for (const [pattern, phrase] of NEXT_STEPS) {
+      const match = command.match(pattern);
+      if (match) return { step: phrase(match), command };
+    }
+  const host =
+    typeof item.host === "string" && item.host && item.host !== "local"
+      ? ` on ${item.host}`
+      : "";
+  return {
+    step: command
+      ? `Run the suggested command${host}`
+      : item.source === "keel_job"
+        ? "Open the job to see what it needs"
+        : "Review this item",
+    command,
+  };
+}
+
+// A known CLI, or any other program called with a long flag.
+const COMMAND =
+  /^(?:(?:keel|claude|codex|agy|kiro-cli|gemini|gh|git)\b|(?:[A-Z_]+=\S+ )?[a-z][\w.-]* (?:\S+ )*--[a-z])/;
+const sentenceCase = (text: string) =>
+  text.charAt(0).toUpperCase() + text.slice(1);
+
+/**
+ * A decision's explanation in plain language. Backticked commands are moved
+ * out of the prose so they appear only behind the "Show command" disclosure.
+ */
+export function decisionWhy(why: unknown): {
+  text: string;
+  commands: string[];
+} {
+  const commands: string[] = [];
+  const text = String(why ?? "")
+    .replace(
+      /\b(run|use|try)\s+`([^`]+)`/gi,
+      (whole, verb: string, command: string) => {
+        if (!COMMAND.test(command.trim())) return whole;
+        commands.push(command.trim());
+        const step = NEXT_STEPS.find(([pattern]) =>
+          pattern.test(command.trim()),
+        );
+        const phrase = step
+          ? step[1](command.trim().match(step[0])!)
+          : "Run the suggested command";
+        // Keep the sentence's case: mid-sentence verbs stay lowercase.
+        return verb[0] === verb[0].toLowerCase()
+          ? phrase.charAt(0).toLowerCase() + phrase.slice(1)
+          : phrase;
+      },
+    )
+    .replace(/`([^`]+)`/g, (whole, command: string) => {
+      if (!COMMAND.test(command.trim())) return whole;
+      commands.push(command.trim());
+      return "the suggested command";
+    });
+  return { text: sentenceCase(cleanProse(text)), commands };
+}
+
+/** A stable React key for a decision, so cards never inherit another's state. */
+function decisionKeys(items: Api[], prefix: string): string[] {
+  const seen = new Map<string, number>();
+  return items.map((item) => {
+    const base = `${prefix}:${String(
+      item.id ?? `${item.source}|${item.host}|${item.title}`,
+    )}`;
+    const count = seen.get(base) ?? 0;
+    seen.set(base, count + 1);
+    return count ? `${base}#${count}` : base;
+  });
+}
+
+export { decisionPriority };
+
+/**
+ * One answer to a decision. An action runs through Plan → Confirm; a reply
+ * goes to the worker through the nudge sender.
+ */
+export interface DecisionOption {
+  id: string;
+  label: string;
+  detail?: string;
+  recommended?: boolean;
+  kind: "action" | "reply";
+  run: () => void;
+}
+
+/** The proposal behind an MCP decision, if any. */
+function proposalOf(item: Api): string {
+  const params = object(item.action_params);
+  return String(
+    params.proposal_id ??
+      (typeof item.id === "string" && item.id.startsWith("mcp_proposal:")
+        ? item.id.slice("mcp_proposal:".length)
+        : ""),
+  );
+}
+
+/**
+ * The choices a decision offers. Structured `options` from the API win; a
+ * proposal offers Approve (recommended) or Dismiss. Action options plan a
+ * guarded action, so nothing runs before an explicit confirm. Reply options
+ * appear only when `reply` can deliver them to the worker.
+ */
+export function decisionOptions(
+  c: Console,
+  item: Api,
+  reply?: (text: string, optionId: string) => void,
+): DecisionOption[] {
+  const structured = contractOptions(item, Boolean(reply)).map(
+    (option): DecisionOption => ({
+      id: option.id,
+      label: option.label,
+      detail: option.detail,
+      recommended: option.recommended,
+      kind: option.kind,
+      run:
+        option.kind === "reply"
+          ? () => reply?.(option.replyText ?? "", option.id)
+          : () => c.plan(String(option.actionId), option.actionParams),
+    }),
+  );
+  if (structured.length || item.evidence?.complete === false) return structured;
+  const proposal = proposalOf(item);
+  if (item.action_id === "mcp.proposal_decide" && proposal)
+    return [
+      {
+        id: "approve",
+        kind: "action",
+        label: "Approve",
+        detail: "Record approval. Apply the change separately.",
+        recommended: true,
+        run: () =>
+          c.plan("mcp.proposal_decide", {
+            proposal_id: proposal,
+            approve: true,
+          }),
+      },
+      {
+        id: "dismiss",
+        kind: "action",
+        label: "Dismiss",
+        detail: "Close the proposal without changing anything",
+        run: () =>
+          c.plan("mcp.proposal_decide", {
+            proposal_id: proposal,
+            approve: false,
+          }),
+      },
+    ];
+  return [];
+}
+
+function openDecisionDetails(c: Console, item: Api) {
+  c.open("Decision", cleanProse(decisionTitle(item)), () => {
+    const why = decisionWhy(item.why);
+    const next = decisionNextStep(item);
+    const commands = [
+      ...(next.command ? [next.command] : []),
+      ...why.commands.filter((command) => !next.command?.startsWith(command)),
+    ];
+    const refs: string[] = Array.isArray(item.evidence_refs)
+      ? item.evidence_refs.map(String)
+      : [];
+    return (
+      <>
+        <p>{decisionContext(item) ?? why.text}</p>
+        <Values
+          rows={[
+            ["Priority", priorityWord(item)[0]],
+            ["About", item.about],
+            ["Source", sourceNames[item.source] ?? item.source],
+            ["Host", item.host],
+            ["Project", item.project],
+            ["Target", object(item.action_params).host as string],
+            ["Repeats", item.count > 1 ? `×${item.count}` : null],
+            ["Next step", next.step],
+          ]}
+        />
+        {refs.length > 0 && <Bullets items={refs} className="paths" />}
+        {commands.length > 0 && <CommandDisclosure commands={commands} />}
+        {item.source === "keel_job" && (
+          <button
+            type="button"
+            onClick={() => openJob(c, String(item.id).slice(4))}
+          >
+            Open job
+          </button>
+        )}
+      </>
+    );
+  });
+}
+
+/**
+ * Shown wherever retained decisions are drawn after a failed refresh, so the
+ * paused controls on each card are explained once, in plain words.
+ */
+export function DecisionsStaleNotice({ c }: { c: Console }) {
+  if (!c.decisionsStale) return null;
+  return (
+    <div role="status">
+      <Banner
+        tone="warn"
+        title="These decisions may be out of date"
+        icon="alert"
+      >
+        The latest refresh failed, so this is the last list that loaded. Actions
+        are paused until a refresh succeeds.
+      </Banner>
+    </div>
+  );
+}
+
+/**
+ * A flat, structured decision card (P2-2): a priority pill and a quiet
+ * source, the question, one context line, option rows when there is a
+ * choice, then one primary action with quiet Later and Details. A/B/C pick an
+ * option and Enter runs the primary action while focus is inside the card.
+ */
+export function DecisionCard({
+  c,
+  item,
+  compact = false,
+  events,
+}: {
+  c: Console;
+  item: Api;
+  /** The Worker Dock's tighter form. */
+  compact?: boolean;
+  /** The worker's activity feed, so a reply can be confirmed by its echo. */
+  events?: Row[];
+}) {
+  const [label, tone] = priorityWord(item);
+  // A decision retained after a failed refresh is display-only.
+  const paused = Boolean(c.decisionsStale);
   const actionId =
     typeof item.action_id === "string" && item.action_id
       ? item.action_id
@@ -1250,92 +1667,370 @@ function DecisionCard({ c, item }: { c: Console; item: Api }) {
     ]
       .find(hasBrandMark)
       ?.toLowerCase() ?? null;
-  const proposalId = String(
-    actionParams.proposal_id ??
-      (typeof item.id === "string" && item.id.startsWith("mcp_proposal:")
-        ? item.id.slice("mcp_proposal:".length)
-        : ""),
+  // The page's source and machine marks, shown on quiet text, not pills.
+  const iconFor = useContext(PillIcons);
+  const decisionId = String(
+    item.id ?? `${item.source}|${item.host}|${item.title}`,
   );
+  // Replies and free text reach the worker only through the nudge sender,
+  // and only when the server can deliver to that worker's host.
+  const target = replyTarget(item);
+  const replyReady = Boolean(
+    target && canNudge(c.e?.session, { host: target.host }),
+  );
+  const sender = useNudgeSender(
+    target?.key ?? "",
+    deliveryMode(target && c.e ? connectionMode(c.e, target.host) : null),
+    events,
+  );
+  const phase = sender.delivery.phase;
+  const answer = useDecisionAnswer(decisionId);
+  // True when this card sent the latest answer and owns its receipt.
+  const [answering, setAnswering] = useState(false);
+  useEffect(() => {
+    if (answering) updateAnswerDelivery(decisionId, phase);
+  }, [answering, decisionId, phase]);
+  const reply = replyReady
+    ? (text: string, optionId?: string) => {
+        sender.submit(text);
+        setAnswering(true);
+        recordAnswer({
+          decision_id: decisionId,
+          ...(optionId ? { selected_option_id: optionId } : {}),
+          text,
+          answered_utc: new Date().toISOString(),
+          delivery: "sending",
+        });
+      }
+    : undefined;
+  const options = decisionOptions(c, item, reply);
+  const freeText = item.allow_free_text === true && replyReady;
+  const [draft, setDraft] = useState("");
+  const [draftError, setDraftError] = useState("");
+  const draftErrorId = useId();
+  const initial = Math.max(
+    0,
+    options.findIndex((option) => option.recommended),
+  );
+  const [choice, setChoice] = useState(initial);
+  const [later, setLater] = useState(false);
+  // A different decision or option set starts fresh: no carried-over answer
+  // and not folded away.
+  const identity = [
+    item.id ?? "",
+    item.title ?? "",
+    options.map((option) => option.id).join("\u0000"),
+  ].join("|");
+  const [shownFor, setShownFor] = useState(identity);
+  if (shownFor !== identity) {
+    setShownFor(identity);
+    setChoice(initial);
+    setLater(false);
+    setDraft("");
+    setDraftError("");
+    setAnswering(false);
+  }
+  const picked = options[Math.min(choice, options.length - 1)];
+  const next = decisionNextStep(item);
+  const why = decisionWhy(item.why);
+  const context = decisionContext(item) ?? why.text;
+  const recommended = recommendationText(item, options);
+  const commands = [
+    ...(next.command ? [next.command] : []),
+    ...why.commands.filter((command) => !next.command?.startsWith(command)),
+  ];
+  const source = [
+    sourceNames[item.source] ?? item.source,
+    item.host,
+    item.project,
+    targetHost && targetHost !== "local" ? `Target · ${targetHost}` : null,
+    item.count > 1 ? `×${item.count}` : null,
+  ].filter((part): part is string => Boolean(part));
+  const title = cleanProse(decisionTitle(item));
+  const primary: {
+    label: string;
+    icon?: DomainIconName;
+    run: () => void;
+  } | null = picked
+    ? {
+        // A reply is an answer typed to the worker; an action opens a plan.
+        label: picked.kind === "reply" ? "Send answer" : picked.label,
+        run: picked.run,
+      }
+    : actionId === "account.guided_auth"
+      ? {
+          label: "Guided Sign-In",
+          icon: verbIcon ?? undefined,
+          run: () => openGuidedAuth(c, item),
+        }
+      : actionId
+        ? {
+            label: decisionActionLabel(actionId),
+            icon: verbIcon ?? undefined,
+            run: () => c.plan(actionId, actionParams),
+          }
+        : null;
+  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    const target = event.target as HTMLElement;
+    if (
+      event.nativeEvent.isComposing ||
+      isTyping(target) ||
+      target.closest("summary")
+    )
+      return;
+    if (event.key.toLowerCase() === "l" && target.closest(".worker-detail")) {
+      event.preventDefault();
+      event.currentTarget.focus();
+      setLater(true);
+      return;
+    }
+    const index = OPTION_KEYS.indexOf(event.key.toUpperCase());
+    if (index >= 0 && index < options.length) {
+      event.preventDefault();
+      setChoice(index);
+      event.currentTarget
+        .querySelectorAll<HTMLElement>("[role=radio]")
+        [index]?.focus();
+      return;
+    }
+    if (event.key !== "Enter" || event.repeat || !primary || paused) return;
+    // Buttons other than option rows keep their own Enter.
+    const button = target.closest("button");
+    if (button && !button.matches("[role=radio]")) return;
+    event.preventDefault();
+    primary.run();
+  };
+  if (later)
+    return (
+      <article
+        className={`card decision-card is-later ${tone}`}
+        aria-label={`${title}, later`}
+        tabIndex={-1}
+      >
+        <p className="decision-later">
+          <Pill tone={tone}>{label}</Pill>
+          <span className="decision-later-title">{title}</span>
+          <span className="hint">Still in the queue</span>
+          <button type="button" onClick={() => setLater(false)}>
+            Show
+          </button>
+        </p>
+      </article>
+    );
   return (
-    <article className={`card ${tone}`}>
-      <Tags>
+    <article
+      className={`card decision-card ${tone}${compact ? " is-compact" : ""}`}
+      aria-label={title}
+      tabIndex={primary ? 0 : -1}
+      onKeyDown={onKeyDown}
+    >
+      <div className="decision-top">
         <Pill tone={tone}>{label}</Pill>
-        <Pill>{sourceNames[item.source] ?? item.source}</Pill>
-        <Pill>{item.host}</Pill>
-        {item.project && <Pill>{String(item.project)}</Pill>}
-        {targetHost && targetHost !== "local" && (
-          <Pill>Target · {targetHost}</Pill>
+        {source.length > 0 && (
+          <span className="decision-source">
+            {source.map((part, index) => (
+              <span key={`${index}:${part}`} className="decision-source-part">
+                {iconFor(String(part))}
+                {part}
+              </span>
+            ))}
+          </span>
         )}
-        {item.count > 1 && <Pill>×{item.count}</Pill>}
-      </Tags>
-      <h4>
+      </div>
+      <h4 className="decision-q">
         {brand && <BrandMark id={brand} size={14} className="inline-icon" />}
-        {cleanProse(decisionTitle(item))}
+        {title}
       </h4>
-      <Hint>{cleanProse(item.why)}</Hint>
-      {actionId && (
-        <Tags>
-          {actionId === "account.guided_auth" ? (
-            <button
-              type="button"
-              className="primary"
-              onClick={() => openGuidedAuth(c, item)}
-            >
-              {verbIcon && <DomainIcon name={verbIcon} />}
-              Guided Sign-In
-            </button>
-          ) : actionId === "mcp.proposal_decide" && proposalId ? (
-            <>
-              <button
-                type="button"
-                className="primary"
-                onClick={() =>
-                  c.plan("mcp.proposal_decide", {
-                    proposal_id: proposalId,
-                    approve: true,
-                  })
-                }
-              >
-                <DomainIcon name="check" />
-                Approve
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  c.plan("mcp.proposal_decide", {
-                    proposal_id: proposalId,
-                    approve: false,
-                  })
-                }
-              >
-                Dismiss
-              </button>
-            </>
-          ) : (
-            <button
-              type="button"
-              className="primary"
-              onClick={() => c.plan(actionId, actionParams)}
-            >
-              {verbIcon && <DomainIcon name={verbIcon} />}
-              {decisionActionLabel(actionId)}
-            </button>
-          )}
-        </Tags>
+      {context && <p className="decision-context">{context}</p>}
+      {recommended && (
+        <p className="decision-recommendation">Recommended: {recommended}</p>
       )}
-      {item.command_hint && <HintNode hint={item.command_hint} />}
-      {item.source === "keel_job" && (
+      {options.length > 0 && (
+        <div
+          className="decision-options"
+          role="radiogroup"
+          aria-label={`Answer: ${title}`}
+        >
+          {options.map((option, index) => {
+            const checked = index === choice;
+            return (
+              <button
+                key={option.id}
+                type="button"
+                role="radio"
+                aria-checked={checked}
+                aria-keyshortcuts={OPTION_KEYS[index]}
+                tabIndex={checked ? 0 : -1}
+                className={`decision-option${checked ? " is-checked" : ""}`}
+                onClick={() => setChoice(index)}
+                onKeyDown={(event) => {
+                  const step =
+                    event.key === "ArrowDown" || event.key === "ArrowRight"
+                      ? 1
+                      : event.key === "ArrowUp" || event.key === "ArrowLeft"
+                        ? -1
+                        : 0;
+                  if (!step) return;
+                  event.preventDefault();
+                  const to = (index + step + options.length) % options.length;
+                  setChoice(to);
+                  const rows =
+                    event.currentTarget.parentElement?.querySelectorAll<HTMLElement>(
+                      "[role=radio]",
+                    );
+                  rows?.[to]?.focus();
+                }}
+              >
+                <span className="decision-radio" aria-hidden="true" />
+                <span className="decision-option-text">
+                  <span className="decision-option-label">
+                    {option.label}
+                    {option.recommended && (
+                      <span className="decision-recommended">Recommended</span>
+                    )}
+                  </span>
+                  {option.detail && !compact && (
+                    <span className="decision-option-detail">
+                      {option.detail}
+                    </span>
+                  )}
+                </span>
+                <kbd className="decision-key-hint" aria-hidden="true">
+                  {OPTION_KEYS[index]}
+                </kbd>
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {freeText && (
+        <form
+          className="decision-answer"
+          aria-label={`Answer or details: ${title}`}
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (paused) return;
+            const checked = checkAnswer(draft);
+            if (checked.error !== undefined) {
+              setDraftError(checked.error);
+              return;
+            }
+            setDraftError("");
+            reply?.(checked.text);
+          }}
+        >
+          <input
+            type="text"
+            aria-label="Answer or details"
+            placeholder="Answer or details…"
+            value={draft}
+            aria-invalid={draftError ? true : undefined}
+            aria-describedby={draftError ? draftErrorId : undefined}
+            onChange={(event) => {
+              setDraft(event.target.value);
+              setDraftError("");
+              // Retry must never resend text other than what is shown.
+              if (phase === "failed" || phase === "unknown")
+                sender.delivery.reset();
+            }}
+          />
+          <button
+            type="submit"
+            disabled={paused || phase === "sending" || phase === "slow"}
+          >
+            Send
+          </button>
+          {draftError && (
+            <span id={draftErrorId} className="decision-answer-error">
+              {draftError}
+            </span>
+          )}
+        </form>
+      )}
+      {answering ? (
+        <DeliveryReceipt
+          delivery={sender.delivery}
+          failedText={
+            phase === "failed" || phase === "unknown"
+              ? sender.sentText()
+              : undefined
+          }
+        />
+      ) : (
+        answer?.delivery &&
+        DELIVERY_WORDS[answer.delivery] && (
+          <p className="decision-answered hint" role="status">
+            Answered · {DELIVERY_WORDS[answer.delivery]}
+          </p>
+        )
+      )}
+      {!primary && (
+        <p className="decision-next">
+          <span className="decision-next-label">Next step</span>
+          {next.step}
+        </p>
+      )}
+      {!actionId && commands.length > 0 && (
+        <CommandDisclosure commands={commands} />
+      )}
+      <div className="decision-actions">
+        {primary && (
+          <button
+            type="button"
+            className="primary"
+            aria-keyshortcuts="Enter"
+            disabled={
+              paused ||
+              (picked?.kind === "reply" &&
+                (phase === "sending" || phase === "slow"))
+            }
+            title={
+              paused ? "Paused until decisions refresh successfully" : undefined
+            }
+            onClick={primary.run}
+          >
+            {primary.icon ? (
+              <DomainIcon name={primary.icon} />
+            ) : picked ? null : (
+              <DomainIcon name="check" />
+            )}
+            {primary.label}
+          </button>
+        )}
         <button
           type="button"
-          onClick={() => openJob(c, String(item.id).slice(4))}
+          className="quiet"
+          title="Fold this card away; it stays in the queue"
+          onClick={() => setLater(true)}
         >
-          Open job
+          Later
         </button>
+        <button
+          type="button"
+          className="quiet"
+          onClick={() => openDecisionDetails(c, item)}
+        >
+          Details
+        </button>
+        {item.source === "keel_job" && (
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => openJob(c, String(item.id).slice(4))}
+          >
+            Open job
+          </button>
+        )}
+      </div>
+      {actionId && commands.length > 0 && !compact && (
+        <CommandDisclosure commands={commands} />
       )}
     </article>
   );
 }
 
+/** An MCP proposal outside the decision feed, shown with the same card. */
 function McpProposalCard({ c, proposal }: { c: Console; proposal: Api }) {
   const proposalId = String(proposal.proposal_id ?? "");
   const isMethod = proposal.tool === "keel_propose_method_update";
@@ -1350,55 +2045,97 @@ function McpProposalCard({ c, proposal }: { c: Console; proposal: Api }) {
       proposal.summary ??
       "Pending MCP proposal awaiting operator approval.",
   );
-  const refs: string[] = Array.isArray(proposal.evidence_refs)
-    ? proposal.evidence_refs.map(String)
-    : [];
+  const hint = String(proposal.action_hint ?? "");
   return (
-    <article className="card warn">
-      <Tags>
-        <Pill tone="warn">Pending review</Pill>
-        <Pill>{isMethod ? "Method proposal" : "MCP proposal"}</Pill>
-        {proposal.host && <Pill>{String(proposal.host)}</Pill>}
-        {proposal.project && <Pill>{String(proposal.project)}</Pill>}
-        {proposal.category && <Pill>{words(String(proposal.category))}</Pill>}
-      </Tags>
-      <h4>{cleanProse(title)}</h4>
-      <Hint>{cleanProse(summary)}</Hint>
-      {refs.length > 0 && (
-        <Tags>
-          {refs.slice(0, 4).map((ref) => (
-            <Pill key={ref}>{ref}</Pill>
-          ))}
-        </Tags>
-      )}
-      <Tags>
-        <button
-          type="button"
-          className="primary"
-          onClick={() =>
-            c.plan("mcp.proposal_decide", {
-              proposal_id: proposalId,
-              approve: true,
-            })
-          }
-        >
-          <DomainIcon name="check" />
-          Approve
-        </button>
-        <button
-          type="button"
-          onClick={() =>
-            c.plan("mcp.proposal_decide", {
-              proposal_id: proposalId,
-              approve: false,
-            })
-          }
-        >
-          Dismiss
-        </button>
-      </Tags>
-      {proposal.action_hint && <HintNode hint={String(proposal.action_hint)} />}
-    </article>
+    <DecisionCard
+      c={c}
+      item={{
+        id: `mcp_proposal:${proposalId}`,
+        source: isMethod ? "keel_method_proposal" : "keel_mcp_proposal",
+        severity: "warning",
+        host: proposal.host,
+        project: proposal.project,
+        title,
+        why: hint && isProse(hint) ? `${summary} ${hint}` : summary,
+        command_hint: hint && !isProse(hint) ? hint : undefined,
+        action_id: "mcp.proposal_decide",
+        action_params: { proposal_id: proposalId },
+        evidence_refs: proposal.evidence_refs,
+      }}
+    />
+  );
+}
+
+/** Branch prefixes Keel's milestone loops give their workers. */
+const MILESTONE_BRANCHES = ["keel/milestone/", "keel/build/"];
+
+/**
+ * The milestone ids a worker belongs to: its CLI lease, a Keel milestone
+ * branch (`keel/milestone/<id>`), or the loop record whose branch it runs on.
+ */
+function workerMilestones(
+  branch: string | undefined,
+  milestone: string | undefined,
+  loops: Api[],
+): Set<string> {
+  const ids = new Set<string>();
+  if (milestone) ids.add(milestone);
+  if (!branch) return ids;
+  for (const prefix of MILESTONE_BRANCHES)
+    if (branch.startsWith(prefix) && branch.length > prefix.length)
+      ids.add(branch.slice(prefix.length));
+  for (const loop of loops)
+    if (loop?.branch === branch && loop.milestone_id)
+      ids.add(String(loop.milestone_id));
+  return ids;
+}
+
+/**
+ * The open decision that belongs to one worker, if the queue names it. Matches
+ * the decision feed's real shapes: a top-level `worker_id` (or `worker_key`),
+ * an action's worker params, a `worker:<key>` id, or a milestone loop
+ * (`loop:<milestone>` or a `milestone` field) resolved through loop records.
+ */
+export function workerDecision(
+  items: Api[],
+  worker: { host: string; pid: number; id?: string; branch?: string },
+  milestone?: string,
+  loops: Api[] = [],
+): Api | null {
+  const key = worker.id ?? `${worker.host}:${worker.pid}`;
+  const referenced = items.find((item) => {
+    const ref = item?.worker_ref;
+    if (!ref || typeof ref !== "object") return false;
+    if (ref.host !== undefined && String(ref.host) !== worker.host)
+      return false;
+    return (
+      String(ref.worker_id) === key ||
+      (ref.host !== undefined && String(ref.worker_id) === String(worker.pid))
+    );
+  });
+  if (referenced) return referenced;
+  const milestones = workerMilestones(worker.branch, milestone, loops);
+  return (
+    items.find((item) => {
+      const params = object(item.action_params);
+      const pid = params.pid ?? item.pid;
+      const host = params.host ?? item.host;
+      return (
+        item.id === `worker:${key}` ||
+        item.worker_id === key ||
+        item.worker_key === key ||
+        params.worker_key === key ||
+        params.worker_id === key ||
+        (pid !== undefined &&
+          Number(pid) === worker.pid &&
+          String(host) === worker.host) ||
+        [...milestones].some(
+          (id) =>
+            item.id === `loop:${id}` ||
+            (typeof item.milestone === "string" && item.milestone === id),
+        )
+      );
+    }) ?? null
   );
 }
 
@@ -1423,11 +2160,14 @@ export function DecisionQueue({ c }: { c: Console }) {
         {!c.factory && <Command text="keel decisions --json" />}
       </>
     );
+  const actionKeys = decisionKeys(actionable, "act");
+  const noticeKeys = decisionKeys(notices, "notice");
   return (
     <>
+      <DecisionsStaleNotice c={c} />
       {actionable.length > 0 ? (
         actionable.map((item, index) => (
-          <DecisionCard key={`act-${index}`} c={c} item={item} />
+          <DecisionCard key={actionKeys[index]} c={c} item={item} />
         ))
       ) : extraMcp.length === 0 ? (
         <span className="hint">Nothing actionable waiting.</span>
@@ -1448,7 +2188,7 @@ export function DecisionQueue({ c }: { c: Console }) {
         <>
           <H3>Coverage &amp; status notices</H3>
           {notices.map((item, index) => (
-            <DecisionCard key={`notice-${index}`} c={c} item={item} />
+            <DecisionCard key={noticeKeys[index]} c={c} item={item} />
           ))}
         </>
       )}
@@ -1673,6 +2413,8 @@ export const actionLabels: Record<string, string> = {
   "experiment.run": "Run paired experiment",
   "experiment.propose": "Propose skill update",
   "mcp.proposal_decide": "Review MCP proposal",
+  "host.live_updates_enable": "Enable live updates",
+  "host.live_updates_remove": "Remove live updates helper",
 };
 
 const actionTiers: Record<string, ActionTier> = {
@@ -1709,6 +2451,8 @@ const actionTiers: Record<string, ActionTier> = {
   "experiment.run": "confirm",
   "experiment.propose": "preview",
   "mcp.proposal_decide": "preview",
+  "host.live_updates_enable": "confirm",
+  "host.live_updates_remove": "confirm",
 };
 
 export function actionTier(id: string, plan?: Api | null): ActionTier {
@@ -1994,6 +2738,69 @@ export function PlanPreviewDetails({ preview }: { preview: Api }) {
   );
 }
 
+/** How long the drawn check holds before the receipt replaces the plan. */
+const CHECK_HOLD_MS = 200;
+const prefersReducedMotion = () =>
+  typeof window.matchMedia === "function" &&
+  Boolean(window.matchMedia("(prefers-reduced-motion: reduce)")?.matches);
+
+const SUCCESS_STATUSES = new Set(["succeeded", "completed", "ok", "success"]);
+const PENDING_STATUSES = new Set([
+  "running",
+  "queued",
+  "pending",
+  "started",
+  "accepted",
+  "sent",
+]);
+const FAILURE_WORDS: Record<string, string> = {
+  failed: "Failed",
+  error: "Failed",
+  unavailable: "Unavailable",
+  auth_required: "Sign-in needed",
+  denied: "Denied",
+  rejected: "Rejected",
+  cancelled: "Cancelled",
+  canceled: "Cancelled",
+};
+
+/** What a confirm receipt's status means for the plan drawer. */
+export type ConfirmOutcome =
+  | { kind: "done" }
+  | { kind: "pending"; text: string }
+  | { kind: "failed"; word: string };
+
+/**
+ * Classify a receipt. Only an explicit success is "done"; running work stays
+ * pending (and on an SSH-polling host says it is waiting for the next check);
+ * everything else — failed, unavailable, sign-in needed or an unknown status —
+ * is a failure, never a success check.
+ */
+export function confirmOutcome(
+  status: unknown,
+  polling: boolean,
+): ConfirmOutcome {
+  const word = String(status ?? "")
+    .trim()
+    .toLowerCase();
+  if (SUCCESS_STATUSES.has(word)) return { kind: "done" };
+  if (PENDING_STATUSES.has(word))
+    return {
+      kind: "pending",
+      text: polling
+        ? "Sent · confirming on next check"
+        : "Still running · follow it in the result",
+    };
+  return {
+    kind: "failed",
+    word:
+      FAILURE_WORDS[word] ??
+      (word
+        ? words(word).replace(/^./, (first) => first.toUpperCase())
+        : "No result"),
+  };
+}
+
 // Step 1 plans the action and shows its exact command. Step 2 runs it only
 // after an explicit confirm from the interactive loopback console.
 function PlanBody({
@@ -2002,19 +2809,121 @@ function PlanBody({
   params,
   fallbackCommand,
   fallbackHost,
+  launch,
 }: {
   c: Console;
   id: string;
   params: Row;
   fallbackCommand?: string;
   fallbackHost?: string;
+  launch?: LaunchSummary;
 }) {
   const [plan, setPlan] = useState<Api | null>(null);
+  const planRef = useRef(plan);
+  planRef.current = plan;
   const [error, setError] = useState("");
-  const [status, setStatus] = useState("Nothing changes until you continue.");
+  const [rawStatus, setStatus] = useState(
+    "Nothing changes until you continue.",
+  );
   const [busy, setBusy] = useState(false);
+  // P2-7: Confirm shows a spinner, then a drawn check, then the receipt —
+  // the check only for a confirmed success.
+  const [rawPhase, setPhase] = useState<
+    "idle" | "running" | "done" | "pending" | "failed" | "bad"
+  >("idle");
+  const [retryable, setRetryable] = useState(false);
+  const [receipt, setReceipt] = useState<Api | null>(null);
+  const statusId = useId();
   const interactive = c.e.session?.interactive === true;
   const tier = actionTier(id, plan);
+  // A confirmation finishing after this drawer closed or was replaced must
+  // never open its result over the newer drawer.
+  const alive = useRef(true);
+  const holdTimer = useRef<number | undefined>(undefined);
+  const latest = useRef(c);
+  latest.current = c;
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      window.clearTimeout(holdTimer.current);
+    };
+  }, []);
+  const openResult = (result: Api) => {
+    const current = latest.current;
+    if (result.job_id) openJob(current, String(result.job_id));
+    else openReceipt(current, result);
+  };
+  const host = String(params.host ?? plan?.host ?? fallbackHost ?? "");
+  const polling = Boolean(host) && connectionMode(c.e, host) === "polling";
+  // A pending receipt follows its job: once refreshed job status is terminal,
+  // the spinner stops and the drawer settles on the job's outcome.
+  const settled =
+    rawPhase === "pending" && receipt?.job_id
+      ? confirmOutcome(receiptStatus(c.e.jobs, receipt), polling)
+      : null;
+  const phase =
+    settled?.kind === "done"
+      ? "done"
+      : settled?.kind === "failed"
+        ? "bad"
+        : rawPhase;
+  const status =
+    settled?.kind === "done"
+      ? "Done"
+      : settled?.kind === "failed"
+        ? settled.word
+        : (settled?.text ?? rawStatus);
+  const confirmPlan = async () => {
+    if (!plan) return;
+    const drawerSeq = c.drawer?.seq;
+    const planId = plan.plan_id;
+    const current = () =>
+      alive.current &&
+      latest.current.drawer?.seq === drawerSeq &&
+      planRef.current?.plan_id === planId;
+    setBusy(true);
+    setPhase("running");
+    setStatus("Running…");
+    try {
+      const result = await postJson("/api/actions/confirm", {
+        plan_id: planId,
+      });
+      // Evidence refreshes even when the drawer has moved on.
+      latest.current.refresh();
+      if (!current()) return;
+      setReceipt(result);
+      const outcome = confirmOutcome(result.status, polling);
+      if (outcome.kind === "pending") {
+        setPhase("pending");
+        setStatus(outcome.text);
+        return;
+      }
+      if (outcome.kind === "failed") {
+        setPhase("bad");
+        setStatus(outcome.word);
+        return;
+      }
+      setPhase("done");
+      setStatus("Done");
+      if (prefersReducedMotion()) openResult(result);
+      else
+        holdTimer.current = window.setTimeout(() => {
+          if (current()) openResult(result);
+        }, CHECK_HOLD_MS);
+    } catch (reason) {
+      if (!current()) return;
+      const used = reason instanceof Error && reason.message.includes("409");
+      setRetryable(!used);
+      setPhase("failed");
+      setStatus(
+        used
+          ? "This preview was already used. Open the action again."
+          : "Could not finish the action. The preview may have expired — try again.",
+      );
+      setBusy(false);
+    }
+  };
   const confirmLabel = actionConfirmLabel(id, params, plan);
   useEffect(() => {
     if (!interactive) return;
@@ -2090,6 +2999,7 @@ function PlanBody({
           : "Configuration preview";
   return (
     <>
+      {dispatch && launch && <LaunchPlanSummary launch={launch} />}
       {!dispatch && (
         <>
           {(preview?.run_host || fallbackHost) && (
@@ -2152,51 +3062,155 @@ function PlanBody({
       <Tags>
         <button
           type="button"
-          className="primary"
+          className={`primary confirm-button is-${phase}`}
           disabled={busy}
-          onClick={async () => {
-            setBusy(true);
-            setStatus("Running…");
-            try {
-              const receipt = await postJson("/api/actions/confirm", {
-                plan_id: plan.plan_id,
-              });
-              c.refresh();
-              if (receipt.job_id) openJob(c, String(receipt.job_id));
-              else openReceipt(c, receipt);
-            } catch (reason) {
-              setStatus(
-                reason instanceof Error && reason.message.includes("409")
-                  ? "This preview was already used. Open the action again."
-                  : "Could not finish the action. The preview may have expired — try again.",
-              );
-              setBusy(false);
-            }
-          }}
+          aria-describedby={statusId}
+          onClick={confirmPlan}
         >
+          {(phase === "running" || phase === "pending") && (
+            <LiveSpinner size={14} />
+          )}
+          {phase === "done" && <CheckDraw size={14} />}
           {confirmLabel}
         </button>
         <button type="button" onClick={() => c.close()}>
           Cancel
         </button>
       </Tags>
-      <p className="hint" role="status">
-        {status}
+      <p className="hint plan-status" role="status" id={statusId}>
+        {phase === "failed" ? (
+          <span className="delivery-receipt is-failed">
+            <StateGlyph state="Not delivered" decorative />
+            <span>Not delivered</span>
+            {retryable && (
+              <>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  className="link-button"
+                  onClick={confirmPlan}
+                >
+                  Retry
+                </button>
+              </>
+            )}
+            <span className="plan-status-detail">{status}</span>
+          </span>
+        ) : phase === "bad" || phase === "pending" ? (
+          <span className={`delivery-receipt is-${phase}`}>
+            {phase === "bad" ? (
+              <StateGlyph state="Failed" decorative />
+            ) : (
+              <StateGlyph state="Waiting" decorative />
+            )}
+            <span>{status}</span>
+            {receipt && (
+              <>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  className="link-button"
+                  onClick={() => openResult(receipt)}
+                >
+                  {receipt.job_id ? "Open job" : "Open result"}
+                </button>
+              </>
+            )}
+          </span>
+        ) : settled && receipt ? (
+          <span className="delivery-receipt is-done">
+            <span>{status}</span>
+            <span aria-hidden="true">·</span>
+            <button
+              type="button"
+              className="link-button"
+              onClick={() => openResult(receipt)}
+            >
+              Open job
+            </button>
+          </span>
+        ) : (
+          status
+        )}
       </p>
     </>
   );
 }
 
-export function openPlan(c: Console, id: string, params: Row = {}) {
+/** What the launch picker chose, named in plain words on the plan (P3-1). */
+export interface LaunchSummary {
+  host: string;
+  local: boolean;
+  agent: string;
+  /** Project name, or "" for a typed folder. */
+  project: string;
+  folder: string;
+  isolation: "worktree" | "folder";
+  model?: string;
+  effort?: string;
+}
+
+/** "on builder in payments-api, in a new worktree" */
+export function launchWords(launch: LaunchSummary): string {
+  const where = launch.local ? "this machine" : launch.host;
+  const what = launch.project || launch.folder;
+  const how =
+    launch.isolation === "worktree"
+      ? "in a new worktree"
+      : "in the existing folder";
+  return `on ${where} in ${what}, ${how}`;
+}
+
+function LaunchPlanSummary({ launch }: { launch: LaunchSummary }) {
+  return (
+    <section className="launch-plan" aria-label="Launch summary">
+      <p>
+        {harnessName(launch.agent)} will start {launchWords(launch)}.
+      </p>
+      <Values
+        rows={[
+          [
+            "Where",
+            !launch.local
+              ? launch.host
+              : launch.host === "This machine"
+                ? launch.host
+                : `${launch.host} (this machine)`,
+          ],
+          ["Agent", harnessName(launch.agent)],
+          ["Project", launch.project || null],
+          ["Folder", launch.folder],
+          [
+            "Isolation",
+            launch.isolation === "worktree"
+              ? "New worktree, your checkout stays untouched"
+              : "Existing folder, the agent edits it directly",
+          ],
+          ["Model", launch.model ?? null],
+          ["Reasoning effort", launch.effort ?? null],
+        ]}
+      />
+    </section>
+  );
+}
+
+export function openPlan(
+  c: Console,
+  id: string,
+  params: Row = {},
+  launch?: LaunchSummary,
+) {
   const key = `${id}:${JSON.stringify(params)}:${Date.now()}`;
   const body = (c: Console) => (
-    <PlanBody key={key} c={c} id={id} params={params} />
+    <PlanBody key={key} c={c} id={id} params={params} launch={launch} />
   );
   // A read-only console cannot start anything, so it keeps the action's name.
   if (id === "job.dispatch" && c.e.session?.interactive === true)
     c.open(
       "Start a worker",
-      `Ready to start: ${harnessName(String(params.agent))} in ${params.cwd}`,
+      launch
+        ? `Ready to start: ${harnessName(launch.agent)} ${launchWords(launch)}`
+        : `Ready to start: ${harnessName(String(params.agent))} in ${params.cwd}`,
       body,
     );
   else c.open(actionEyebrow(actionTier(id)), actionLabels[id] ?? id, body);
@@ -2232,6 +3246,19 @@ export function openReceipt(c: Console, receipt: Api) {
       </button>
     </>
   ));
+}
+
+/**
+ * A receipt's status, read through its job: a receipt for a detached job
+ * records "running" forever, so the job's own refreshed status wins.
+ */
+export function receiptStatus(jobs: Api[] | null | undefined, receipt: Api) {
+  const job = receipt.job_id
+    ? (Array.isArray(jobs) ? jobs : []).find(
+        (entry) => entry?.job_id === receipt.job_id,
+      )
+    : undefined;
+  return job?.status ?? receipt.status;
 }
 
 export const jobLive = (job: Api) =>
@@ -2270,10 +3297,7 @@ function JobsBody({ c }: { c: Console }) {
       {!jobs.length && <span className="hint">No detached jobs.</span>}
       <H3>Receipts · {receipts.length}</H3>
       {receipts.map((receipt) => {
-        // A receipt for a detached job records "running" forever; show the job's own status.
-        const status =
-          jobs.find((job) => job.job_id === receipt.job_id)?.status ??
-          receipt.status;
+        const status = receiptStatus(jobs, receipt);
         return (
           <article
             key={receipt.receipt_id}

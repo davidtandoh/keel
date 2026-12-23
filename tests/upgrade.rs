@@ -30,20 +30,50 @@ hosts:
   a-worker:
     profile: linux-worker
     connection: {kind: ssh, identity: worker.example}
-    capabilities: [omnigent, firstmate]
+    capabilities: [control-plane, coordinator]
   b-worker:
     profile: linux-worker
     connection: {kind: ssh, identity: second.example}
-    capabilities: [omnigent, firstmate]
+    capabilities: [control-plane, coordinator]
   opt-out:
     profile: laptop
     connection: {kind: ssh, identity: skip.example}
   z-station:
     profile: station
     connection: {kind: ssh, identity: station.example}
-    capabilities: [omnigent, firstmate]
+    capabilities: [control-plane, coordinator]
 topology:
-  control_plane: {omnigent_host: z-station, exposure: localhost}
+  control_plane: {host: z-station, exposure: localhost}
+"#,
+        );
+        fixture.write(
+            "components.lock.yaml",
+            r#"
+schema_version: "2"
+components:
+  console:
+    version: "1.0.0"
+    upstream: "https://example.org/upstream/console.git"
+    binary_name: console
+    applies_to: {capabilities: [control-plane]}
+    upgrade:
+      station:
+        preflight: [svc-manager, upgrade, --dry-run]
+        apply: [svc-manager, upgrade, --ref, "{ref}", --json]
+        verify: [svc-manager, current]
+        rollback: [svc-manager, rollback, "{old_ref}"]
+        state_path: ~/.local/state/svc-manager/jobs
+      linux_worker:
+        wrapper: /usr/local/sbin/fleet-upgrade-console
+        commit_path: /opt/console/current/commit
+  lead:
+    version: "1.0.0"
+    upstream: "https://example.org/upstream/lead.git"
+    binary_name: lead
+    applies_to: {capabilities: [coordinator]}
+    upgrade:
+      darwin: {checkout: ~/workspace/lead}
+      linux: {checkout: ~/workspace/lead}
 "#,
         );
         fixture.write(
@@ -65,7 +95,7 @@ case "$2" in
   *'uname -s'*)
     printf 'probe %s\n' "$host" >>calls
     os=Linux
-    [ "$host" != station.example ] || os=Darwin
+    [ "$host" != station.example ] || [ "$KEEL_TEST_CASE" = linux_station ] || os=Darwin
     disk=107374182400
     [ "$KEEL_TEST_CASE:$host" != low_disk:second.example ] || disk=1024
     printf 'os\t%s\narch\tx86_64\nhostname\t%s\nfree_disk_bytes\t%s\n' "$os" "$host" "$disk"
@@ -74,42 +104,53 @@ case "$2" in
     # Run the real remote program with only the worker installation paths mapped
     # into the fixture. The executable, sudo policy and receipts are stubs.
     export KEEL_TEST_HOST="$host"
-    command=$(printf '%s' "$2" | sed "s|/usr/local/sbin/fleet-upgrade-omnigent|$HOME/fleet-upgrade-omnigent|g; s|/opt/omnigent/current/commit|$HOME/commit|g")
+    command=$(printf '%s' "$2" | sed "s|/usr/local/sbin/fleet-upgrade-console|$HOME/fleet-upgrade-console|g; s|/opt/console/current/commit|$HOME/commit|g")
     exec sh -c "$command"
     ;;
 esac
 "#,
         );
         fixture.write(
-            "agent-kit",
+            "svc-manager",
             r#"#!/bin/sh
 set -eu
-[ "$1" = observe ] && [ "$2" = --state-dir ] && [ "$3" = "$HOME/.agents/state/observation" ] && [ "$4" = serve ]
-case "$5:$6" in
+jobs="$HOME/.local/state/svc-manager/jobs"
+case "$1:${2:-}" in
   upgrade:--dry-run)
     printf 'preview station\n' >>calls
     printf '{"status":"planned"}\n'
     ;;
   upgrade:--ref)
-    printf 'apply station %s\n' "$7" >>calls
-    [ "$8" = --json ]
+    printf 'apply station %s\n' "$3" >>calls
+    [ "$4" = --json ]
     case "$KEEL_TEST_CASE" in
       apply_failed) printf '{"status":"failed","reason":"candidate_build_failed"}\n'; exit 2 ;;
-      queued|queued_rollback)
+      wrong_commit) printf '{"status":"upgraded","commit":"%s"}\n' "$3" ;;
+      queued|queued_late|queued_rollback)
         job=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-        mkdir -p "$3/serve/upgrade-jobs/$job"
-        if [ "$KEEL_TEST_CASE" = queued ]; then
-          printf '{"status":"upgraded","commit":"%s","job":"%s"}\n' "$7" "$job"
+        mkdir -p "$jobs/$job"
+        if [ "$KEEL_TEST_CASE" != queued_rollback ]; then
+          printf '%s' "$3" >"$HOME/commit"
+          printf '{"status":"upgraded","commit":"%s","job":"%s"}\n' "$3" "$job"
         else
           printf '{"status":"rolled_back","rollback":"healthy","reason":"health_check_failed","job":"%s"}\n' "$job"
-        fi >"$3/serve/upgrade-jobs/$job/result.json"
+        fi >"$jobs/$job/staged.json"
+        if [ "$KEEL_TEST_CASE" = queued_late ]; then
+          printf '{"status":"building","job":"%s"}\n' "$job" >"$jobs/$job/result.json"
+          (sleep 1; mv "$jobs/$job/staged.json" "$jobs/$job/result.json") >/dev/null 2>&1 &
+        else
+          mv "$jobs/$job/staged.json" "$jobs/$job/result.json"
+        fi
         printf '{"status":"queued","job":"%s"}\n' "$job"
         ;;
-      *) printf '{"status":"upgraded","commit":"%s","health":{"info":"passed"}}\n' "$7" ;;
+      *)
+        printf '%s' "$3" >"$HOME/commit"
+        printf '{"status":"upgraded","commit":"%s","health":{"info":"passed"}}\n' "$3"
+        ;;
     esac
     ;;
-  cli-link:--check)
-    printf '{"status":"current","first":{"commit":"%s"}}\n' "$KEEL_TEST_OLD_SHA"
+  current:)
+    printf '{"status":"current","commit":"%s"}\n' "$(cat "$HOME/commit")"
     ;;
   *) exit 4 ;;
 esac
@@ -124,22 +165,23 @@ shift
 if [ "$1" = -l ]; then
   shift
   printf 'policy %s\n' "$KEEL_TEST_HOST" >>calls
-  [ "$1" = "$HOME/fleet-upgrade-omnigent" ] && [ "$2" = "$KEEL_TEST_SHA" ]
+  [ "$1" = "$HOME/fleet-upgrade-console" ] && [ "$2" = "$KEEL_TEST_SHA" ]
   [ "$KEEL_TEST_CASE:$KEEL_TEST_HOST" != denied:second.example ]
 else
-  [ "$1" = "$HOME/fleet-upgrade-omnigent" ] && [ "$2" = "$KEEL_TEST_SHA" ]
+  [ "$1" = "$HOME/fleet-upgrade-console" ] && [ "$2" = "$KEEL_TEST_SHA" ]
   printf 'apply %s %s\n' "$KEEL_TEST_HOST" "$2" >>calls
+  printf '%s' "$2" >"$HOME/commit"
   printf '{"old_sha":"%s","new_sha":"%s","status":"upgraded"}\n' "$KEEL_TEST_OLD_SHA" "$2"
 fi
 "#,
         );
-        for name in ["ssh", "agent-kit", "sudo"] {
+        for name in ["ssh", "svc-manager", "sudo"] {
             fixture.executable(name);
         }
         for host in ["station.example", "worker.example", "second.example"] {
             fs::create_dir(fixture.0.join(host)).unwrap();
             fixture.write(&format!("{host}/commit"), OLD_SHA);
-            let wrapper = format!("{host}/fleet-upgrade-omnigent");
+            let wrapper = format!("{host}/fleet-upgrade-console");
             fixture.write(&wrapper, "#!/bin/sh\nexit 99\n");
             fixture.executable(&wrapper);
         }
@@ -201,7 +243,7 @@ fi
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 
-    fn firstmate_repos(&self) -> (String, String) {
+    fn checkout_repos(&self) -> (String, String) {
         self.write(
             "fleet.yaml",
             r#"
@@ -211,12 +253,12 @@ hosts:
   worker:
     profile: linux-worker
     connection: {kind: ssh, identity: worker.example}
-    capabilities: [firstmate]
-    firstmate_checkout: "~/custom worktree"
+    capabilities: [coordinator]
+    coordinator_checkout: "~/custom worktree"
   station:
     profile: station
     connection: {kind: ssh, identity: station.example}
-    capabilities: [firstmate]
+    capabilities: [coordinator]
 "#,
         );
         fs::create_dir(self.0.join("origin")).unwrap();
@@ -279,7 +321,7 @@ fn invalid_refs_never_contact_hosts() {
         "123",
         " abc",
     ] {
-        assert!(!fixture.run("omnigent", sha, "", true).status.success());
+        assert!(!fixture.run("console", sha, "", true).status.success());
     }
     assert!(fixture.calls().is_empty());
 }
@@ -287,7 +329,7 @@ fn invalid_refs_never_contact_hosts() {
 #[test]
 fn dry_run_preflights_in_order_without_applying() {
     let fixture = Fixture::new();
-    let report = receipt(&fixture.run("omnigent", SHA, "", false), true);
+    let report = receipt(&fixture.run("console", SHA, "", false), true);
     assert_eq!(report["mode"], "dry_run");
     assert_eq!(report["hosts"][0]["id"], "z-station");
     assert_eq!(report["hosts"][1]["id"], "a-worker");
@@ -307,7 +349,7 @@ fn worker_preflight_failure_prevents_any_apply() {
         ("low_disk", "insufficient_disk"),
     ] {
         let fixture = Fixture::new();
-        let report = receipt(&fixture.run("omnigent", SHA, case, true), false);
+        let report = receipt(&fixture.run("console", SHA, case, true), false);
         assert_eq!(report["status"], "preflight_failed");
         assert_eq!(report["hosts"][2]["preflight"], "failed");
         assert!(
@@ -323,8 +365,8 @@ fn worker_preflight_failure_prevents_any_apply() {
 #[test]
 fn missing_wrapper_does_not_invoke_sudo() {
     let fixture = Fixture::new();
-    fs::remove_file(fixture.0.join("worker.example/fleet-upgrade-omnigent")).unwrap();
-    let report = receipt(&fixture.run("omnigent", SHA, "", true), false);
+    fs::remove_file(fixture.0.join("worker.example/fleet-upgrade-console")).unwrap();
+    let report = receipt(&fixture.run("console", SHA, "", true), false);
     assert_eq!(report["hosts"][1]["detail"], "sudo_wrapper_missing");
     assert!(!fixture.calls().contains("policy worker.example"));
     assert!(fixture.calls().contains("policy second.example"));
@@ -334,7 +376,7 @@ fn missing_wrapper_does_not_invoke_sudo() {
 #[test]
 fn station_apply_failure_stops_before_worker_apply() {
     let fixture = Fixture::new();
-    let report = receipt(&fixture.run("omnigent", SHA, "apply_failed", true), false);
+    let report = receipt(&fixture.run("console", SHA, "apply_failed", true), false);
     assert_eq!(report["status"], "apply_failed");
     assert_eq!(report["hosts"][0]["status"], "failed");
     assert_eq!(report["hosts"][1]["status"], "skipped");
@@ -344,8 +386,8 @@ fn station_apply_failure_stops_before_worker_apply() {
 #[test]
 fn successful_apply_emits_one_ordered_receipt() {
     let fixture = Fixture::new();
-    let report = receipt(&fixture.run("omnigent", SHA, "", true), true);
-    assert_eq!(report["component"], "omnigent");
+    let report = receipt(&fixture.run("console", SHA, "", true), true);
+    assert_eq!(report["component"], "console");
     assert_eq!(report["target_sha"], SHA);
     assert_eq!(report["mode"], "apply");
     assert_eq!(report["status"], "upgraded");
@@ -361,10 +403,7 @@ fn successful_apply_emits_one_ordered_receipt() {
 #[test]
 fn queued_station_result_controls_worker_apply() {
     let fixture = Fixture::new();
-    let report = receipt(
-        &fixture.run("omnigent", SHA, "queued_rollback", true),
-        false,
-    );
+    let report = receipt(&fixture.run("console", SHA, "queued_rollback", true), false);
     assert_eq!(report["status"], "apply_failed");
     assert_eq!(report["hosts"][0]["new_sha"], OLD_SHA);
     assert!(
@@ -375,27 +414,98 @@ fn queued_station_result_controls_worker_apply() {
     );
     assert!(!fixture.calls().contains("apply worker.example"));
 
-    let report = receipt(&fixture.run("omnigent", SHA, "queued", true), true);
-    assert_eq!(report["hosts"][0]["new_sha"], SHA);
-    assert!(fixture.calls().contains("apply worker.example"));
+    assert_eq!(
+        report["hosts"][0]["rollback_hint"],
+        format!("'svc-manager' 'rollback' '{OLD_SHA}'")
+    );
+
+    // A late atomic rename must wake the watcher.
+    for case in ["queued", "queued_late"] {
+        let fixture = Fixture::new();
+        let report = receipt(&fixture.run("console", SHA, case, true), true);
+        assert_eq!(report["hosts"][0]["new_sha"], SHA);
+        assert!(fixture.calls().contains("apply worker.example"));
+    }
 }
 
-const STATION_REPO: &str = "station.example/workspace/firstmate";
+#[test]
+fn verification_overrides_an_owner_receipt_that_names_the_wrong_commit() {
+    let fixture = Fixture::new();
+    let report = receipt(&fixture.run("console", SHA, "wrong_commit", true), false);
+    assert_eq!(report["status"], "apply_failed");
+    assert_eq!(report["hosts"][0]["new_sha"], OLD_SHA);
+    assert_eq!(report["hosts"][0]["detail"], "upgrade_sha_mismatch");
+    assert!(!fixture.calls().contains("apply worker.example"));
+}
+
+#[test]
+fn control_plane_hosts_are_not_tied_to_one_operating_system() {
+    let fixture = Fixture::new();
+    let report = receipt(&fixture.run("console", SHA, "linux_station", true), true);
+    assert_eq!(report["hosts"][0]["id"], "z-station");
+    assert_eq!(report["hosts"][0]["new_sha"], SHA);
+}
+
+#[test]
+fn undeclared_steps_and_components_fail_before_any_apply() {
+    let fixture = Fixture::new();
+    let lock = fs::read_to_string(fixture.0.join("components.lock.yaml")).unwrap();
+    fixture.write(
+        "components.lock.yaml",
+        &lock.replace("      linux_worker:", "      laptop:"),
+    );
+    let report = receipt(&fixture.run("console", SHA, "", true), false);
+    assert_eq!(report["status"], "preflight_failed");
+    assert!(
+        report["hosts"][1]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("components.console.upgrade")
+    );
+    assert!(!fixture.calls().contains("apply "));
+
+    let before = fixture.calls();
+    assert!(!fixture.run("absent", SHA, "", true).status.success());
+    for (from, to) in [
+        // Shells and interpreters never run from a lockfile.
+        ("[svc-manager, upgrade, --dry-run]", "[sh, -c, id]"),
+        ("[svc-manager, upgrade, --dry-run]", "[/usr/bin/env, id]"),
+        // The approved commit must reach the owner.
+        ("\"{ref}\"", "latest"),
+        ("\"{ref}\"", "\"{ref}-{unknown}\""),
+        ("state_path: ~/.local", "state_path: ~/../other"),
+        ("wrapper: /usr", "wrapper: usr"),
+        (
+            "wrapper: /usr/local/sbin/fleet-upgrade-console",
+            "wrapper: /usr/local/sbin/x\n        checkout: ~/x",
+        ),
+    ] {
+        assert!(lock.contains(from), "{from}");
+        fixture.write("components.lock.yaml", &lock.replace(from, to));
+        assert!(
+            !fixture.run("console", SHA, "", true).status.success(),
+            "admitted {to}"
+        );
+    }
+    assert_eq!(fixture.calls(), before);
+}
+
+const STATION_REPO: &str = "station.example/workspace/lead";
 const WORKER_REPO: &str = "worker.example/custom worktree";
 
 #[test]
-fn firstmate_dirty_worker_blocks_even_the_station_fetch() {
+fn checkout_dirty_worker_blocks_even_the_station_fetch() {
     let fixture = Fixture::new();
-    let (old, new) = fixture.firstmate_repos();
+    let (old, new) = fixture.checkout_repos();
     fixture.write(&format!("{WORKER_REPO}/untracked"), "local changes");
-    let report = receipt(&fixture.run("firstmate", &new, "", true), false);
+    let report = receipt(&fixture.run("lead", &new, "", true), false);
     assert_eq!(report["status"], "preflight_failed");
     assert_eq!(report["hosts"][0]["old_sha"], old);
     assert!(
         report["hosts"][1]["detail"]
             .as_str()
             .unwrap()
-            .contains("firstmate_dirty_worktree")
+            .contains("checkout_dirty_worktree")
     );
     assert_eq!(
         fixture.git(STATION_REPO, &["rev-parse", "origin/main"]),
@@ -405,27 +515,27 @@ fn firstmate_dirty_worker_blocks_even_the_station_fetch() {
 }
 
 #[test]
-fn firstmate_applies_only_with_apply_and_refuses_to_move_head_backward() {
+fn checkout_applies_only_with_apply_and_refuses_to_move_head_backward() {
     let fixture = Fixture::new();
-    let (old, new) = fixture.firstmate_repos();
-    let dry = receipt(&fixture.run("firstmate", &new, "", false), true);
+    let (old, new) = fixture.checkout_repos();
+    let dry = receipt(&fixture.run("lead", &new, "", false), true);
     assert_eq!(dry["hosts"][0]["old_sha"], old);
     assert_eq!(
         fixture.git(STATION_REPO, &["rev-parse", "origin/main"]),
         old
     );
-    let applied = receipt(&fixture.run("firstmate", &new, "", true), true);
+    let applied = receipt(&fixture.run("lead", &new, "", true), true);
     for (i, repo) in [STATION_REPO, WORKER_REPO].iter().enumerate() {
         assert_eq!(applied["hosts"][i]["new_sha"], new);
         assert_eq!(fixture.git(repo, &["rev-parse", "HEAD"]), new);
     }
-    let backwards = receipt(&fixture.run("firstmate", &old, "", true), false);
+    let backwards = receipt(&fixture.run("lead", &old, "", true), false);
     assert_eq!(backwards["status"], "apply_failed");
     assert!(
         backwards["hosts"][0]["detail"]
             .as_str()
             .unwrap()
-            .contains("firstmate_not_fast_forward")
+            .contains("checkout_not_fast_forward")
     );
     assert_eq!(backwards["hosts"][1]["status"], "skipped");
 }

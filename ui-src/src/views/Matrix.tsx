@@ -31,11 +31,15 @@ import {
 } from "../components/icons";
 import { AddMachineModal } from "../components/AddMachineModal";
 import {
+  HostConnectionCue,
   HostMark,
   PeerHealthPills,
+  connectionMode,
   hostHealth,
   hostOs,
+  machineTints,
 } from "../components/PeerHealth";
+import { groupClass } from "../lib/groupTint";
 import { RunAction } from "../components/RunAction";
 import {
   Bullets,
@@ -52,7 +56,6 @@ import {
 } from "../components/kit";
 import {
   escapementDiagram,
-  Motion,
   stackDiagram,
   type EscapementModel,
 } from "../stage/stageEngine";
@@ -272,6 +275,10 @@ function Accounts({ c }: { c: Console }) {
   const accounts = c.e.accounts;
   const profiles: Api[] = accounts?.profiles ?? [];
   const hosts: Api[] = accounts?.hosts ?? [];
+  const tints = machineTints(
+    c.e,
+    hosts.map(({ host }) => String(host)),
+  );
   const waiting = profiles.filter((profile) => profile.needs_attention).length;
   const tracingConfigured =
     Boolean(c.e.shell?.topology?.tracing) &&
@@ -311,9 +318,14 @@ function Accounts({ c }: { c: Console }) {
               <tr>
                 <th>Account</th>
                 {hosts.map(({ host, reachable }) => (
-                  <th key={host} scope="col">
-                    <HostMark os={hostOs(c.e, host)} className="inline-icon" />
-                    {short(host, 22)}{" "}
+                  <th
+                    key={host}
+                    scope="col"
+                    className={`mx-host ${groupClass(tints, host)}`}
+                  >
+                    <span className="group-swatch" aria-hidden="true" />
+                    <HostLink c={c} host={host} />{" "}
+                    <HostConnectionCue mode={connectionMode(c.e, host)} />
                     {!reachable && <Pill tone="bad">Unreachable</Pill>}
                   </th>
                 ))}
@@ -588,6 +600,7 @@ function Drift({ c }: { c: Console }) {
   const [cell, setCell] = useState("");
   const [grid, setGrid] = useState(false);
   const hosts = declaredHosts(c.e.shell?.hosts_meta);
+  const tints = machineTints(c.e, hosts);
   const tools = useMemo(() => Object.entries(toolMatrix(c.e)), [c.e]);
   const cells = tools.map(([, tool]) => driftCells(tool, hosts));
   return (
@@ -637,14 +650,12 @@ function Drift({ c }: { c: Console }) {
             <tbody>
               {hosts.map((host, row) => (
                 <tr key={host}>
-                  <th scope="row">
-                    <span className="drift-host" title={host}>
-                      <HostMark
-                        os={hostOs(c.e, host)}
-                        className="inline-icon"
-                      />
-                      {short(host, 22)}
+                  <th scope="row" className={groupClass(tints, host)}>
+                    <span className="drift-host">
+                      <span className="group-swatch" aria-hidden="true" />
+                      <HostLink c={c} host={host} />
                     </span>
+                    <HostConnectionCue mode={connectionMode(c.e, host)} />
                     <PeerHealthPills health={hostHealth(c.e, host)} />
                   </th>
                   {tools.map(([name, tool], column) => (
@@ -1001,8 +1012,30 @@ function Stack({ c }: { c: Console }) {
       openComponent(latest.current, slot);
     });
     diagram.current = built;
-    frame.current?.replaceChildren(built.root);
-    return () => built.root.remove();
+    const target = frame.current;
+    target?.replaceChildren(built.root);
+    // The stack's viewBox shrinks with its column, so its labels are set in
+    // user units that render at no less than the 12px type floor.
+    const fit = () => {
+      const scale = (
+        built.root as unknown as SVGGraphicsElement
+      ).getScreenCTM?.()?.a;
+      if (target && scale && scale > 0)
+        target.style.setProperty(
+          "--stack-text",
+          `${Math.max(12, Math.ceil((12 / scale) * 10) / 10)}px`,
+        );
+    };
+    fit();
+    const observer =
+      typeof ResizeObserver === "function" && target
+        ? new ResizeObserver(fit)
+        : null;
+    if (target) observer?.observe(target);
+    return () => {
+      observer?.disconnect();
+      built.root.remove();
+    };
   }, []);
   useEffect(() => {
     diagram.current?.update(entries);
@@ -1215,16 +1248,34 @@ function Schedules({ c }: { c: Console }) {
       </header>
       {schedules.length > 0 && (
         <Mount
-          build={() => {
-            Motion.kick();
-            return escapementDiagram(scheduleModel(schedules, span), (id) =>
+          build={() =>
+            escapementDiagram(scheduleModel(schedules, span), (id) =>
               openSchedule(c, id),
-            );
-          }}
+            )
+          }
           deps={[JSON.stringify(schedules), span]}
         />
       )}
     </article>
+  );
+}
+
+/**
+ * A machine name that opens the shared host inspector, where live updates
+ * can be retried or the helper removed, healthy or not.
+ */
+function HostLink({ c, host }: { c: Console; host: string }) {
+  return (
+    <button
+      type="button"
+      className="host-link"
+      title={`${host}: open machine details`}
+      onClick={() => openHost(c, host)}
+    >
+      <HostMark os={hostOs(c.e, host)} className="inline-icon" />
+      {short(host, 22)}
+      <span className="sr-only"> details</span>
+    </button>
   );
 }
 

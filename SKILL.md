@@ -33,7 +33,7 @@ brew install davidtandoh/tap/keel
 Downloads the release archive for your OS/arch, verifies `SHA256SUMS`, and atomically installs into `$HOME/.local/bin`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/davidtandoh/keel/main/packaging/install.sh | sh -s -- --repo davidtandoh/keel --version v0.1.1
+curl -fsSL https://raw.githubusercontent.com/davidtandoh/keel/main/packaging/install.sh | sh -s -- --repo davidtandoh/keel --version v0.2.0
 ```
 
 If `$HOME/.local/bin` is not in `PATH`, add `export PATH="$HOME/.local/bin:$PATH"` to the user's shell profile (only after confirming with the user) and in the current shell session.
@@ -53,7 +53,7 @@ keel doctor
 ```
 
 - On a fresh machine with no `~/.config/keel/fleet.yaml`, Keel uses local defaults automatically—no config file is required on day one.
-- If the user wants an explicit manifest on disk, preview with `keel init --profile laptop --output ~/.config/keel/fleet.yaml` and add `--apply` after confirming (or use `keel init --write` if `keel init --help` lists `--write`).
+- `keel init` is non-interactive by default and prints a YAML preview without prompting (there is no `--non-interactive` flag). To write a manifest on disk, use `keel init --write` (creates `~/.config/keel/fleet.yaml` without overwriting) or `keel init --profile laptop --output ~/.config/keel/fleet.yaml --apply` after confirming.
 
 ## 4. Launch Keel Studio
 
@@ -63,7 +63,7 @@ Start Studio locally:
 keel ui
 ```
 
-Tell the user to open `http://127.0.0.1:7420` in their browser. Pass `keel ui --read-only` if they prefer loopback controls locked.
+Tell the user to open `http://127.0.0.1:7420` in their browser. Pass `keel ui --read-only` if they prefer loopback controls locked. On `main` and source builds, `keel ui --demo` serves synthetic fixture data offline.
 
 ## 5. Optional — Expand to always-on SSH / Tailscale machines
 
@@ -87,7 +87,7 @@ Keel connects to additional macOS workstations and Linux servers agentlessly ove
      keel host add --help
      ```
 
-     Adding a host creates `~/.config/keel/fleet.yaml` automatically if needed (when applying on `v0.1.1`, run step 3's `keel init --apply` first if `fleet.yaml` does not exist yet).
+     Adding a host creates `~/.config/keel/fleet.yaml` automatically if needed (when applying on `v0.1.1`, run step 3's `keel init --profile laptop --output ~/.config/keel/fleet.yaml --apply` first if `fleet.yaml` does not exist yet).
 
      On a tailnet, Keel compares the `sshHostKeys` that Tailscale advertises for the peer with `~/.config/keel/known_hosts` and the live SSH key. If the preview reports a rotated or conflicting host key, stop and show the user both fingerprints. Confirm the rotation only when the user says the change is expected. **Machines** and **Workers** in Studio also show each peer's path (`Direct`, `Peer Relay` or `DERP`), `Offline` and `Key expires <7d` badges.
 
@@ -105,8 +105,9 @@ Keel connects to additional macOS workstations and Linux servers agentlessly ove
    For a redacted preview, call `keel_fleet_sync_plan` with no arguments.
    Set `include_profiles` to `false` to skip the profile snapshot.
    Check `tools/list` on the installed Model Context Protocol (MCP) server.
-   The current [registry](docs/cli-reference.md#model-context-protocol-mcp) has 23 tools.
-   Of these, 19 are read-only (18 Read tools and `keel_action_catalog`).
+   The current [registry](docs/cli-reference.md#model-context-protocol-mcp) has 25 tools.
+   Of these, 21 are read-only (20 Read tools and `keel_action_catalog`).
+   See the [capability matrix](docs/cli-reference.md#model-context-protocol-mcp) for intentional MCP exclusions and CLI-only commands.
    The two Propose tools store pending requests for human review.
    `keel_action_plan` saves a single-use grant. Get the user's approval
    for the preview before calling `keel_action_apply` with `apply: true`.

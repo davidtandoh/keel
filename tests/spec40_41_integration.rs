@@ -190,11 +190,10 @@ fn spec40_mcp_read_propose_and_act_end_to_end() -> Result<()> {
     let list_responses = mcp_exchange(&fixture, &list_requests)?;
     assert_eq!(list_responses.len(), 6);
 
-    // tools/list check: 23 tools with expected annotations
+    // Verify annotations; the exact inventory is covered by hooks_mcp_init.
     let tools = list_responses[1]["result"]["tools"]
         .as_array()
         .context("tools array")?;
-    assert_eq!(tools.len(), 23);
     for tool in tools {
         let name = tool["name"].as_str().context("tool name")?;
         let ro = !matches!(
@@ -467,6 +466,68 @@ fn spec41_cli_experiment_and_benchmark_run_with_live_context() -> Result<()> {
     anyhow::ensure!(!blocked.status.success(), "expected stop gate failure");
     assert!(String::from_utf8_lossy(&blocked.stdout).contains("control_stop_active"));
 
+    Ok(())
+}
+
+#[test]
+fn overflowing_proposal_inventory_is_visible_and_can_be_reduced_by_id() -> Result<()> {
+    let fixture = Fixture::new();
+    let health = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"keel_health_summary","arguments":{}}});
+    let responses = mcp_exchange(
+        &fixture,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"keel_propose_decision","arguments":{"category":"method","title":"Review","summary":"Evidence"}}}),
+        ],
+    )?;
+    let proposal = tool_payload(&responses[0])?;
+    let dir = fixture.root.join(".keel/mcp-proposals");
+    // Older writers could leave more pending records than the review limit.
+    for index in 0..128 {
+        let id = format!("{index:064x}");
+        let record = json!({"proposal_id":id,"tool":"keel_propose_decision","status":"pending_review","arguments":{"title":"Review"}});
+        fs::write(dir.join(format!("{id}.json")), serde_json::to_vec(&record)?)?;
+    }
+    let (mut server, addr) = fixture.ui(&[], None);
+    let decisions = get(addr, "/api/decisions");
+    assert!(
+        decisions["items"]
+            .as_array()
+            .context("items")?
+            .iter()
+            .any(|item| { item["id"] == "mcp_proposal_queue" && item["severity"] == "warning" })
+    );
+    for report in [decisions, get(addr, "/api/method-evidence")] {
+        assert!(report["mcp_proposals"].is_null());
+        assert!(report["mcp_proposals_error"].is_string());
+    }
+    let summary = mcp_exchange(&fixture, std::slice::from_ref(&health))?;
+    assert_eq!(
+        tool_payload(&summary[0])?["open_decisions"]["mcp_pending"],
+        Value::Null
+    );
+
+    let csrf = token(addr);
+    let plan = local_post(
+        addr,
+        "/api/actions/plan",
+        &csrf,
+        &json!({"action_id":"mcp.proposal_decide","params":{"proposal_id":proposal["proposal_id"],"approve":false}}),
+    );
+    assert_eq!(plan.code, 200, "{:?}", plan.body);
+    let receipt = local_post(
+        addr,
+        "/api/actions/confirm",
+        &csrf,
+        &json!({"plan_id":plan.body["plan_id"]}),
+    );
+    assert_eq!(receipt.body["status"], "succeeded");
+    let summary = mcp_exchange(&fixture, &[health])?;
+    assert_eq!(
+        tool_payload(&summary[0])?["open_decisions"]["mcp_pending"],
+        128
+    );
+    drop(server.stdin.take());
+    server.wait()?;
     Ok(())
 }
 

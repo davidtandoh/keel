@@ -126,10 +126,9 @@ fn project(value: &Value) -> Option<Trial> {
 
 pub(super) fn collect(home: Option<&Path>) -> Impact {
     let mut impact = Impact::default();
-    let Some(home) = home else {
+    let Some(root) = home.and_then(|home| keel::state_dir::for_home(home).ok()) else {
         return impact;
     };
-    let root = home.join(".keel");
     if let Some(text) = super::read(&root.join("session-latency.json"), super::CONFIG_BYTES) {
         if let Ok(report) = serde_json::from_str::<Value>(&text) {
             impact.measured_utc = report["measured_utc"]

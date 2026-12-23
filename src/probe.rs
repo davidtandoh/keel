@@ -4,9 +4,11 @@ use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+use keel::harnesses::{self, HARNESSES};
 use serde::Serialize;
 
 use crate::process::Target;
@@ -63,6 +65,8 @@ pub struct Metrics {
     pub swap_used_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub swap_total_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swap_io_quiet: Option<bool>,
     pub free_disk_bytes: Option<u64>,
     pub load_1m: Option<f64>,
     pub cpu_cores: Option<u32>,
@@ -240,7 +244,7 @@ pub fn system(target: Target<'_>, with_tools: bool) -> Result<System> {
     if with_tools {
         return status(target, None);
     }
-    let bytes = target.shell(SYSTEM_PROBE, &[], 12)?;
+    let bytes = target.shell(&SYSTEM_PROBE, &[], 12)?;
     let output = std::str::from_utf8(&bytes).context("probe output is not UTF-8")?;
     parse_system(output, false)
 }
@@ -331,7 +335,7 @@ fn read_diagnostic_with_extra(
     let deadline = target
         .deadline()
         .map_or(limit, |deadline| deadline.min(limit));
-    let bytes = target.shell(SYSTEM_PROBE, args, seconds)?;
+    let bytes = target.shell(&SYSTEM_PROBE, args, seconds)?;
     let output = std::str::from_utf8(&bytes).context("probe output is not UTF-8")?;
     if detailed && target.is_local() && output.lines().any(|line| line == "sample_proc\t1") {
         return parse_system_with_sample_and_extra(
@@ -463,6 +467,11 @@ fn parse_system_with_sample_and_extra(
             ram_used_bytes: used,
             swap_used_bytes,
             swap_total_bytes,
+            swap_io_quiet: fields.get("swap_io_quiet").and_then(|v| match *v {
+                "0" => Some(false),
+                "1" => Some(true),
+                _ => None,
+            }),
             free_disk_bytes: metric("free_disk_bytes"),
             load_1m: fields
                 .get("load_1m")
@@ -901,8 +910,29 @@ macro_rules! tool_paths {
 }
 pub(crate) use tool_paths;
 
+/// The host probe with worker names and helper rules filled in from the harness
+/// registry. Registry tests keep every inserted word safe inside single quotes.
+static SYSTEM_PROBE: LazyLock<String> = LazyLock::new(|| {
+    let names = harnesses::process_names().collect::<Vec<_>>().join(" ");
+    let rules: String = HARNESSES
+        .iter()
+        .filter_map(|harness| Some((harness, harness.daemon.as_ref()?)))
+        .map(|(harness, rule)| {
+            format!(
+                "{}) subcommands='{}'; value_flags='{}' ;;\n",
+                harness.processes.join("|"),
+                rule.subcommands.join(" "),
+                rule.value_flags.join(" ")
+            )
+        })
+        .collect();
+    SYSTEM_PROBE_TEMPLATE
+        .replace("@KEEL_WORKER_NAMES@", &names)
+        .replace("@KEEL_DAEMON_RULES@", &rules)
+});
+
 // Use the same probes locally and over SSH. Leave failed measurements empty.
-const SYSTEM_PROBE: &str = concat!(
+const SYSTEM_PROBE_TEMPLATE: &str = concat!(
     r#"
 set -eu
 swap_top=
@@ -914,6 +944,17 @@ esac
 count_workers=1
 if [ "${1:-}" = --skip-workers ]; then count_workers=; shift; fi
 top_pid=
+swap_window=
+psi_quiet() {
+  awk '/^some / {
+    for (i = 1; i <= NF; i++) if ($i == "avg10=0.00") found = 1
+  } END { exit !found }' /proc/pressure/memory 2>/dev/null
+}
+swap_pages() {
+  awk '$1 == "pswpin" { pin = $2 } $1 == "pswpout" { pout = $2 }
+    END { if (pin ~ /^[0-9]+$/ && pout ~ /^[0-9]+$/) print pin ":" pout }
+  ' /proc/vmstat 2>/dev/null
+}
 # Only inventory needs a temporary workspace. The memory-only path stays read-only.
 if [ "$#" -gt 0 ]; then
   probe_dir=$(mktemp -d) || exit 1
@@ -949,6 +990,20 @@ case "$os" in
         sub(/^avg10=/, "", $i); printf "psi_some_avg10\t%s\n", $i
       }
     }' /proc/pressure/memory 2>/dev/null || :
+    # Compare real swap-in/out counters only for a detailed inventory, when a
+    # fixed partition is at 85%+ and native PSI is explicitly quiet. The window
+    # overlaps the inventory below, so admission probes never pay for it.
+    if [ -n "$memory" ] && [ "$#" -gt 0 ] &&
+      printf '%s\n' "$mem_out" | awk -F '\t' '
+      $1 == "swap_used_bytes" { used = $2 }
+      $1 == "swap_total_bytes" { total = $2 }
+      END { exit !(total > 0 && used * 100 >= total * 85) }' && psi_quiet; then
+      swap_before=$(swap_pages) || swap_before=
+      if [ -n "$swap_before" ]; then
+        sleep 1 >/dev/null 2>&1 &
+        swap_window=$!
+      fi
+    fi
     if [ -n "$memory" ]; then
       df -PkT /tmp 2>/dev/null | awk 'NR == 2 && $2 == "tmpfs" && $4 ~ /^[0-9]+$/ { printf "tmpfs_tmp_bytes\t%.0f\n", $4 * 1024 }' || :
     fi
@@ -1018,11 +1073,52 @@ case "$os" in
     fi
     ;;
 esac
+# Match is_codex_daemon in workers_probe.py. Unreadable arguments count as a worker.
+# Linux keeps argument boundaries in /proc. Darwin ps joins arguments with spaces,
+# so a prompt that starts with a helper subcommand looks like that helper there.
+is_harness_daemon() {
+  subcommands=
+  value_flags=
+  case "$2" in
+    @KEEL_DAEMON_RULES@
+  esac
+  [ -n "$subcommands" ] || return 1
+  if [ -r "/proc/$1/cmdline" ]; then
+    head -c 4096 "/proc/$1/cmdline" 2>/dev/null | tr '\n\000' ' \n'
+  else
+    ps -ww -p "$1" -o args= 2>/dev/null | head -c 4096 | tr -s ' ' '\n'
+  fi | LC_ALL=C awk -v subcommands="$subcommands" -v value_flags="$value_flags" '
+    BEGIN {
+      n = split(subcommands, words, " "); for (i = 1; i <= n; i++) helper[words[i]] = 1
+      n = split(value_flags, words, " "); for (i = 1; i <= n; i++) takes_value[words[i]] = 1
+    }
+    $0 == "" { next }
+    !argv0 { argv0 = 1; next }
+    skip { skip = 0; next }
+    !end && $0 == "--" { end = 1; next }
+    !end && /^-/ { skip = ($0 in takes_value); next }
+    { found = ($0 in helper); exit }
+    END { exit !found }'
+}
 if [ -n "$count_workers" ] && command -v ps >/dev/null 2>&1; then
   # The final line carries ps status so a failed or partial listing cannot report spare slots.
-  { ps -axo comm= 2>/dev/null && echo complete || echo failed; } | awk '
-    /(^|\/)(claude|codex)$/ { n++ }
-    END { if (NR > 1 && $0 == "complete") printf "active_workers\t%d\n", n }' || :
+  workers=$({ ps -axo pid=,comm= 2>/dev/null && echo complete || echo failed; } | LC_ALL=C awk -v names='@KEEL_WORKER_NAMES@' '
+    BEGIN { n = split(names, words, " "); for (i = 1; i <= n; i++) worker[words[i]] = 1 }
+    { last = $0 }
+    /^ *[0-9]+ / {
+      pid = $1
+      sub(/^ *[0-9]+ +/, "")
+      sub(/^.*\//, "")
+      if ($0 in worker) rows = rows " " pid ":" $0
+    }
+    END { if (NR > 1 && last == "complete") print "complete" rows }') || workers=
+  if [ -n "$workers" ]; then
+    active=0
+    for worker in ${workers#complete}; do
+      is_harness_daemon "${worker%%:*}" "${worker#*:}" || active=$((active + 1))
+    done
+    printf 'active_workers\t%s\n' "$active"
+  fi
 fi
 
 df -Pk "${HOME:-/}" | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { printf "free_disk_bytes\t%.0f\n", $4 * 1024 }'
@@ -1177,14 +1273,53 @@ if [ "$#" -gt 0 ]; then
     wait "$top_pid" || :
     cat "$probe_dir/swap.rows"
   fi
+  # Missing or reset counters omit the reading. They never mean quiet.
+  if [ -n "$swap_window" ] && wait "$swap_window"; then
+    swap_after=$(swap_pages) || swap_after=
+    if [ -n "$swap_after" ] && psi_quiet; then
+      printf '%s:%s\n' "$swap_before" "$swap_after" | awk -F ':' '
+        $3 + 0 >= $1 + 0 && $4 + 0 >= $2 + 0 {
+          printf "swap_io_quiet\t%d\n", ($1 == $3 && $2 == $4)
+        }'
+    fi
+  fi
   for tool do cat "$probe_dir/$tool.row"; done
 fi
 "#
 );
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Run the real counter over a fixture process listing. Small fixture PIDs
+    /// move above the Linux PID limit so `/proc` cannot describe a real process.
+    pub(crate) fn count_workers(listing: &str, args: &str, status: &str) -> Result<Option<u32>> {
+        let listing: String = listing
+            .lines()
+            .map(|line| {
+                let (pid, comm) = line.trim_start().split_once(' ').unwrap_or((line, ""));
+                let pid = pid.parse::<u32>().unwrap_or_default();
+                let pid = if pid < 100 { 99_999_900 + pid } else { pid };
+                format!("{pid} {comm}\n")
+            })
+            .collect();
+        let script = format!(
+            r#"listing=$1; args=$2; status=$3; shift 3
+ps() {{
+  case "$*" in
+    *args=*) printf '%s\n' "$args" ;;
+    *) printf '%s' "$listing"; return "$status" ;;
+  esac
+}}
+{}"#,
+            *SYSTEM_PROBE
+        );
+        let bytes = Target::local().shell(&script, &[&listing, args, status], 12)?;
+        Ok(parse_system(std::str::from_utf8(&bytes)?, false)?
+            .metrics
+            .active_workers)
+    }
 
     #[test]
     fn listener_parsers_check_only_the_local_managed_socket() -> Result<()> {
@@ -1239,7 +1374,8 @@ ssh() {{
   printf 'OpenSSH_77.7\n'
   printf '%s' "$banner" >&2
 }}
-{SYSTEM_PROBE}"#
+{}"#,
+            *SYSTEM_PROBE
         );
         let oversized = format!("OpenSSH_9.9p2, {}\n", "x".repeat(257));
         for (banner, expected) in [
@@ -1282,9 +1418,10 @@ HOME="$tmp"
 PATH="/usr/bin:/bin"
 export HOME PATH
 (
-{SYSTEM_PROBE}
+{}
 )
-test ! -e "$HOME/.cache/tool""#
+test ! -e "$HOME/.cache/tool""#,
+            *SYSTEM_PROBE
         );
         let output = Target::local().shell(&script, &["codex", "firstmate"], 12)?;
         let report = parse_system(std::str::from_utf8(&output)?, true)?;
@@ -1355,17 +1492,100 @@ test "$(wc -c < "$probe_dir/git.version")" -eq 257
     #[test]
     fn worker_count_requires_a_complete_process_listing() -> Result<()> {
         for (listing, status, expected) in [
-            ("sh\n", "0", Some(0)),
-            ("sh\n/usr/bin/codex\nclaude\n", "0", Some(2)),
+            ("1 sh\n", "0", Some(0)),
+            ("1 sh\n 2 /usr/bin/codex\n3 claude\n", "0", Some(2)),
+            ("", "0", None),
             ("", "1", None),
-            ("codex\n", "1", None),
+            ("1 codex\n", "1", None),
         ] {
-            let script = format!(
-                "listing=$1; status=$2; shift 2\nps() {{ printf '%s' \"$listing\"; return \"$status\"; }}\n{SYSTEM_PROBE}"
-            );
-            let bytes = Target::local().shell(&script, &[listing, status], 12)?;
-            let system = parse_system(std::str::from_utf8(&bytes)?, false)?;
-            assert_eq!(system.metrics.active_workers, expected);
+            assert_eq!(count_workers(listing, "", status)?, expected, "{listing:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_count_matches_every_harness_process_by_basename() -> Result<()> {
+        for name in harnesses::process_names() {
+            let listing = format!("1 {name}\n22 /usr/local/bin/{name}\n");
+            assert_eq!(count_workers(&listing, "", "0")?, Some(2), "{name}");
+        }
+        let mixed = "1 agy\n2 antigravity\n3 kiro-cli\n4 kiro-cli-chat\n5 /usr/local/bin/agy\n\
+                     6 /Applications/Agent Tools/claude\n";
+        assert_eq!(count_workers(mixed, "", "0")?, Some(6));
+        let others = "1 sh\n2 claude-helper\n3 omnigent\n4 my-agy\n5 /opt/codex/node\n\
+                      6 keel-loop\n7 coordinator\n8 complete\n";
+        assert_eq!(count_workers(others, "", "0")?, Some(0));
+        Ok(())
+    }
+
+    const HELPER_ARGV: &[(&[&str], bool)] = &[
+        (&["codex"], false),
+        (&["codex", "app-server", "--managed-daemon"], true),
+        (&["codex", "-c", "a=b", "--strict", "exec-server"], true),
+        (&["codex", "--config=a", "mcp-server"], true),
+        (&["codex", "--", "login"], true),
+        (&["codex", "--model", "login", "exec"], false),
+        (&["codex", "exec", "app-server"], false),
+        (&["codex", "resume", "abc"], false),
+    ];
+
+    #[test]
+    fn worker_count_excludes_harness_daemons() -> Result<()> {
+        for (argv, daemon) in HELPER_ARGV {
+            let count = count_workers("1 codex\n", &argv.join(" "), "0")?;
+            assert_eq!(count, Some(u32::from(!daemon)), "{argv:?}");
+        }
+        // Rules belong to one harness, and unreadable arguments still count.
+        assert_eq!(count_workers("1 agy\n", "agy login", "0")?, Some(1));
+        assert_eq!(count_workers("1 codex\n", "", "0")?, Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn worker_count_daemon_rules_agree_with_the_worker_roster() -> Result<()> {
+        let check = r#"
+import ast, json, sys
+wanted = {"CODEX_DAEMON_SUBCOMMANDS", "CODEX_VALUE_FLAGS", "is_codex_daemon"}
+tree = ast.parse(sys.argv[1])
+tree.body = [node for node in tree.body if getattr(node, "name", None) in wanted
+             or isinstance(node, ast.Assign) and node.targets[0].id in wanted]
+scope = {}
+exec(compile(tree, "workers_probe.py", "exec"), scope)
+print(json.dumps([scope["is_codex_daemon"](argv) for argv in json.loads(sys.argv[2])]))
+"#;
+        let argv: Vec<_> = HELPER_ARGV.iter().map(|(argv, _)| argv).collect();
+        let output = Command::new("python3")
+            .args(["-I", "-c", check, include_str!("workers_probe.py")])
+            .arg(serde_json::to_string(&argv)?)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let expected: Vec<_> = HELPER_ARGV.iter().map(|(_, daemon)| *daemon).collect();
+        assert_eq!(
+            serde_json::from_slice::<Vec<bool>>(&output.stdout)?,
+            expected
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn worker_count_keeps_linux_argument_boundaries() -> Result<()> {
+        use std::os::unix::process::CommandExt;
+        for (last, expected) in [("app-server", 0), ("login page is broken", 1)] {
+            // The shell blocks on its open stdin while the probe reads /proc.
+            let mut child = Command::new("sh")
+                .arg0("codex")
+                .args(["-c", "read -r line; :", last])
+                .stdin(std::process::Stdio::piped())
+                .spawn()?;
+            let count = count_workers(&format!("{} codex\n", child.id()), "", "0");
+            drop(child.stdin.take());
+            child.wait()?;
+            assert_eq!(count?, Some(expected), "{last}");
         }
         Ok(())
     }
@@ -1578,5 +1798,67 @@ test "$(wc -c < "$probe_dir/git.version")" -eq 257
         assert_eq!(linux_partition.metrics.swap_used_bytes, Some(2 * gib));
         assert_eq!(linux_partition.metrics.swap_total_bytes, Some(8 * gib));
         assert_eq!(linux_partition.metrics.active_memory_pressure, Some(false));
+    }
+    #[test]
+    fn swap_io_window_runs_only_for_detailed_inventory() -> Result<()> {
+        let detailed = &["--memory", "--status", "git"][..];
+        for (args, after, expected) in [
+            (&[][..], "7 9", None),
+            (&["--memory"][..], "7 9", None),
+            (detailed, "7 9", Some(true)),
+            (detailed, "7 10", Some(false)),
+            (detailed, "0 0", None),
+            (detailed, "", None),
+        ] {
+            // Replace the one-second window with the counters seen at its end.
+            let probe = SYSTEM_PROBE
+                .replace("/proc/meminfo", "\"$tmp/meminfo\"")
+                .replace("/proc/pressure/memory", "\"$tmp/psi\"")
+                .replace("/proc/vmstat", "\"$tmp/vmstat\"")
+                .replace("sleep 1 >/dev/null 2>&1 &", "counters $after &");
+            let script = format!(
+                r#"
+after=$1; shift
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+uname() {{ echo Linux; }}
+git() {{ echo 'git version 1'; }}
+counters() {{
+  : > "$tmp/window"
+  printf 'pswpin %s\npswpout %s\n' "${{1:-}}" "${{2:-}}" > "$tmp/vmstat"
+}}
+counters 7 9
+rm "$tmp/window"
+printf 'SwapTotal: 100 kB\nSwapFree: 2 kB\n' > "$tmp/meminfo"
+printf 'some avg10=0.00 avg60=0.00\n' > "$tmp/psi"
+(
+{probe}
+)
+[ ! -e "$tmp/window" ] || printf 'window\t1\n'
+"#
+            );
+            let mut argv = vec![after];
+            argv.extend(args);
+            let bytes = Target::local().shell(&script, &argv, 12)?;
+            let output = std::str::from_utf8(&bytes)?;
+            assert_eq!(output.contains("window\t1"), args == detailed, "{output}");
+            let system = parse_system(output, false)?;
+            assert_eq!(system.metrics.swap_io_quiet, expected, "{output}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn swap_io_observation_accepts_measured_values_only() {
+        let header = "os\tLinux\narch\tx86_64\nhostname\tfixture\n";
+        for (suffix, expected) in [
+            ("", None),
+            ("swap_io_quiet\t1\n", Some(true)),
+            ("swap_io_quiet\t0\n", Some(false)),
+            ("swap_io_quiet\tunknown\n", None),
+        ] {
+            let system = parse_system(&format!("{header}{suffix}"), false).unwrap();
+            assert_eq!(system.metrics.swap_io_quiet, expected);
+        }
     }
 }

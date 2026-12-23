@@ -167,6 +167,7 @@ esac
     let report = fixture.run(&["workers", "--config", "fleet.yaml", "--json"]);
     assert_eq!(report["hosts_probed"], 3);
     assert_eq!(report["hosts_unavailable"], json!(["offline"]));
+    assert_eq!(report["declared_hosts"], json!(["desk", "offline", "peer"]));
     assert_eq!(report["total_workers"], 1);
     assert_eq!(report["workers"][0]["host"], "peer");
 

@@ -225,6 +225,8 @@ fn worker_dispatch_respects_explicit_studio_policy_and_emergency_stops() {
     );
     for stop in ["--block-new", "--pause"] {
         let fixture = Fixture::new();
+        fixture.stub_codex();
+        fs::write(fixture.root.join("workspace/demo/gate"), "").unwrap();
         assert!(
             fixture
                 .command()
@@ -234,20 +236,64 @@ fn worker_dispatch_respects_explicit_studio_policy_and_emergency_stops() {
                 .status
                 .success()
         );
-        let response = dispatch(&fixture, &[]);
+        let (mut ui, addr) = fixture.ui(&[], None);
+        let secret = token(addr);
+        let blocked_plan = local_post(
+            addr,
+            "/api/actions/plan",
+            &secret,
+            &json!({"action_id":"job.dispatch","params":{
+                "agent":"codex", "cwd":fixture.root.join("workspace/demo"), "prompt":"offline test"
+            }}),
+        );
         assert!(
-            matches!(response.code, 400 | 403 | 409),
+            matches!(blocked_plan.code, 400 | 403 | 409),
             "{}",
-            response.body
+            blocked_plan.body
+        );
+        assert!(
+            blocked_plan
+                .body
+                .to_string()
+                .contains("control_stop_active"),
+            "{}",
+            blocked_plan.body
         );
         assert!(!fixture.root.join(".keel/jobs").exists());
+        drop(ui.stdin.take());
+        ui.wait().unwrap();
     }
+
+    // A plan created BEFORE an emergency stop must still be refused on confirm.
+    let fixture = Fixture::new();
+    let (mut ui, addr, secret, plan) = dispatch_plan(&fixture, &[]);
+    assert!(
+        fixture
+            .command()
+            .args(["stop", "--pause"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let response = local_post(addr, "/api/actions/confirm", &secret, &plan);
+    assert!(
+        matches!(response.code, 400 | 403 | 409),
+        "{}",
+        response.body
+    );
+    assert!(!fixture.root.join(".keel/jobs").exists());
+    drop(ui.stdin.take());
+    ui.wait().unwrap();
 }
 
 #[test]
 fn admission_skips_ps_only_when_yellow_has_no_slots() {
     let fixture = child_fixture();
-    fixture.executable("ps", "#!/bin/sh\necho ps >> \"$HOME/census\"\necho codex\n");
+    fixture.executable(
+        "ps",
+        "#!/bin/sh\necho ps >> \"$HOME/census\"\necho 1 claude\n",
+    );
     let census = fixture.root.join("census");
     fs::write(
         fixture.root.join("slots.yaml"),

@@ -103,6 +103,66 @@ fn proposals_are_pending_deduplicated_and_decided_without_apply() -> Result<()> 
     Ok(())
 }
 #[test]
+fn pending_proposals_survive_more_than_128_resolved_records() -> Result<()> {
+    let f = Fixture::new();
+    let state = RefCell::new(ready());
+    let calls = Cell::new(0);
+    let ctx = context(&f, &state, &calls);
+    for index in 0..129 {
+        let proposal = dispatch(
+            &ctx,
+            "keel_propose_decision",
+            &json!({"category":"security","title":format!("Review {index}"),"summary":"Evidence"}),
+        )?;
+        decide_proposal(
+            &f.0,
+            proposal["proposal_id"].as_str().unwrap(),
+            index % 2 == 0,
+        )?;
+    }
+    let pending = dispatch(
+        &ctx,
+        "keel_propose_decision",
+        &json!({"category":"method","title":"Still open","summary":"Evidence"}),
+    )?;
+    let rows = list_pending_proposals(&f.0)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["proposal_id"], pending["proposal_id"]);
+    let id = pending["proposal_id"].as_str().unwrap();
+    assert_eq!(pending_proposal(&f.0, id)?, rows[0]);
+    decide_proposal(&f.0, id, false)?;
+    assert!(pending_proposal(&f.0, id).is_err());
+    assert!(list_pending_proposals(&f.0)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn full_pending_queue_allows_retries_but_refuses_new_proposals() -> Result<()> {
+    let f = Fixture::new();
+    let state = RefCell::new(ready());
+    let calls = Cell::new(0);
+    let ctx = context(&f, &state, &calls);
+    let submit = |index| {
+        dispatch(
+            &ctx,
+            "keel_propose_decision",
+            &json!({"category":"security","title":format!("Review {index}"),"summary":"Evidence"}),
+        )
+    };
+    let first = submit(0)?;
+    for index in 1..128 {
+        submit(index)?;
+    }
+    assert_eq!(submit(0)?, first);
+    assert!(submit(128).is_err());
+    assert_eq!(list_pending_proposals(&f.0)?.len(), 128);
+    decide_proposal(&f.0, first["proposal_id"].as_str().unwrap(), true)?;
+    submit(128)?;
+    assert_eq!(list_pending_proposals(&f.0)?.len(), 128);
+    Ok(())
+}
+
+#[test]
 fn catalog_and_grant_lifecycle() -> Result<()> {
     let f = Fixture::new();
     let state = RefCell::new(ready());

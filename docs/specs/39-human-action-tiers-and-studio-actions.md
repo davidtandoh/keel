@@ -4,6 +4,10 @@
 - **Status:** Implemented
 - **Approved:** 2026-12-17
 
+The `housekeep.safe_reclaim` preview binds each host and status to its sorted
+Tier 1 category and path pairs. Byte estimates are informational. A changed
+target list requires a new plan.
+
 ## Problem
 
 Keel Studio routes guarded mutations through `/api/actions/plan` and
@@ -95,7 +99,7 @@ Studio UI requirements:
 - Params:
   `{ project: string, lifecycle?: "production" | "experimental", system?: string }`.
 - `project` is validated with `jobs::valid_slug` and resolved exclusively under
-  `~/workspace/<project>` (matching `project.evaluate`).
+  a [workspace root](../cli-reference.md#workspace-roots) (matching `project.evaluate`).
 - Plan: invokes `catalog::plan_catalog_init`, refuses existing
   `catalog-info.yaml`/`.yml` and refuses `estate_override` repos with a clear
   message pointing to `keel catalog init --repo ... --estate-dir ...`, and
@@ -147,3 +151,14 @@ Studio UI requirements:
 - Studio unit tests (Vitest), typecheck (`tsc --noEmit`), Prettier, bundle
   budget (`<= 650 KiB` brotli), Playwright E2E suite, and dark/light visual
   inspection at `1440×900` all pass.
+
+## Reopened for the January v1 cut
+
+The owner approved reopening this specification on 2026-12-20 for the January v1 cut: Studio status and doctor APIs report current emergency-stop controls while preserving cached resource evidence.
+Implemented locally in Wave W2a.
+
+### Wave W2a implementation evidence
+
+Effective admission preserves resource evidence while reflecting external stop and
+resume controls. Governor, advisor, MCP projection and warm Studio cache tests
+cover this behavior. Live pressure experiments remain separately authorized.

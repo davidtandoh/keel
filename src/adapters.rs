@@ -309,11 +309,7 @@ fn coordinator_descriptor(bridge: &CoordinatorBridge) -> Value {
 fn front_door(configured: Option<&FrontDoor>, mode: Mode) -> Adapter {
     let choice = configured.map(|door| door.adapter.as_str());
     let (status, detail) = match configured {
-        Some(door) => executable_status(
-            door.enabled,
-            mode,
-            &[door.adapter.as_str(), crate::front_door::LEGACY_PROGRAM],
-        ),
+        Some(door) => executable_status(door.enabled, mode, &[door.adapter.as_str()]),
         None => (Status::Disabled, "Adapter is disabled"),
     };
     Adapter {

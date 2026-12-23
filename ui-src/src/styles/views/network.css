@@ -7,7 +7,13 @@
   gap: 2px;
 }
 .net-sub {
-  font: 400 13px/18px var(--sans);
+  font: 400 var(--text-sm)/18px var(--sans);
+}
+.net-sampler-note {
+  max-width: 64ch;
+  margin: 4px 0 0;
+  font: 400 var(--text-xs)/16px var(--sans);
+  color: var(--ink-muted);
 }
 .net-head-actions {
   display: flex;
@@ -20,7 +26,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font: 500 13px/18px var(--sans);
+  font: 500 var(--text-sm)/18px var(--sans);
 }
 .net-summary {
   margin-inline-end: 8px;
@@ -44,7 +50,7 @@
   display: grid;
   justify-items: center;
   gap: 5px;
-  font: 400 12px/16px var(--sans);
+  font: 400 var(--text-xs)/16px var(--sans);
 }
 .net-links li > span {
   color: var(--ink-soft);
@@ -56,23 +62,23 @@
   gap: 6px;
 }
 .net-unsampled h3 {
-  font: 500 14px/20px var(--sans);
+  font: 500 var(--text-md)/20px var(--sans);
 }
 .net-unsampled p {
   color: var(--ink-soft);
-  font: 400 13px/18px var(--sans);
+  font: 400 var(--text-sm)/18px var(--sans);
   overflow-wrap: anywhere;
 }
 .net-unsampled summary {
   width: fit-content;
   color: var(--ink-muted);
-  font: 400 12px/18px var(--sans);
+  font: 400 var(--text-xs)/18px var(--sans);
 }
 .net-unsampled .command {
   margin-top: 6px;
 }
 .net-empty h2 {
-  font: 500 16px/21px var(--sans);
+  font: 500 var(--text-lg)/21px var(--sans);
 }
 .net-empty p {
   max-width: 30rem;
@@ -98,7 +104,7 @@
   border: 1px solid var(--rule);
   background: var(--card);
   color: var(--ink);
-  font: 500 12px/18px var(--sans);
+  font: 500 var(--text-xs)/18px var(--sans);
   box-shadow: none;
   transition:
     background-color 140ms var(--ease-out),
@@ -138,13 +144,13 @@
 }
 .net-host-head h2 {
   margin: 0;
-  font: 500 15px/20px var(--sans);
+  font: 500 var(--text-md)/20px var(--sans);
   letter-spacing: -0.01em;
   color: var(--ink);
 }
 .net-host-meta {
   margin-top: 2px;
-  font: 400 12px/16px var(--sans);
+  font: 400 var(--text-xs)/16px var(--sans);
   color: var(--ink-muted);
   font-variant-numeric: tabular-nums;
 }
@@ -164,7 +170,7 @@
   grid-template-columns: minmax(0, 1fr) auto auto auto;
   align-items: center;
   gap: 8px;
-  font: 400 12px/16px var(--sans);
+  font: 400 var(--text-xs)/16px var(--sans);
   font-variant-numeric: tabular-nums;
 }
 .net-row-k {
@@ -224,7 +230,7 @@
   border-color: transparent;
   border-radius: 5px;
   padding: 0 6px;
-  font: 500 12px/16px var(--sans);
+  font: 500 var(--text-xs)/16px var(--sans);
 }
 .net-foot {
   padding-top: 10px;
@@ -236,7 +242,7 @@
   display: flex;
   flex-wrap: wrap;
   gap: 4px 12px;
-  font: 400 12px/16px var(--sans);
+  font: 400 var(--text-xs)/16px var(--sans);
   color: var(--ink-muted);
   font-variant-numeric: tabular-nums;
 }
@@ -255,10 +261,10 @@
   border-color: transparent;
   border-radius: 5px;
   padding: 0 6px;
-  font: 500 12px/16px var(--sans);
+  font: 500 var(--text-xs)/16px var(--sans);
 }
 .net-pill-lbl {
-  font: 500 12px/16px var(--sans);
+  font: 500 var(--text-xs)/16px var(--sans);
   color: var(--ink-muted);
 }
 @media (max-width: 1320px) {

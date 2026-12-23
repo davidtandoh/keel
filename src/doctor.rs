@@ -1,10 +1,11 @@
+use keel::harnesses::{self, HARNESSES};
 use serde::Serialize;
 
 use crate::governor;
 use crate::inspect::{self, MISSING_MARKER};
 use crate::probe;
 use crate::process::{Target, shell_word};
-use crate::schema::{Capability, Fleet, GIB, Host, Resources, ScheduleKind};
+use crate::schema::{Capability, Fleet, GIB, Host, Resources};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -16,6 +17,8 @@ pub enum Outcome {
 
 #[derive(Debug, Serialize)]
 pub struct Check {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub governor: Option<serde_json::Value>,
     pub id: &'static str,
     pub outcome: Outcome,
     pub detail: String,
@@ -24,6 +27,12 @@ pub struct Check {
 
 // Bound the whole check, including SSH, identity commands and non-interactive sudo.
 const ISOLATION_SECONDS: u64 = 3;
+// A PATH lookup needs one shell start, so reuse the isolation check's budget.
+const ADAPTER_SECONDS: u64 = ISOLATION_SECONDS;
+const ADAPTER_SCRIPT: &str = r#"
+PATH="$PATH:${HOME:-}/.local/bin:${HOME:-}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"
+command -v "$1" >/dev/null
+"#;
 const ISOLATION_SCRIPT: &str = r#"
 uid=$(id -u) || exit 1
 case "$uid" in
@@ -54,6 +63,7 @@ pub(crate) struct IsolationReport<'a> {
 impl IsolationReport<'_> {
     pub(crate) fn check(&self) -> Check {
         Check {
+            governor: None,
             id: "isolation_posture",
             outcome: if self.isolation_posture == "dedicated_unprivileged" {
                 Outcome::Pass
@@ -132,6 +142,7 @@ pub(crate) fn isolation_report<'a>(
 impl Check {
     pub fn pass(id: &'static str, detail: impl Into<String>) -> Self {
         Self {
+            governor: None,
             id,
             outcome: Outcome::Pass,
             detail: detail.into(),
@@ -146,6 +157,7 @@ impl Check {
         hint: impl Into<String>,
     ) -> Self {
         Self {
+            governor: None,
             id,
             outcome,
             detail: detail.into(),
@@ -162,6 +174,21 @@ pub fn check(
     resources: &Resources,
 ) -> Vec<Check> {
     let mut checks = Vec::new();
+    for schedule in fleet
+        .into_iter()
+        .flat_map(|fleet| &fleet.schedules)
+        .filter(|schedule| !schedule.kind.implemented())
+    {
+        checks.push(Check::issue(
+            "schedule_provider",
+            Outcome::Warn,
+            format!(
+                "Schedule {} kind {:?} is unimplemented and skipped",
+                schedule.id, schedule.kind
+            ),
+            "Remove the schedule or select an implemented kind.",
+        ));
+    }
     let system = match probe::status_with_budget(target, None, 12, true) {
         Ok(system) => system,
         Err(error) => {
@@ -180,39 +207,20 @@ pub fn check(
     let present = |name: &str| tools.get(name).is_some_and(|tool| tool.present);
     let capability = |capability| host.is_some_and(|host| host.capabilities.contains(&capability));
 
-    for (tool, needed, fix) in
-        [
-            ("git", true, "Install Git and verify `git --version`."),
-            (
-                "ssh",
-                fleet.is_some_and(|fleet| {
-                    fleet.hosts.values().any(|host| {
-                        matches!(host.connection, crate::schema::Connection::Ssh { .. })
-                    })
-                }),
-                "Install the OpenSSH client and verify `ssh -V`.",
-            ),
-            (
-                "gh",
-                fleet.is_some_and(|fleet| {
-                    fleet.schedules.iter().any(|job| {
-                        matches!(job.kind, ScheduleKind::CiHealth | ScheduleKind::ForkSync)
-                    })
-                }),
-                "Install GitHub CLI and verify `gh --version`.",
-            ),
-            (
-                "firstmate",
-                capability(Capability::Firstmate),
-                "Install the selected Firstmate build and verify `firstmate --version`.",
-            ),
-            (
-                "omnigent",
-                capability(Capability::Omnigent),
-                "Install the selected Omnigent build and verify `omnigent --version`.",
-            ),
-        ]
-    {
+    for (tool, needed, fix) in [
+        ("git", true, "Install Git and verify `git --version`."),
+        (
+            "ssh",
+            fleet.is_some_and(|fleet| {
+                fleet
+                    .hosts
+                    .values()
+                    .any(|host| matches!(host.connection, crate::schema::Connection::Ssh { .. }))
+            }),
+            "Install the OpenSSH client and verify `ssh -V`.",
+        ),
+        ("gh", false, "Install GitHub CLI and verify `gh --version`."),
+    ] {
         if needed {
             checks.push(if present(tool) {
                 Check::pass(tool, "available on PATH")
@@ -227,18 +235,70 @@ pub fn check(
         }
     }
 
-    let harnesses = ["claude", "codex", "agy", "kiro-cli"];
-    let found: Vec<_> = harnesses.into_iter().filter(|tool| present(tool)).collect();
-    checks.push(if found.is_empty() {
-        Check::issue(
-            "agent_cli",
-            Outcome::Warn,
-            "no supported agent CLI was found",
-            "Install Claude Code, Codex, Antigravity, or Kiro and verify its version on PATH.",
-        )
-    } else {
-        Check::pass("agent_cli", found.join(", "))
-    });
+    if capability(Capability::Coordinator) {
+        checks.push(
+            if host.is_some_and(|host| {
+                host.coordinator_checkout.is_some()
+                    || matches!(host.connection, crate::schema::Connection::Local {})
+                        && crate::coordinators::env_checkout().is_some()
+            }) {
+                Check::pass("coordinator", "coordinator checkout is configured")
+            } else {
+                Check::issue(
+                    "coordinator",
+                    Outcome::Warn,
+                    "no coordinator checkout is configured",
+                    format!("Set hosts.{host_id}.coordinator_checkout in fleet.yaml."),
+                )
+            },
+        );
+    }
+    // Only a declared adapter names a control-plane CLI that Keel can check.
+    if capability(Capability::ControlPlane)
+        && let Some(adapter) = fleet
+            .and_then(|fleet| fleet.topology.control_plane.as_ref())
+            .and_then(|control| control.adapter.as_deref())
+    {
+        checks.push(
+            if present(adapter)
+                || target
+                    .shell(ADAPTER_SCRIPT, &[adapter], ADAPTER_SECONDS)
+                    .is_ok()
+            {
+                Check::pass(
+                    "control_plane",
+                    format!("adapter {adapter} is available on PATH"),
+                )
+            } else {
+                Check::issue(
+                    "control_plane",
+                    Outcome::Fail,
+                    format!("control-plane adapter {adapter} is missing from PATH"),
+                    format!("Install the pinned build and verify `{adapter} --version`."),
+                )
+            },
+        );
+    }
+
+    // A capability that names a probed tool declares that tool as required.
+    for declared in host.into_iter().flat_map(|host| &host.capabilities) {
+        let id = serde_json::to_value(declared).unwrap_or_default();
+        let Some(tool) = probe::TOOLS.iter().copied().find(|tool| id == *tool) else {
+            continue;
+        };
+        checks.push(if present(tool) {
+            Check::pass(tool, "available on PATH")
+        } else {
+            Check::issue(
+                tool,
+                Outcome::Fail,
+                "tool declared in host capabilities is missing from PATH",
+                format!("Install `{tool}` and verify it on PATH, or remove `{tool}` from this host's capabilities."),
+            )
+        });
+    }
+
+    checks.push(agent_cli(present));
 
     let tailscale_required = capability(Capability::TailnetServe)
         || fleet.is_some_and(|fleet| {
@@ -252,7 +312,7 @@ pub fn check(
                     .as_ref()
                     .is_some_and(|control| {
                         host.is_some()
-                            && control.omnigent_host == host_id
+                            && control.host == host_id
                             && control.exposure == crate::schema::Exposure::TailscaleServe
                     })
         });
@@ -308,12 +368,7 @@ pub fn check(
     });
 
     let swap = system.metrics.swap_used_bytes;
-    let active_pressure = system.metrics.active_memory_pressure == Some(true)
-        || system
-            .metrics
-            .swap_attribution
-            .as_ref()
-            .is_some_and(|entry| entry.cause == "active_pressure");
+    let active_pressure = system.metrics.active_memory_pressure == Some(true);
     let tmpfs_bloat = system
         .metrics
         .swap_attribution
@@ -331,19 +386,23 @@ pub fn check(
             let pct = partition_percent.unwrap_or_default();
             Check::issue(
                 "swap",
-                if pct >= 95 { Outcome::Fail } else { Outcome::Warn },
+                Outcome::Warn,
                 format!(
-                    "{:.2} GiB swap used ({pct}% of swap partition)",
+                    "{:.2} GiB swap used ({pct}% of swap partition; advisory only)",
                     bytes as f64 / GIB as f64
                 ),
-                "Reduce concurrent workers or close memory-heavy processes before swap exhaustion.",
+                if crate::governor::evaluate(&system.metrics, resources).idle_swap_candidate {
+                    "No memory pressure or swap I/O observed. Swap does not hold background jobs. Safe cleanup may not reduce swap."
+                } else {
+                    "Review swap holders and native memory pressure before taking action."
+                },
             )
         }
         Some(bytes) if explicit_ceiling_breach => Check::issue(
             "swap",
-            Outcome::Fail,
+            Outcome::Warn,
             format!(
-                "{:.2} GiB cold swap exceeds configured {} MiB ceiling",
+                "{:.2} GiB cold swap exceeds advisory {} MiB ceiling",
                 bytes as f64 / GIB as f64,
                 resources.cold_swap_ceiling_mb.unwrap_or(0)
             ),
@@ -364,7 +423,7 @@ pub fn check(
         }
         Some(bytes) => {
             let mut detail = format!(
-                "{:.2} GiB used, above the {} MiB Yellow threshold",
+                "{:.2} GiB used, above the {} MiB advisory threshold",
                 bytes as f64 / GIB as f64,
                 resources.max_swap_mb
             );
@@ -386,7 +445,7 @@ pub fn check(
             }
             Check::issue(
                 "swap",
-                if bytes > resources.critical_swap_bytes() || active_pressure { Outcome::Fail } else { Outcome::Warn },
+                Outcome::Warn,
                 detail,
                 fix,
             )
@@ -408,12 +467,15 @@ pub fn check(
             "Recheck memory pressure before starting more work.",
         ));
     }
-    let governor = governor::evaluate(&system.metrics, resources);
+    let governor = governor::effective_admission(
+        &crate::control::admission_state(),
+        governor::evaluate(&system.metrics, resources),
+    );
     let outcome = match governor.state {
         governor::State::Green => Outcome::Pass,
         governor::State::Yellow | governor::State::Red => Outcome::Warn,
     };
-    checks.push(if outcome == Outcome::Pass {
+    let mut governor_check = if outcome == Outcome::Pass {
         Check::pass("governor", "GREEN")
     } else {
         Check::issue(
@@ -422,12 +484,34 @@ pub fn check(
             format!("{:?}: {}", governor.state, governor.reasons.join(", ")),
             "Run `keel governor status --json` to check worker admission.",
         )
-    });
+    };
+    governor_check.governor = Some(serde_json::json!(governor));
+    checks.push(governor_check);
 
     if system.os == "Darwin" && resources.spotlight_exclude_managed_dirs {
         checks.extend(check_spotlight(target));
     }
     checks
+}
+
+fn agent_cli(present: impl Fn(&str) -> bool) -> Check {
+    let found: Vec<_> = harnesses::cli_names()
+        .filter(|tool| present(tool))
+        .collect();
+    if found.is_empty() {
+        let labels: Vec<_> = HARNESSES.iter().map(|harness| harness.label).collect();
+        Check::issue(
+            "agent_cli",
+            Outcome::Warn,
+            "no supported agent CLI was found",
+            format!(
+                "Install one of {} and verify its version on PATH.",
+                labels.join(", ")
+            ),
+        )
+    } else {
+        Check::pass("agent_cli", found.join(", "))
+    }
 }
 
 fn check_spotlight(target: Target<'_>) -> Vec<Check> {
@@ -467,5 +551,28 @@ pub fn tailnet_listeners(target: Target<'_>, tracing_port: u16) -> Check {
             format!("TCP listener inventory unavailable: {error:#}"),
             "Check that lsof (macOS) or ss (Linux) can read local TCP listeners.",
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_cli_check_uses_the_harness_registry() {
+        for cli in harnesses::cli_names() {
+            // Doctor reads the probe inventory, so an unlisted CLI looks missing.
+            assert!(probe::TOOLS.contains(&cli), "{cli}");
+            let check = agent_cli(|name| name == cli);
+            assert_eq!(check.outcome, Outcome::Pass);
+            assert_eq!(check.detail, cli);
+        }
+        assert_eq!(agent_cli(|_| true).detail, "claude, codex, agy, kiro-cli");
+        let missing = agent_cli(|name| name == "omnigent");
+        assert_eq!(missing.outcome, Outcome::Warn);
+        let hint = missing.fix_hint.unwrap_or_default();
+        for harness in HARNESSES {
+            assert!(hint.contains(harness.label), "{hint}");
+        }
     }
 }

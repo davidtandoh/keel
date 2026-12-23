@@ -1,7 +1,8 @@
 // Method's Health popover: delivery target, safety and autonomy from /api/slo.
 import { useEffect, useId, useRef, useState } from "react";
-import type { Api } from "../console/model";
+import type { Api, ResourceState } from "../console/model";
 import { plural } from "../format";
+import { Pill } from "../components/kit";
 import { StatusIcon } from "../components/TraceStatus";
 
 interface Reading {
@@ -68,7 +69,15 @@ export function healthReadings(slo: Api | null): Reading[] {
   ];
 }
 
-export function MethodHealth({ slo }: { slo: Api | null }) {
+export function MethodHealth({
+  slo,
+  state,
+  multiHost = false,
+}: {
+  slo: Api | null;
+  state?: ResourceState;
+  multiHost?: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
@@ -86,11 +95,43 @@ export function MethodHealth({ slo }: { slo: Api | null }) {
     };
   }, [open]);
   const readings = healthReadings(slo);
-  if (!readings.length) return null;
+  const isError =
+    state?.status === "error" ||
+    slo?.status === "unavailable" ||
+    typeof slo?.error === "string";
+  const isLoading = state?.status === "loading" && !readings.length && !isError;
+  const fallback = !readings.length
+    ? isLoading
+      ? {
+          tone: "",
+          word: "Loading…",
+          detail: "Checking local SLO receipts on this host.",
+          raw: "SLO: loading",
+        }
+      : isError
+        ? {
+            tone: "warn",
+            word: "Unavailable",
+            detail:
+              state?.error ||
+              (typeof slo?.error === "string"
+                ? slo.error
+                : "Could not load /api/slo from the Studio host."),
+            raw: "SLO: unavailable",
+          }
+        : {
+            tone: "",
+            word: "Unconfigured",
+            detail:
+              "No local SLO receipts or milestones are configured on this host yet.",
+            raw: "SLO: unconfigured",
+          }
+    : null;
   const worst =
     readings.find(({ tone }) => tone === "bad") ??
     readings.find(({ tone }) => tone === "warn") ??
-    readings[0];
+    readings[0] ??
+    fallback!;
   return (
     <div
       ref={root}
@@ -114,15 +155,34 @@ export function MethodHealth({ slo }: { slo: Api | null }) {
       </button>
       {open && (
         <div id={id} className="health-pop" role="group" aria-label="Health">
-          {readings.map(({ name, tone, word, detail, raw }) => (
-            <div key={name} className="health-reading" title={raw}>
-              {/* A level is a setting, not a verdict, so it carries no ring. */}
-              {name === "Autonomy" ? <i /> : <StatusIcon tone={tone} />}
-              <strong>{name}</strong>
-              <span>{word}</span>
-              <p>{detail}</p>
+          {multiHost && (
+            <div className="health-scope">
+              <Pill
+                quiet
+                title="Reads local SLO receipts on the Studio host only"
+              >
+                Local host
+              </Pill>
             </div>
-          ))}
+          )}
+          {readings.length ? (
+            readings.map(({ name, tone, word, detail, raw }) => (
+              <div key={name} className="health-reading" title={raw}>
+                {/* A level is a setting, not a verdict, so it carries no ring. */}
+                {name === "Autonomy" ? <i /> : <StatusIcon tone={tone} />}
+                <strong>{name}</strong>
+                <span>{word}</span>
+                <p>{detail}</p>
+              </div>
+            ))
+          ) : (
+            <div className="health-reading" title={fallback!.raw}>
+              <StatusIcon tone={fallback!.tone} />
+              <strong>SLO status</strong>
+              <span>{fallback!.word}</span>
+              <p>{fallback!.detail}</p>
+            </div>
+          )}
         </div>
       )}
     </div>

@@ -22,11 +22,12 @@ import {
   type Api,
 } from "../console/model";
 import { useConsole, type Console } from "../console/store";
+import { needsYouQueue } from "../console/headline";
 
 /** Icons for the words the queue prints on its severity and source pills. */
 const PILL_ICONS: Record<string, DomainIconName> = {
   Urgent: "alert",
-  Warning: "alert",
+  Soon: "alert",
   Account: "lock",
   Job: "worker",
   Hold: "stop",
@@ -38,7 +39,7 @@ const PILL_ICONS: Record<string, DomainIconName> = {
 
 /** The queue's cards are shared with the drawer, so pills match by their text. */
 function pillIcon(c: Console, text: string): ReactNode {
-  if (text === "Coordinator") return <BrandMark id="firstmate" size={14} />;
+  if (text === "Coordinator") return <BrandMark id="coordinator" size={14} />;
   if (Object.hasOwn(PILL_ICONS, text))
     return <DomainIcon name={PILL_ICONS[text]} />;
   const host = text.replace(/^Target · /, "");
@@ -103,15 +104,19 @@ export function DecisionsView() {
       )
     : [];
   const actionable = items.filter(isActionableDecision);
-  const actionableCount = actionable.length + extraMcp.length;
+  // The same selector as the rail badge and the Overview banner.
+  const queue = needsYouQueue(c);
+  const actionableCount = queue.count;
   const notices = items.length - actionable.length;
-  const urgent = actionable.filter((item) => item.severity === "urgent").length;
+  const urgent = known ? queue.urgent : 0;
   const gaps =
     incompleteDecisionCoverage(c.e.decisions) ||
     (shown && (c.e.accounts === null || c.e.mates === null));
   const clear =
     known &&
     !checking &&
+    !queue.stale &&
+    !queue.count &&
     !items.length &&
     !extraMcp.length &&
     !c.factory &&
@@ -119,10 +124,11 @@ export function DecisionsView() {
   const summary =
     checking && !actionableCount
       ? "Checking decisions…"
-      : !known || (gaps && !items.length && !extraMcp.length)
+      : !actionableCount &&
+          (!known || (gaps && !items.length && !extraMcp.length))
         ? "Decisions unavailable"
         : actionableCount
-          ? `${plural(actionableCount, "decision")}${urgent ? ` · ${urgent} urgent` : ""}${notices ? ` · ${plural(notices, "notice")}` : ""}`
+          ? `${queue.label}${urgent ? ` · ${urgent} urgent` : ""}${notices ? ` · ${plural(notices, "notice")}` : ""}`
           : notices
             ? plural(notices, "notice")
             : "";
@@ -149,12 +155,20 @@ export function DecisionsView() {
               </span>
               <QueueKey items={actionable} />
             </header>
+            {queue.workerOnly.length > 0 && (
+              <button type="button" onClick={() => c.show("workers")}>
+                {plural(queue.workerOnly.length, "worker")} needs input →
+                Workers
+              </button>
+            )}
             {known &&
               (!gaps || items.length > 0 || extraMcp.length > 0) &&
               (!checking || actionableCount > 0) && (
                 <div className="decision-list scroll">
                   <PillIcons.Provider value={(text) => pillIcon(c, text)}>
-                    <DecisionQueue c={c} />
+                    {(items.length > 0 ||
+                      extraMcp.length > 0 ||
+                      !queue.workerOnly.length) && <DecisionQueue c={c} />}
                   </PillIcons.Provider>
                 </div>
               )}

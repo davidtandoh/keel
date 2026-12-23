@@ -567,28 +567,64 @@ hosts:
 }
 
 #[test]
-fn projects_filters_detached_scratch_worktrees() {
+fn projects_classify_linked_worktrees_by_structure_and_honour_exclusions() {
     let f = Fixture::new();
-    for dir in [
-        "home/workspace/real-app/.git",
-        "home/workspace/org/nested-app/.git",
-        "home/workspace/keel-workers/task-1/.git",
-        "home/workspace/.treehouse/branch-1/.git",
-        "home/workspace/wt-scratch/.git",
-        "home/workspace/org/wt-nested-scratch/.git",
-    ] {
-        fs::create_dir_all(f.0.join(dir)).unwrap();
+    let workspace = f.0.join("home/workspace");
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        fs::create_dir_all(dir).unwrap();
+        let status = ProcessCommand::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Example",
+                "-c",
+                "user.email=example@example.invalid",
+            ])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{args:?}");
+    };
+    // Real repositories keep their place whatever they are called.
+    for name in ["wt-tools", "org/wt-nested", "scratch/clone", "scratch/kept"] {
+        git(&workspace.join(name), &["init", "-q"]);
     }
+    let tools = workspace.join("wt-tools");
+    git(&tools, &["commit", "-qm", "seed", "--allow-empty"]);
+    git(&tools, &["worktree", "add", "-q", "--detach", "../feature"]);
+    git(&tools, &["worktree", "add", "-q", "--detach", "../org/fix"]);
+    // A relocated Git directory is still a primary repository.
+    let separate = f.0.join("separate-git-dir");
+    git(
+        &workspace.join("relocated"),
+        &[
+            "init",
+            "-q",
+            "--separate-git-dir",
+            separate.to_str().unwrap(),
+        ],
+    );
+    f.write(
+        "home/.config/keel/workspace.toml",
+        "exclude_projects = ['scratch/cl*']\n",
+    );
 
     let report = f.run_json(&["projects", "--json"], &[]);
-    assert_eq!(report["total_projects"], 2);
-    let names: Vec<&str> = report["projects"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| row["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(names, vec!["org/nested-app", "real-app"]);
+    let names = |linked: bool| -> Vec<&str> {
+        report["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["is_linked_worktree"] == linked)
+            .map(|row| row["name"].as_str().unwrap())
+            .collect()
+    };
+    assert_eq!(
+        names(false),
+        ["org/wt-nested", "relocated", "scratch/kept", "wt-tools"]
+    );
+    assert_eq!(names(true), ["feature", "org/fix"]);
+    assert_eq!(report["total_projects"], 4);
 }
 
 #[test]

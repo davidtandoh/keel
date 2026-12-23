@@ -1,7 +1,8 @@
 //! Offline frozen-finding metrics and guard-first proposals.
 use crate::schema::TracingBackend;
-use crate::{local_file, managed_fs, projects, sessions, traces};
+use crate::{local_file, managed_fs, projects, sessions, traces, workspace_roots};
 use anyhow::{Context, Result, ensure};
+use keel::setup_hub::method_pack::{L0_BUDGET_BYTES, L0_BUDGET_LINES};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,7 +15,8 @@ const CODE_GUARD: &str = "code_guard";
 const SKILL_EDIT: &str = "skill_edit";
 
 fn findings_path(home: &Path, dir: &str) -> Result<PathBuf> {
-    managed_fs::absolute(&home.join(dir).join("frozen-findings.jsonl"))
+    let state = keel::state_dir::for_home(home)?;
+    managed_fs::absolute(&state.join(dir).join("frozen-findings.jsonl"))
 }
 
 fn read_ledger(path: &Path) -> Result<(Vec<u8>, Vec<Value>)> {
@@ -55,8 +57,8 @@ fn append_records(path: &Path, mut bytes: Vec<u8>, records: &[Value]) -> Result<
 
 fn findings() -> Result<Vec<Value>> {
     let home = sessions::home()?;
-    let (_, mut cases) = read_ledger(&findings_path(&home, ".keel/evals")?)?;
-    cases.extend(read_ledger(&findings_path(&home, ".keel")?)?.1);
+    let (_, mut cases) = read_ledger(&findings_path(&home, "evals")?)?;
+    cases.extend(read_ledger(&findings_path(&home, "")?)?.1);
     Ok(cases)
 }
 
@@ -162,7 +164,7 @@ pub fn ingest_traces(
         })
         .collect::<Result<Vec<_>>>()?;
     let home = sessions::home()?;
-    let path = findings_path(&home, ".keel")?;
+    let path = findings_path(&home, "")?;
     let _lock = if apply && !records.is_empty() {
         Some(managed_fs::lock_directory(
             path.parent().context("missing findings directory")?,
@@ -193,7 +195,7 @@ pub fn ingest_traces(
     if !apply {
         return Ok(json!({"dry_run":true,"appended":0,"findings":records,"batch_sha256":digest}));
     }
-    let (_, loop_cases) = read_ledger(&findings_path(&home, ".keel/evals")?)?;
+    let (_, loop_cases) = read_ledger(&findings_path(&home, "evals")?)?;
     let summary = summarize(loop_cases.iter().chain(&cases).chain(&records))?;
     append_records(&path, bytes, &records)?;
     Ok(
@@ -230,15 +232,15 @@ fn prose_allowed(root: &Path) -> bool {
             Ok(None) => continue,
             Err(_) => return false,
         };
-        if meta.len() > 12_288 {
+        if meta.len() > L0_BUDGET_BYTES as u64 {
             return false;
         }
-        let Ok(bytes) = managed_fs::read_prefix(&path, 12_289) else {
+        let Ok(bytes) = managed_fs::read_prefix(&path, L0_BUDGET_BYTES + 1) else {
             return false;
         };
         if bytes.iter().filter(|byte| **byte == b'\n').count()
             + usize::from(!bytes.ends_with(b"\n"))
-            > 100
+            > L0_BUDGET_LINES
         {
             return false;
         }
@@ -273,9 +275,9 @@ pub fn ratchet() -> Result<Value> {
 }
 
 fn summarize<'a>(cases: impl IntoIterator<Item = &'a Value>) -> Result<Value> {
-    let workspace = managed_fs::absolute(&sessions::home()?.join("workspace"))?;
-    let projects = if managed_fs::directory(&workspace)?.is_some() {
-        projects::discover(Some(&workspace))?
+    let roots = workspace_roots::resolve(&sessions::home()?)?;
+    let projects = if workspace_roots::any_exists(&roots)? {
+        projects::discover_in(&roots)?
     } else {
         json!({"total_projects":0,"projects":[]})
     };
@@ -406,6 +408,7 @@ pub use retro::{PinTraceParams, pin_trace, retro_overview};
 mod retro {
     use super::*;
     use crate::{method, schema::Fleet};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     const RECENT: usize = 20;
 
@@ -471,7 +474,7 @@ mod retro {
     impl TracePin {
         pub fn record(&self, apply: bool) -> Result<Value> {
             let finding = self.finding()?;
-            let path = findings_path(&sessions::home()?, ".keel")?;
+            let path = findings_path(&sessions::home()?, "")?;
             let _lock = if apply {
                 Some(managed_fs::lock_directory(
                     path.parent().context("missing findings directory")?,
@@ -598,6 +601,15 @@ mod retro {
         Ok(reports)
     }
 
+    pub(super) fn resolvable_trace_ids(cases: &[Value]) -> Vec<String> {
+        cases
+            .iter()
+            .filter_map(|case| trace_label(&case["trace_id"]).map(str::to_owned))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     pub fn retro_overview(fleet: Option<&Fleet>) -> Result<Value> {
         // Use one ledger snapshot for all four views, including during concurrent pins.
         let cases = findings()?;
@@ -630,12 +642,72 @@ mod retro {
                     .unwrap_or("Review frozen finding")
             );
         }
+        let generated_utc = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .and_then(|secs| crate::utc::format_timestamp((secs, 0)));
+        let resolvable = resolvable_trace_ids(&cases);
         Ok(json!({
             "status": "ok",
+            "generated_utc": generated_utc,
+            "resolvable_trace_ids": resolvable,
             "ratchet": ratchet,
             "eval": eval,
             "findings_recent": recent,
             "skill_attributions": attributions,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn prose_allowed_enforces_canonical_l0_budget() {
+        let dir = std::env::temp_dir().join(format!(
+            "keel-ratchet-l0-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+
+        fs::write(dir.join("AGENTS.md"), "x\n".repeat(L0_BUDGET_LINES)).unwrap();
+        assert!(prose_allowed(&dir));
+
+        fs::write(dir.join("AGENTS.md"), "x\n".repeat(L0_BUDGET_LINES + 1)).unwrap();
+        assert!(!prose_allowed(&dir));
+
+        fs::write(dir.join("AGENTS.md"), "x".repeat(L0_BUDGET_BYTES)).unwrap();
+        assert!(prose_allowed(&dir));
+
+        fs::write(dir.join("AGENTS.md"), "x".repeat(L0_BUDGET_BYTES + 1)).unwrap();
+        assert!(!prose_allowed(&dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn resolvable_trace_ids_deduplicates_and_excludes_digest_only_pins() {
+        let digest = "a".repeat(64);
+        let cases = vec![
+            json!({"id": digest, "source": "local_trace"}),
+            json!({"id": "f-1", "trace_id": "tr-beta"}),
+            json!({"id": "f-2", "trace_id": "tr-alpha"}),
+            json!({"id": "f-3", "trace_id": "tr-alpha"}),
+            json!({"id": "f-4", "trace_id": "../unsafe"}),
+        ];
+        assert_eq!(
+            retro::resolvable_trace_ids(&cases),
+            vec!["tr-alpha".to_owned(), "tr-beta".to_owned()]
+        );
     }
 }

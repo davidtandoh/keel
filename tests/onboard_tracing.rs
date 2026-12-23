@@ -199,7 +199,7 @@ fn onboard_previews_then_writes_manifest_and_preserves_knowledge() {
         "laptop",
         "--tracing-host",
         "relay",
-        "--omnigent-url",
+        "--control-url",
         "https://console.example.org",
         "--output",
         "fleet.yaml",
@@ -215,12 +215,7 @@ fn onboard_previews_then_writes_manifest_and_preserves_knowledge() {
     let fleet = keel::schema::load(&f.0.join("fleet.yaml")).unwrap();
     assert_eq!(fleet.topology.tracing.unwrap().primary_host, "relay");
     assert_eq!(
-        fleet
-            .topology
-            .control_plane
-            .unwrap()
-            .omnigent_url
-            .as_deref(),
+        fleet.topology.control_plane.unwrap().url.as_deref(),
         Some("https://console.example.org")
     );
     for dir in ["decisions", "lessons"] {
@@ -781,8 +776,8 @@ fn canary_preview_is_read_only_and_apply_posts_valid_protobuf() {
 }
 
 #[test]
-fn omnigent_accepts_only_a_private_configured_https_origin() {
-    let input = "schema_version: '2'\nrung: 2\nhosts:\n  local: {profile: station, connection: {kind: local}}\ntopology:\n  control_plane: {omnigent_host: local, exposure: tailscale-serve, omnigent_url: 'ORIGIN'}";
+fn control_plane_accepts_only_a_private_configured_https_origin() {
+    let input = "schema_version: '2'\nrung: 2\nhosts:\n  local: {profile: station, connection: {kind: local}}\ntopology:\n  control_plane: {host: local, exposure: tailscale-serve, url: 'ORIGIN'}";
     assert!(keel::schema::parse(&input.replace("ORIGIN", "https://console.example.org")).is_ok());
     for origin in [
         "http://example.org",

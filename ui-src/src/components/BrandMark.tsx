@@ -7,8 +7,8 @@
 //   Simple Icons 16.33.0 (CC0 1.0): claude, cursor, mlflow, otlp, macos,
 //     tailscale, github.
 //   LobeHub Icons 1.107.0 (MIT, (c) LobeHub): codex, agy, kiro, langfuse.
-//   Keel geometric marks, not vendor logos: phoenix, linux, rex, firstmate,
-//     omnigent.
+//   Keel geometric marks, not vendor logos: phoenix, linux, rex, coordinator,
+//     control-plane.
 // Names and logos are trademarks of their owners and only identify the product.
 
 import { useId } from "react";
@@ -228,12 +228,12 @@ const STROKED: Record<string, StrokedMark> = {
     stroke: "#0EA5E9",
   },
   // A ship's wheel (#D97706 brass amber).
-  firstmate: {
+  coordinator: {
     d: "M18 12a6 6 0 1 1-12 0 6 6 0 0 1 12 0zM13.6 12a1.6 1.6 0 1 1-3.2 0 1.6 1.6 0 0 1 3.2 0zM12 1.5v8.9M12 13.6v8.9M1.5 12h8.9M13.6 12h8.9M4.6 4.6l6.3 6.3M13.1 13.1l6.3 6.3M19.4 4.6l-6.3 6.3M10.9 13.1l-6.3 6.3",
     stroke: "#D97706",
   },
   // One core with three agents in orbit (#14B8A6 teal).
-  omnigent: {
+  "control-plane": {
     d: "M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0zM14 3.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM6.5 17.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM21.5 17.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM12 5.5V9M9.5 13.7l-3.2 2.7M14.5 13.7l3.2 2.7",
     stroke: "#14B8A6",
   },
@@ -252,8 +252,11 @@ const ALIASES: Record<string, string> = {
   debian: "linux",
   alpine: "linux",
   tailnet: "tailscale",
-  "first-mate": "firstmate",
-  omni: "omnigent",
+  // Tool names that hosts still report for these roles.
+  firstmate: "coordinator",
+  "first-mate": "coordinator",
+  omnigent: "control-plane",
+  omni: "control-plane",
 };
 
 const own = <T,>(table: Record<string, T>, key: string): T | undefined =>

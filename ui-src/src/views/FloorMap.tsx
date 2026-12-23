@@ -3,8 +3,13 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { Laptop, Plus, Server } from "lucide-react";
 import { BrandMark } from "../components/BrandMark";
-import { MarkRow } from "../components/kit";
+import { MarkRow, StateGlyph } from "../components/kit";
 import { StatusIcon } from "../components/TraceStatus";
+import {
+  HostConnectionCue,
+  type ConnectionMode,
+} from "../components/PeerHealth";
+import { groupClass } from "../lib/groupTint";
 import { plural } from "../format";
 import { harnessName } from "../vocab";
 import type { FloorLink, FloorModel, HostView } from "../stage/stageEngine";
@@ -17,7 +22,11 @@ export function hostStatus(host: HostView): [word: string, tone: string] {
   if (host.red) return ["Critical", "bad"];
   if (host.outline) return ["Warning", "warn"];
   const gauges = Object.values(host.gauges ?? {});
-  return gauges.length && gauges.every(({ tone }) => tone === "good")
+  // A diagnostic gauge only has to be measured; its tone is advisory.
+  return gauges.length &&
+    gauges.every(({ tone, diagnostic }) =>
+      diagnostic ? tone !== "pending" : tone === "good",
+    )
     ? ["Healthy", "good"]
     : ["Online", ""];
 }
@@ -104,6 +113,10 @@ export function FloorMap({
   active = {},
   onPick,
   onAdd,
+  tints = new Map(),
+  modes = {},
+  workers = {},
+  onWorkers,
 }: {
   model: FloorModel;
   layers: Record<string, boolean>;
@@ -114,6 +127,14 @@ export function FloorMap({
   active?: Record<string, string[]>;
   onPick: (kind: string, id: string) => void;
   onAdd: () => void;
+  /** Stable machine tint indexes (secondary cue). */
+  tints?: Map<string, number>;
+  /** Connection mode by host ID; local hosts are absent or null. */
+  modes?: Record<string, ConnectionMode | null>;
+  /** Worker count by host ID. */
+  workers?: Record<string, number>;
+  /** Show Workers filtered to one machine. */
+  onWorkers?: (id: string) => void;
 }) {
   const sheet = useRef<HTMLDivElement>(null);
   const [wires, setWires] = useState<Wire[]>([]);
@@ -178,11 +199,11 @@ export function FloorMap({
       <li
         key={host.id}
         data-host={host.id}
-        className={`fm-node ${selected === host.id ? "is-selected" : ""}`}
+        className={`fm-node ${groupClass(tints, host.id)} ${selected === host.id ? "is-selected" : ""}`}
       >
         <button
           type="button"
-          className={`fm-card ${tone}`}
+          className={`fm-card group-bar group-tinted ${tone}`}
           aria-pressed={selected === host.id}
           aria-label={[host.id, word, count && plural(count, "alert")]
             .filter(Boolean)
@@ -195,9 +216,10 @@ export function FloorMap({
           </span>
           <span className="fm-name">{host.title}</span>
           <span className={`fm-status ${tone}`}>
-            <StatusIcon tone={tone} />
+            <StateGlyph state={word} decorative />
             {word}
           </span>
+          <HostConnectionCue mode={modes[host.id] ?? null} />
           {(system || agents.length > 0) && (
             <span className="fm-marks" aria-hidden="true">
               {system && <BrandMark id={system} size={14} />}
@@ -220,6 +242,16 @@ export function FloorMap({
             </span>
           )}
         </button>
+        {onWorkers && (workers[host.id] ?? 0) > 0 && (
+          <button
+            type="button"
+            className="fm-workers"
+            aria-label={`Show ${plural(workers[host.id], "worker")} on ${host.id}`}
+            onClick={() => onWorkers(host.id)}
+          >
+            {plural(workers[host.id], "worker")} →
+          </button>
+        )}
         <span id={details} className="fm-more">
           {host.plate.map(([text], index) => (
             <span key={index}>{text}</span>
@@ -235,7 +267,9 @@ export function FloorMap({
   };
 
   return (
-    <div className="fm">
+    // The map scrolls on its own when the fleet outgrows the screen, so it
+    // is a named, focusable region that keyboard users can scroll too.
+    <div className="fm" role="region" aria-label="Fleet map" tabIndex={0}>
       <div ref={sheet} className="fm-sheet">
         {wires.length > 0 && (
           <svg className="fm-wires" role="group" aria-label="Connections">

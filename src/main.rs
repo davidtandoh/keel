@@ -37,12 +37,15 @@ mod loop_engine;
 #[cfg(not(test))]
 mod loop_runner;
 
+mod managed_paths;
 mod mcp;
 mod mcp_oversight;
 mod mcp_write;
 mod method;
 mod method_sync;
 mod network;
+mod notify_cli;
+mod nudge;
 mod onboard;
 mod ops_files;
 mod probe;
@@ -72,6 +75,7 @@ mod utc;
 mod voice;
 mod watch;
 mod worker_leases;
+mod workspace_settings;
 mod worktree;
 
 use std::io::{self, Write};
@@ -89,12 +93,14 @@ use keel::schema::{self, Connection, Fleet, Host, Resources};
 use keel::session_backend::{BackendAvailability, REX_CONTROL, resolve_backend};
 #[cfg(feature = "ui")]
 use keel::setup_hub::method_pack;
-use keel::{benchmark, experiment, json, local_file, proposals, workers};
-use keel::{dispatch, input, managed_fs, pipeline, session_backend};
+use keel::{
+    benchmark, context_hub, effectiveness, experiment, json, local_file, proposals, workers,
+};
+use keel::{dispatch, input, managed_fs, pipeline, session_backend, workspace_roots};
 
 #[derive(Parser)]
 #[command(
-    version,
+    version = env!("KEEL_BUILD_VERSION"),
     about = "Stop your agent fleet from overloading your machines",
     after_help = "Without a command, keel shows a local dashboard and exits 0 even under pressure.\nRun keel help-all for all fleet commands."
 )]
@@ -108,6 +114,9 @@ enum Command {
     /// List all public commands by task.
     #[command(display_order = 50)]
     HelpAll,
+    /// Validate a fleet manifest and report unsupported schedule providers.
+    #[command(display_order = 50)]
+    Validate(ConfigOptions),
     /// Run a local command after checking stop flags and machine capacity.
     #[command(display_order = 3)]
     Run(run::Options),
@@ -149,6 +158,12 @@ enum Command {
         #[command(subcommand)]
         command: tracing::Command,
     },
+    /// Inspect, test, or evaluate outbound notifications.
+    #[command(display_order = 50)]
+    Notify {
+        #[command(subcommand)]
+        command: notify_cli::Command,
+    },
     /// Check local security, preview sensors and manage the opt-in watchdog.
     #[command(display_order = 50)]
     Security {
@@ -161,7 +176,7 @@ enum Command {
         #[command(subcommand)]
         command: traces::Command,
     },
-    /// Check repository decision records without reading external indexes.
+    /// Check decision records, deterministic context slices (Spec 56) or on-demand context (Spec 53).
     #[command(display_order = 50)]
     Context {
         #[command(subcommand)]
@@ -170,6 +185,12 @@ enum Command {
     /// Audit repositories in the local workshop.
     #[command(display_order = 50)]
     Projects(projects::Options),
+    /// Validate, preview and approve Context Hub manifests (Spec 47).
+    #[command(display_order = 50)]
+    ContextHub {
+        #[command(subcommand)]
+        command: context_hub::cli::Command,
+    },
     /// Inspect scoped project factories.
     #[command(display_order = 50)]
     Factory {
@@ -214,7 +235,7 @@ enum Command {
         #[command(subcommand)]
         command: front_door::Command,
     },
-    /// Inspect coordinator and mate hygiene.
+    /// Inspect configured coordinator checkouts and session hygiene.
     #[command(display_order = 50)]
     Coordinators(Options),
     /// Show all open operator decisions.
@@ -262,6 +283,9 @@ enum Command {
         #[command(subcommand)]
         command: GovernorCommand,
     },
+    /// Detect patch loops and 7-day churn hotspots (Spec 52).
+    #[command(display_order = 50)]
+    PatchLoops(keel::patch_loop::Options),
     /// Search, propose, approve, and curate repository knowledge.
     #[command(display_order = 50)]
     Kb {
@@ -302,11 +326,17 @@ enum Command {
     /// Preview or apply a local Day-0 setup.
     #[command(display_order = 50)]
     Onboard(onboard::Options),
-    /// Plan a model comparison or score supplied attempts offline.
+    /// Plan a model comparison, score supplied attempts, or discover workflow benchmarks offline.
     #[command(display_order = 50)]
     Benchmark {
         #[command(subcommand)]
         command: benchmark::Command,
+    },
+    /// Measure verified task outcomes, opt-in human attention, and experiment gates (Spec 49).
+    #[command(display_order = 50)]
+    Effectiveness {
+        #[command(subcommand)]
+        command: effectiveness::Command,
     },
     /// Show operator decisions or review isolated benchmark proposals.
     #[command(display_order = 50, args_conflicts_with_subcommands = true)]
@@ -753,6 +783,7 @@ fn discover_for_command(command: &mut Command) -> Result<()> {
         Command::Inspect(options) => &mut options.options.config,
         Command::Mcp(options) => &mut options.config,
         Command::Watch(options) => &mut options.config,
+        Command::Notify { command } => command.config_mut(),
         #[cfg(feature = "ui")]
         Command::Ui(options) if !options.demo => &mut options.config,
         Command::Housekeep(options) => &mut options.config,
@@ -776,6 +807,26 @@ fn load_fleet(path: Option<&std::path::Path>) -> Result<Option<Fleet>> {
     path.map(schema::load).transpose()
 }
 
+fn worker_probe_error(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<process::ProbeTimeout>() {
+        io::Error::from(io::ErrorKind::TimedOut).into()
+    } else {
+        error
+    }
+}
+
+#[test]
+fn worker_probe_timeout_reports_timeout() -> Result<()> {
+    let roster = workers::collect(None, None, |_| {
+        Err(worker_probe_error(process::ProbeTimeout(1).into()))
+    })?;
+    assert_eq!(
+        serde_json::to_value(roster)?["host_failures"]["local"],
+        "timeout"
+    );
+    Ok(())
+}
+
 fn worker_roster(fleet: Option<&Fleet>, host: Option<&str>) -> Result<workers::Roster> {
     if let Some(id) = host
         && !fleet.map_or(id == "local", |fleet| fleet.hosts.contains_key(id))
@@ -787,11 +838,13 @@ fn worker_roster(fleet: Option<&Fleet>, host: Option<&str>) -> Result<workers::R
             Connection::Local {} => Target::local(),
             Connection::Ssh { identity } => Target::ssh(identity),
         };
-        target.shell(
-            workers::PROBE_SHELL,
-            workers::PROBE_ARGS,
-            workers::PROBE_SECONDS,
-        )
+        target
+            .shell(
+                workers::PROBE_SHELL,
+                workers::PROBE_ARGS,
+                workers::PROBE_SECONDS,
+            )
+            .map_err(worker_probe_error)
     })
 }
 
@@ -989,7 +1042,12 @@ fn run_status(options: Options, out: &mut impl Write) -> Result<ExitCode> {
                 .and_then(|fleet| fleet.hosts.get(id))
                 .map_or(&defaults, |host| &host.resources);
             let metrics = &data.metrics;
-            let state = governor::evaluate(metrics, policy).state;
+            let governor = governor::evaluate(metrics, policy);
+            let state = if report.connection == "local" {
+                governor::effective_admission(&control::admission_state(), governor).state
+            } else {
+                governor.state
+            };
             writeln!(
                 out,
                 "\nHost state   {id}   {}   via {}",
@@ -1019,19 +1077,15 @@ fn run_status(options: Options, out: &mut impl Write) -> Result<ExitCode> {
                 writeln!(out, "  Pressure coverage: {status}")?;
             }
             if let Some(tools) = &data.tools {
-                for (secondary, title) in [
-                    (false, "  TOOL            VERSION"),
-                    (true, "  Ecosystem tools (optional)"),
+                for (detected, title) in [
+                    (true, "  TOOL            VERSION"),
+                    (false, "  Tools not detected"),
                 ] {
+                    if !tools.values().any(|tool| tool.present == detected) {
+                        continue;
+                    }
                     writeln!(out, "\n{}", heading(title))?;
-                    for (name, tool) in tools {
-                        if matches!(
-                            name.as_str(),
-                            "agy" | "firstmate" | "no-mistakes" | "treehouse"
-                        ) != secondary
-                        {
-                            continue;
-                        }
+                    for (name, tool) in tools.iter().filter(|(_, tool)| tool.present == detected) {
                         let version = tool.version.as_deref().unwrap_or(if tool.present {
                             "present"
                         } else {
@@ -1513,17 +1567,7 @@ pub(crate) fn run_housekeep(options: Options, out: &mut impl Write) -> Result<Ex
     let _fleet = load(&options)?;
     let opts = housekeep::Options {
         config: options.config,
-        host: None,
-        all_hosts: false,
-        dry_run: true,
-        apply: false,
-        tier: housekeep::Tier::Observe,
-        json: true,
-        root: None,
-        state_dir: None,
-        max_entries: 4096,
-        deadline_ms: 2000,
-        max_depth: 6,
+        ..housekeep::dry_run_options()
     };
     housekeep::run(opts, out)
 }
@@ -1534,31 +1578,88 @@ pub(crate) fn run_proposals_mcp(_options: Options, out: &mut impl Write) -> Resu
     Ok(ExitCode::SUCCESS)
 }
 
+pub(crate) fn load_admission_fleet(explicit_config: Option<&Path>) -> Result<Option<Fleet>> {
+    let resolved = match explicit_config {
+        Some(path) => {
+            let abs = managed_fs::absolute(path).map_err(|_| {
+                anyhow::anyhow!(
+                    "invalid_fleet_config: configured fleet manifest path is invalid; check --config or run `keel doctor`"
+                )
+            })?;
+            let exists = managed_fs::regular_file(&abs).map_err(|_| {
+                anyhow::anyhow!(
+                    "invalid_fleet_config: configured fleet manifest is not a readable regular file; check --config or run `keel doctor`"
+                )
+            })?;
+            if exists.is_none() {
+                anyhow::bail!(
+                    "missing_fleet_config: configured fleet manifest was not found; check --config or run `keel init --write`"
+                );
+            }
+            Some(abs)
+        }
+        None => discover_config().map_err(|_| {
+            anyhow::anyhow!(
+                "invalid_fleet_config: default fleet manifest failed ownership or permission checks; run `keel doctor` to diagnose"
+            )
+        })?,
+    };
+    match resolved {
+        Some(path) => schema::load(&path).map(Some).map_err(|_| {
+            anyhow::anyhow!(
+                "invalid_fleet_config: fleet manifest could not be parsed or failed schema validation; run `keel doctor` to diagnose"
+            )
+        }),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn evaluate_admission_readiness(
+    state_dir: &Path,
+    explicit_config: Option<&Path>,
+    system: &Result<probe::System>,
+) -> Result<mcp_write::ReadinessSnapshot> {
+    let ctrl = control::read(state_dir)?;
+    let fleet = load_admission_fleet(explicit_config)?;
+    let fallback = probe::Metrics::default();
+    let gov = local_governor(system, &fallback, fleet.as_ref());
+    Ok(mcp_write::ReadinessSnapshot {
+        governor_state: gov.state.to_string(),
+        allow_background_spawns: gov.allow_background_spawns,
+        control_paused: ctrl.paused,
+        control_block_new: ctrl.block_new,
+        control_revoke_l3: ctrl.revoke_l3,
+        reasons: gov.reasons,
+    })
+}
+
+pub(crate) fn read_admission_readiness(
+    state_dir: &Path,
+    explicit_config: Option<&Path>,
+) -> Result<mcp_write::ReadinessSnapshot> {
+    let system = probe::local_snapshot(true);
+    evaluate_admission_readiness(state_dir, explicit_config, &system)
+}
+
 pub(crate) fn experiment_context() -> Result<keel::experiment::runner::ExecutionContext<'static>> {
-    experiment_context_for(jobs::state_dir()?)
+    experiment_context_for(jobs::state_dir()?, None)
 }
 
 pub(crate) fn experiment_context_for(
     state_dir: PathBuf,
+    config: Option<PathBuf>,
 ) -> Result<keel::experiment::runner::ExecutionContext<'static>> {
     let state_for_ready = state_dir.clone();
     Ok(keel::experiment::runner::ExecutionContext {
         state_dir,
         check_readiness: Box::new(move || {
-            let ctrl = control::read(&state_for_ready)?;
-            let fleet = discover_config()
-                .ok()
-                .flatten()
-                .and_then(|path| schema::load(&path).ok());
-            let system = probe::local_snapshot(true);
-            let fallback = probe::Metrics::default();
-            let gov = local_governor(&system, &fallback, fleet.as_ref());
+            let snap = read_admission_readiness(&state_for_ready, config.as_deref())?;
             Ok(keel::experiment::runner::ReadinessCheck {
-                governor_state: gov.state.to_string(),
-                allow_background_spawns: gov.allow_background_spawns,
-                control_paused: ctrl.paused,
-                control_block_new: ctrl.block_new,
-                reason: gov.reasons.first().cloned(),
+                governor_state: snap.governor_state,
+                allow_background_spawns: snap.allow_background_spawns,
+                control_paused: snap.control_paused,
+                control_block_new: snap.control_block_new,
+                reason: snap.reasons.first().cloned(),
             })
         }),
         redact: Box::new(jobs::redact),
@@ -1583,7 +1684,10 @@ fn governor_report<'a>(
     resources: &Resources,
 ) -> governor::Governor<'a> {
     let metrics = system.as_ref().map_or(fallback, |system| &system.metrics);
-    let mut report = governor::evaluate(metrics, resources);
+    let mut report = governor::effective_admission(
+        &control::admission_state(),
+        governor::evaluate(metrics, resources),
+    );
     if let Err(error) = system {
         report.reasons.push(format!("host probe failed: {error:#}"));
     }
@@ -1902,7 +2006,7 @@ fn readiness(out: &mut impl Write) -> Result<()> {
     let fallback = probe::Metrics::default();
     let report = local_governor(&system, &fallback, fleet);
     let host = local_host(fleet);
-    writeln!(out, "keel {}", env!("CARGO_PKG_VERSION"))?;
+    writeln!(out, "keel {}", env!("KEEL_BUILD_VERSION"))?;
     writeln!(
         out,
         "Host {}   {}",
@@ -1968,10 +2072,10 @@ fn help_all(out: &mut impl Write) -> Result<ExitCode> {
             _ if core_command(command) => "Day 0",
             "accounts" | "apply" | "backup" | "component" | "eject" | "export" | "fleet"
             | "host" | "network" | "onboard" | "plan" | "upgrade" => "Fleet management",
-            "ci" | "governor" | "inspect" | "report" | "security" | "slo" | "traces"
-            | "tracing" | "watch" => "Health and diagnostics",
-            "benchmark" | "experiment" | "proposals" | "rollback" | "replay" | "retro"
-            | "backpass" => "Evaluation and proposals",
+            "ci" | "governor" | "inspect" | "patch-loops" | "report" | "security" | "slo"
+            | "traces" | "tracing" | "watch" => "Health and diagnostics",
+            "benchmark" | "effectiveness" | "experiment" | "proposals" | "rollback" | "replay"
+            | "retro" | "backpass" => "Evaluation and proposals",
             "coordinators" | "dispatch" | "factory" | "front-door" | "jobs" | "loop"
             | "pipeline" | "route" | "schedule" | "sessions" | "worktree" => {
                 "Workers and automation"
@@ -2003,6 +2107,29 @@ fn run(mut command: Command, out: &mut impl Write) -> Result<ExitCode> {
     discover_for_command(&mut command)?;
     match command {
         Command::HelpAll => help_all(out),
+        Command::Validate(options) => {
+            let fleet = schema::load(&options.config)?;
+            let warnings: Vec<_> = fleet
+                .schedules
+                .iter()
+                .filter(|schedule| !schedule.kind.implemented())
+                .map(|schedule| {
+                    format!(
+                        "Schedule {} kind {:?} is unimplemented",
+                        schedule.id, schedule.kind
+                    )
+                })
+                .collect();
+            if options.json {
+                json(out, &serde_json::json!({"valid":true,"warnings":warnings}))?;
+            } else {
+                writeln!(out, "Configuration is valid")?;
+                for warning in warnings {
+                    writeln!(out, "Warning: {warning}")?;
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Run(options) => run::execute(options, out),
         Command::Plan { options, state_dir } => {
             reconcile::run(&options.config, &state_dir, true, options.json, out)?;
@@ -2020,15 +2147,17 @@ fn run(mut command: Command, out: &mut impl Write) -> Result<ExitCode> {
         Command::Host { command } => command.run(out),
         Command::Tracing { command } => tracing::run(command, out),
         Command::Security { command } => command.run(out),
+        Command::Notify { command } => notify_cli::run(command, out),
         Command::Traces { command } => {
             command.run(out)?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Context { command } => command.run(out),
+        Command::Context { command } => command.run(&jobs::state_dir()?, out),
         Command::Projects(options) => {
             projects::run(options, out)?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::ContextHub { command } => command.run(&jobs::state_dir()?, out),
         Command::Accounts(options) => {
             let fleet = load(&options)?;
             let report = accounts::collect(fleet.as_ref());
@@ -2252,6 +2381,7 @@ fn run(mut command: Command, out: &mut impl Write) -> Result<ExitCode> {
         Command::Governor {
             command: GovernorCommand::Status(options),
         } => run_governor(options, out),
+        Command::PatchLoops(options) => keel::patch_loop::run(options, out),
         Command::Kb { command } => {
             command.run(out)?;
             Ok(ExitCode::SUCCESS)
@@ -2298,6 +2428,7 @@ fn run(mut command: Command, out: &mut impl Write) -> Result<ExitCode> {
             };
             command.run_with_context(ctx.as_ref(), out)
         }
+        Command::Effectiveness { command } => command.run(out),
         Command::Proposals {
             command: Some(command),
             ..
@@ -2501,7 +2632,7 @@ impl PipelineCommand {
                 let mechanism = pipeline::Mechanism::PRESETS
                     .into_iter()
                     .chain([pipeline::Mechanism::Custom])
-                    .find(|entry| entry.name() == mechanism)
+                    .find(|entry| entry.matches(&mechanism))
                     .context("unknown pipeline mechanism")?;
                 let fleet = config.as_deref().map(schema::load).transpose()?;
                 let pipeline = pipeline::StagePipeline::resolve(
@@ -2590,16 +2721,17 @@ fn main() -> ExitCode {
     };
     let json_requested = match &command {
         Command::HelpAll => false,
+        Command::Validate(options) => options.json,
         Command::Run(options) => options.json,
         Command::Plan { options, .. } | Command::Apply { options, .. } => options.json,
         Command::Host { command } => command.json_requested(),
         Command::Tracing { command } => command.json_requested(),
         Command::Security { command } => command.json_requested(),
+        Command::Notify { command } => command.json_requested(),
         Command::Traces { command } => command.json_requested(),
-        Command::Context {
-            command: projects::ContextCommand::Audit { json, .. },
-        } => *json,
+        Command::Context { command } => command.json_requested(),
         Command::Projects(options) => options.json_requested(),
+        Command::ContextHub { command } => command.json_requested(),
         Command::Loop { command } => command.json_requested(),
         Command::Workers {
             command: Some(WorkersCommand::Reap { json, apply, .. }),
@@ -2649,6 +2781,7 @@ fn main() -> ExitCode {
         Command::Kb { command } => command.json_requested(),
         Command::Sessions { command } => command.json_requested(),
         Command::Retro(options) => options.json_requested(),
+        Command::PatchLoops(options) => options.json_requested(),
         Command::Advise(options) => options.options.json,
         Command::Inspect(options) => options.options.json,
         Command::Housekeep(options) => options.json,
@@ -2663,6 +2796,7 @@ fn main() -> ExitCode {
         Command::Onboard(options) => options.json || options.init_json(),
         Command::Worktree { command } => command.json_requested(),
         Command::Benchmark { command } => command.json_requested(),
+        Command::Effectiveness { command } => command.json_requested(),
         Command::Proposals {
             command: Some(command),
             ..
@@ -2698,6 +2832,256 @@ fn main() -> ExitCode {
                 eprintln!("keel: {}", terminal(&format!("{error:#}")));
             }
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod lane_c_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::fs;
+
+    fn sample_system(ram_pct: u64) -> Result<probe::System> {
+        let total = 16 * schema::GIB;
+        Ok(probe::System {
+            hostname: "fixture".into(),
+            os: "Linux".into(),
+            arch: "x86_64".into(),
+            metrics: probe::Metrics {
+                ram_total_bytes: Some(total),
+                ram_used_bytes: Some(total * ram_pct / 100),
+                swap_used_bytes: Some(0),
+                free_disk_bytes: Some(40 * schema::GIB),
+                load_1m: Some(0.1),
+                cpu_cores: Some(8),
+                active_workers: Some(0),
+                active_memory_pressure: Some(false),
+                swap_attribution: None,
+                ..probe::Metrics::default()
+            },
+            tools: None,
+            extra_tools: None,
+            tailscale: None,
+        })
+    }
+
+    fn fleet_yaml(max_ram: u8, red_ram: u8) -> String {
+        format!(
+            "schema_version: '2'\nrung: 1\nhosts:\n  local:\n    profile: laptop\n    connection: {{kind: local}}\n    resources:\n      max_ram_used_percent: {max_ram}\n      red_ram_used_percent: {red_ram}\n"
+        )
+    }
+
+    fn new_state_dir(tag: &str) -> Result<PathBuf> {
+        let dir = managed_fs::absolute(&std::env::temp_dir().join(format!(
+            "keel-r01-{tag}-{}-{}",
+            std::process::id(),
+            jobs::new_id()?
+        )))?;
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn r01_admission_config_matrix_and_fail_closed_refusals() -> Result<()> {
+        let state = new_state_dir("matrix")?;
+        let strict_cfg = state.join("strict-fleet.yaml");
+        let permissive_cfg = state.join("permissive-fleet.yaml");
+        let corrupt_cfg = state.join("corrupt-fleet.yaml");
+        let missing_cfg = state.join("does-not-exist.yaml");
+        fs::write(&strict_cfg, fleet_yaml(40, 45))?;
+        fs::write(&permissive_cfg, fleet_yaml(92, 98))?;
+        fs::write(&corrupt_cfg, "schema_version: [not-valid-yaml")?;
+
+        // 1. Explicit strict config vs permissive default (50% RAM).
+        let sys_50 = sample_system(50);
+        let fallback = probe::Metrics::default();
+        let default_50 = local_governor(&sys_50, &fallback, None);
+        assert_eq!(default_50.state, governor::State::Green);
+        assert!(default_50.allow_background_spawns);
+        let strict_50 = evaluate_admission_readiness(&state, Some(&strict_cfg), &sys_50)?;
+        assert_eq!(strict_50.governor_state, "RED");
+        assert!(!strict_50.allow_background_spawns);
+
+        // 2. Explicit permissive config vs strict default (88% RAM, inverted policy).
+        let sys_88 = sample_system(88);
+        let default_88 = local_governor(&sys_88, &fallback, None);
+        assert_eq!(default_88.state, governor::State::Yellow);
+        assert!(!default_88.allow_background_spawns);
+        let perm_88 = evaluate_admission_readiness(&state, Some(&permissive_cfg), &sys_88)?;
+        assert_eq!(perm_88.governor_state, "GREEN");
+        assert!(perm_88.allow_background_spawns);
+
+        // Verify MCP write gate honors the strict snapshot without launching.
+        let calls = Cell::new(0usize);
+        let snap = RefCell::new(perm_88);
+        let ctx = mcp_write::WriteContext {
+            state_dir: state.clone(),
+            read_readiness: Box::new(|| Ok(snap.borrow().clone())),
+            list_actions: Box::new(|| Ok(serde_json::json!([]))),
+            plan_action: Box::new(|_, _| {
+                Ok(serde_json::json!({
+                    "plan_id": "plan-r01",
+                    "confirm_label": "Run",
+                    "expires_utc": "2099-01-01T00:00:00Z",
+                    "preview": {}
+                }))
+            }),
+            confirm_action: Box::new(|_| {
+                calls.set(calls.get() + 1);
+                Ok(serde_json::json!({"ok": true}))
+            }),
+            redact: Box::new(|s| s.to_owned()),
+        };
+        let planned = mcp_write::dispatch(
+            &ctx,
+            "keel_action_plan",
+            &serde_json::json!({"action_id": "fleet.sync"}),
+        )?;
+        *snap.borrow_mut() = strict_50;
+        let err = mcp_write::dispatch(
+            &ctx,
+            "keel_action_apply",
+            &serde_json::json!({
+                "plan_id": planned["plan_id"],
+                "apply": true,
+                "confirm_digest": planned["digest"]
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "readiness_blocked");
+        assert_eq!(calls.get(), 0);
+
+        // 3 & 4 & 6. Missing and corrupted explicit config fail closed without leaking paths.
+        let state_str = state.to_string_lossy().into_owned();
+        for (path, expected_code, filename) in [
+            (&missing_cfg, "missing_fleet_config", "does-not-exist.yaml"),
+            (&corrupt_cfg, "invalid_fleet_config", "corrupt-fleet.yaml"),
+        ] {
+            let err = evaluate_admission_readiness(&state, Some(path), &sys_50)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected_code), "{err}");
+            assert!(!err.contains(&state_str), "leaked dir path: {err}");
+            assert!(!err.contains(filename), "leaked filename: {err}");
+            assert!(
+                err.contains("--config") || err.contains("keel doctor"),
+                "error not actionable: {err}"
+            );
+        }
+
+        // 5. Pause or policy change after preview is re-evaluated at execution.
+        let live_cfg = state.join("live-fleet.yaml");
+        fs::write(&live_cfg, fleet_yaml(92, 98))?;
+        assert!(
+            evaluate_admission_readiness(&state, Some(&live_cfg), &sys_88)?.allow_background_spawns
+        );
+
+        fs::write(
+            state.join("control.json"),
+            br#"{"paused":true,"block_new":false,"revoke_l3":false}"#,
+        )?;
+        let paused = evaluate_admission_readiness(&state, Some(&live_cfg), &sys_88)?;
+        assert!(paused.control_paused);
+
+        fs::write(
+            state.join("control.json"),
+            br#"{"paused":false,"block_new":false,"revoke_l3":false}"#,
+        )?;
+        fs::write(&live_cfg, fleet_yaml(40, 45))?;
+        let tightened = evaluate_admission_readiness(&state, Some(&live_cfg), &sys_88)?;
+        assert_eq!(tightened.governor_state, "RED");
+        assert!(!tightened.allow_background_spawns);
+
+        fs::write(&live_cfg, "not: [valid")?;
+        let broken = evaluate_admission_readiness(&state, Some(&live_cfg), &sys_88).unwrap_err();
+        assert!(broken.to_string().contains("invalid_fleet_config"));
+        assert!(!broken.to_string().contains(&state_str));
+
+        fs::remove_dir_all(state)?;
+        Ok(())
+    }
+
+    #[test]
+    fn k10_documented_cli_commands_parse_cleanly() {
+        let valid: &[&[&str]] = &[
+            &["keel", "ui"],
+            &["keel", "ui", "--demo"],
+            &["keel", "ui", "--demo", "--once-json"],
+            &["keel", "ui", "--read-only"],
+            &["keel", "init"],
+            &["keel", "init", "--write"],
+            &[
+                "keel",
+                "init",
+                "--profile",
+                "laptop",
+                "--output",
+                "fleet.yaml",
+                "--apply",
+            ],
+            &["keel", "init", "--json"],
+            &["keel", "doctor"],
+            &["keel", "status"],
+            &["keel", "governor", "status"],
+            &["keel", "host", "discover"],
+            &["keel", "host", "add", "target", "--apply"],
+            &[
+                "keel",
+                "fleet",
+                "sync",
+                "--include-profiles",
+                "--dry-run",
+                "--json",
+            ],
+            &["keel", "tracing", "backends"],
+            &[
+                "keel",
+                "tracing",
+                "bootstrap",
+                "--backend",
+                "local",
+                "--host",
+                "local",
+                "--config",
+                "fleet.yaml",
+                "--dry-run",
+            ],
+            &["keel", "retro", "eval", "--json"],
+            &["keel", "retro", "ratchet", "--json"],
+            &["keel", "retro", "hygiene", "--config", "fleet.yaml"],
+            &["keel", "security", "scan", "--json"],
+            &["keel", "security", "sensors"],
+            &[
+                "keel",
+                "security",
+                "bootstrap",
+                "--sensor",
+                "osquery",
+                "--dry-run",
+            ],
+            &["keel", "security", "watchdog", "--enable", "--dry-run"],
+            &["keel", "housekeep", "--dry-run"],
+            &["keel", "cleanup", "--dry-run"],
+            &["keel", "network", "--json"],
+            &["keel", "mcp"],
+        ];
+        for argv in valid {
+            assert!(
+                Cli::try_parse_from(*argv).is_ok(),
+                "documented command failed to parse: {argv:?}"
+            );
+        }
+
+        // Stale or invalid flag combinations must be rejected.
+        for invalid in [
+            &["keel", "init", "--non-interactive"][..],
+            &["keel", "init", "--apply"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(invalid).is_err(),
+                "invalid command unexpectedly parsed: {invalid:?}"
+            );
         }
     }
 }

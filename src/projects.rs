@@ -4,13 +4,16 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
 use crate::managed_fs::{bounded_entries, directory, read_prefix, regular_file};
 use crate::process;
+use crate::workspace_roots;
+use crate::workspace_settings::{self, Settings, matches};
 
+const MAX_REPOS: usize = 64;
 const FILE_LIMIT: usize = 128 * 1024;
 const SECTIONS: [&str; 10] = [
     "README.md",
@@ -63,7 +66,7 @@ pub fn run(options: Options, out: &mut impl Write) -> Result<()> {
             expect_commit,
             ..
         }) => verify_deploy(&url, &expect_text, expect_commit.as_deref())?,
-        None => discover(options.workspace.as_deref())?,
+        None => report(options.workspace.as_deref())?,
     };
     serde_json::to_writer(&mut *out, &value)?;
     writeln!(out)?;
@@ -243,6 +246,59 @@ fn broken_links(root: &Path, text: &str) -> usize {
         })
         .count()
 }
+fn test_file(name: &str) -> bool {
+    let Some((stem, _)) = name.rsplit_once('.') else {
+        return false;
+    };
+    stem.starts_with("test_")
+        || ["_test", ".test", "_spec", ".spec"]
+            .iter()
+            .any(|suffix| stem.ends_with(suffix))
+}
+/// Look for tests in the root and one level down, which covers monorepos.
+fn has_tests(root: &Path) -> bool {
+    let holds_tests = |dir: &Path| {
+        bounded_entries(dir, 128).is_ok_and(|entries| {
+            entries.iter().any(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if ["test", "tests", "spec", "__tests__"].contains(&&*name) {
+                    exists_dir(&entry.path())
+                } else {
+                    test_file(&name) && exists_file(&entry.path())
+                }
+            })
+        })
+    };
+    holds_tests(root)
+        || bounded_entries(root, 64).is_ok_and(|entries| {
+            entries.iter().any(|entry| {
+                !entry.file_name().to_string_lossy().starts_with('.')
+                    && exists_dir(&entry.path())
+                    && holds_tests(&entry.path())
+            })
+        })
+}
+fn has_ci(root: &Path) -> bool {
+    [
+        ".gitlab-ci.yml",
+        ".circleci/config.yml",
+        ".travis.yml",
+        "azure-pipelines.yml",
+        "bitbucket-pipelines.yml",
+        "Jenkinsfile",
+    ]
+    .into_iter()
+    .any(|p| exists_file(&root.join(p)))
+        || bounded_entries(&root.join(".github/workflows"), 64).is_ok_and(|entries| {
+            entries.iter().any(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "yml" || ext == "yaml")
+            })
+        })
+}
 fn audit(root: &Path, name: &str, cache_root: &Path) -> Value {
     let instruction = ["AGENTS.md", "CLAUDE.md"]
         .into_iter()
@@ -325,44 +381,50 @@ fn audit(root: &Path, name: &str, cache_root: &Path) -> Value {
             broken += broken_links(root, &text);
         }
     }
-    let rules = [".claude/rules", ".kiro/steering"].into_iter().any(|p| {
-        bounded_entries(&root.join(p), 64).is_ok_and(|entries| {
-            entries
-                .iter()
-                .any(|e| e.path().extension().is_some_and(|x| x == "md"))
-        })
-    });
-    let gate = [
-        "scripts/validate.sh",
-        "scripts/check.sh",
+    let docs = exists_dir(&root.join("docs"))
+        || ["README.md", "README.rst", "README.txt", "README"]
+            .into_iter()
+            .any(|p| exists_file(&root.join(p)));
+    let tests = has_tests(root);
+    let ci = has_ci(root);
+    let manifest = [
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "setup.py",
+        "requirements.txt",
+        "go.mod",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "Gemfile",
+        "composer.json",
+        "mix.exs",
+        "pubspec.yaml",
+        "CMakeLists.txt",
         "Makefile",
         "justfile",
-        "Cargo.toml",
     ]
     .into_iter()
     .any(|p| exists_file(&root.join(p)));
-    let conformance = bounded_entries(&root.join("tests"), 64)
-        .unwrap_or_default()
-        .iter()
-        .any(|e| e.file_name().to_string_lossy().contains("conformance"));
     let lockfile = [
         "Cargo.lock",
-        "uv.lock",
         "package-lock.json",
         "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lock",
+        "uv.lock",
         "poetry.lock",
-        "images.json",
+        "go.sum",
+        "Gemfile.lock",
+        "composer.lock",
+        "mix.lock",
+        "pubspec.lock",
+        "gradle.lockfile",
     ]
     .into_iter()
-    .any(|p| exists_file(&root.join(p)))
-        || bounded_entries(root, 64)
-            .unwrap_or_default()
-            .iter()
-            .any(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("components.lock")
-            });
+    .any(|p| exists_file(&root.join(p)));
+    let gitignore = exists_file(&root.join(".gitignore"));
     let branch = git(root, &["branch", "--show-current"]);
     let dirty =
         git(root, &["status", "--porcelain", "--untracked-files=no"]).map(|s| !s.is_empty());
@@ -381,138 +443,219 @@ fn audit(root: &Path, name: &str, cache_root: &Path) -> Value {
     .collect();
     let eval = read(&cache_root.join(name.replace('/', "__")).join("eval.json"))
         .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    // Score only signals that apply to any repository. Context hub links,
+    // agent instructions and lockfiles stay in the report without a penalty.
+    let build = ci || manifest || lockfile;
     let mut score = 100usize;
-    if kind == "unlinked" {
-        score = score.saturating_sub(25);
+    for (present, penalty) in [(docs, 20), (tests, 25), (build, 20), (gitignore, 10)] {
+        if !present {
+            score -= penalty;
+        }
     }
-    score = score.saturating_sub(missing.len() * 4 + placeholders * 2 + broken * 5);
-    if instruction_path.is_none() {
-        score = score.saturating_sub(15);
-    } else if instruction_lines > 100 {
-        score = score.saturating_sub(10);
-    }
-    if duplicates {
-        score = score.saturating_sub(5);
-    }
-    if !rules {
-        score = score.saturating_sub(5);
-    }
-    if !gate {
-        score = score.saturating_sub(10);
-    }
-    if !conformance {
-        score = score.saturating_sub(10);
-    }
-    if !lockfile {
-        score = score.saturating_sub(10);
-    }
+    score = score.saturating_sub((broken * 5).min(25));
+    let gaps: Vec<_> = [
+        (docs, "a README or docs directory"),
+        (tests, "tests"),
+        (build, "a CI workflow or build manifest"),
+        (gitignore, "a .gitignore"),
+    ]
+    .into_iter()
+    .filter_map(|(present, gap)| (!present).then_some(gap))
+    .collect();
     let mut proposals = Vec::new();
-    if kind == "unlinked" {
-        proposals.push(json!({"priority":1,"kind":"context_hub","title":"Link to a context hub","detail":"Add a 'Context hub: <hub>' pointer in AGENTS.md or CLAUDE.md","suggested_skill":"context-hub"}));
-    } else if !missing.is_empty() {
-        proposals.push(json!({"priority":1,"kind":"context_hub","title":"Complete context hub","detail":format!("{} missing sections",missing.len()),"suggested_skill":"context-hub"}));
+    if !gaps.is_empty() {
+        proposals.push(json!({"priority":1,"kind":"stage_0","title":"Add repository basics","detail":format!("Add {}", gaps.join(", "))}));
     }
-    if instruction_path.is_none() || instruction_lines > 100 || !gate || !conformance || !lockfile {
-        proposals.push(json!({"priority":2,"kind":"stage_0","title":"Complete Stage 0 foundations","detail":"Review instructions, gate, conformance tests, and lockfile","suggested_skill":"new-project"}));
+    if broken > 0 {
+        proposals.push(json!({"priority":2,"kind":"docs","title":"Repair project documentation","detail":format!("{broken} broken links")}));
     }
-    if broken > 0 || duplicates {
-        proposals.push(json!({"priority":3,"kind":"docs","title":"Repair project documentation","detail":format!("{broken} broken links"),"suggested_skill":"untangle"}));
+    if !missing.is_empty() {
+        proposals.push(json!({"priority":3,"kind":"context_hub","title":"Complete context hub","detail":format!("{} missing sections",missing.len())}));
     }
-    let mut project = json!({"name":name,"path":root,"kind":kind,"context_hub":pointer,"hub_audit":{"sections":sections.iter().map(|(s,p)|json!({"section":s,"present":p})).collect::<Vec<_>>(),"missing_sections":missing,"placeholder_count":placeholders},"stage_0":{"instruction_file":instruction_path,"instruction_lines":instruction_lines,"under_100_lines":instruction_path.is_some() && instruction_lines<=100,"duplicate_headings":duplicates,"has_path_rules":rules,"has_gate_script":gate,"has_conformance_tests":conformance,"has_lockfile":lockfile,"has_features_map":exists_file(&root.join("FEATURES.md")),"broken_doc_links":broken},"delivery":{"branch":branch,"dirty":dirty,"worktree_count":worktrees,"stack":stack,"semantic_eval":eval},"health_score":score,"proposals":proposals});
+    let mut project = json!({"name":name,"path":root,"kind":kind,"is_linked_worktree":false,"context_hub":pointer,"hub_audit":{"sections":sections.iter().map(|(s,p)|json!({"section":s,"present":p})).collect::<Vec<_>>(),"missing_sections":missing,"placeholder_count":placeholders},"stage_0":{"instruction_file":instruction_path,"instruction_lines":instruction_lines,"under_100_lines":instruction_path.is_some() && instruction_lines<=100,"duplicate_headings":duplicates,"has_docs":docs,"has_tests":tests,"has_ci":ci,"has_build":build,"has_lockfile":lockfile,"has_gitignore":gitignore,"has_features_map":exists_file(&root.join("FEATURES.md")),"broken_doc_links":broken},"delivery":{"branch":branch,"dirty":dirty,"worktree_count":worktrees,"stack":stack,"semantic_eval":eval},"health_score":score,"proposals":proposals});
     if let Some(entity) = catalog {
         project["catalog"] = json!(entity);
     }
     project
 }
-fn is_scratch_worktree_dir(name: &str) -> bool {
-    name == "keel-workers" || name == ".treehouse" || name.starts_with("wt-")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Checkout {
+    Primary,
+    LinkedWorktree,
 }
 
-pub(crate) fn workspace_repo_roots(workspace: &Path) -> Vec<(String, PathBuf)> {
-    if !exists_dir(workspace) {
-        return Vec::new();
+/// Classify a directory by Git's own layout, never by its name. A linked
+/// worktree has a `.git` file whose Git directory names a separate common
+/// directory in `commondir`; `git rev-parse` compares the same two paths. A
+/// `.git` file without one is a repository with a relocated Git directory.
+fn checkout(path: &Path) -> Option<Checkout> {
+    let marker = path.join(".git");
+    if exists_dir(&marker) {
+        return Some(Checkout::Primary);
     }
-    let Ok(entries) = bounded_entries(workspace, 64) else {
-        return Vec::new();
+    regular_file(&marker).ok()??;
+    let bytes = read_prefix(&marker, 4096).ok()?;
+    let pointer = std::str::from_utf8(&bytes).ok()?;
+    let git_dir = path.join(pointer.strip_prefix("gitdir:")?.trim());
+    if git_dir.join("commondir").is_file() {
+        return Some(Checkout::LinkedWorktree);
+    }
+    if git_dir.join("HEAD").is_file() {
+        return Some(Checkout::Primary);
+    }
+    // The main repository is gone, but Git keeps worktree metadata here.
+    git_dir
+        .parent()
+        .is_some_and(|parent| parent.ends_with("worktrees"))
+        .then_some(Checkout::LinkedWorktree)
+}
+
+struct Found<'a> {
+    name: String,
+    path: PathBuf,
+    root: &'a Path,
+}
+
+/// Checkouts across every workspace root. `MAX_REPOS` bounds each list in total.
+#[derive(Default)]
+struct Checkouts<'a> {
+    primary: Vec<Found<'a>>,
+    linked: Vec<Found<'a>>,
+    names: BTreeSet<String>,
+    paths: BTreeSet<PathBuf>,
+}
+
+impl<'a> Checkouts<'a> {
+    /// Record a checkout. Returns false when `path` is not one. A name already
+    /// used by an earlier root gains its root folder as a prefix.
+    fn add(&mut self, root: &'a Path, name: &str, path: &Path) -> bool {
+        let list = match checkout(path) {
+            Some(Checkout::Primary) => &mut self.primary,
+            Some(Checkout::LinkedWorktree) => &mut self.linked,
+            None => return false,
+        };
+        if list.len() < MAX_REPOS && self.paths.insert(path.to_path_buf()) {
+            let folder = root.file_name().unwrap_or_default().to_string_lossy();
+            let name = [name.to_owned(), format!("{folder}/{name}")]
+                .into_iter()
+                .find(|name| !self.names.contains(name))
+                .unwrap_or_else(|| path.display().to_string());
+            self.names.insert(name.clone());
+            list.push(Found {
+                name,
+                path: path.to_path_buf(),
+                root,
+            });
+        }
+        true
+    }
+}
+
+fn real_subdirs(path: &Path, limit: usize) -> Vec<(String, PathBuf)> {
+    bounded_entries(path, limit)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
+        .collect()
+}
+
+/// `exclude_projects` patterns match the name below its own workspace root.
+fn checkouts<'a>(roots: &'a [PathBuf], settings: &Settings) -> Checkouts<'a> {
+    let excluded = |name: &str| {
+        settings
+            .exclude_projects
+            .iter()
+            .any(|pattern| matches(pattern, name))
     };
-    let mut repos = Vec::new();
-    for entry in entries {
-        if repos.len() >= 64 {
-            break;
-        }
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if !kind.is_dir() || kind.is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        if !exists_dir(&path) {
-            continue;
-        }
-        let Some(name) = entry.file_name().into_string().ok() else {
-            continue;
-        };
-        if is_scratch_worktree_dir(&name) {
-            continue;
-        }
-        if exists_dir(&path.join(".git")) {
-            repos.push((name, path));
-            continue;
-        }
-        if exists_file(&path.join(".git")) || name.starts_with('.') {
-            continue;
-        }
-        if let Ok(nested) = bounded_entries(&path, 32) {
-            for child in nested {
-                if repos.len() >= 64 {
-                    break;
+    let mut found = Checkouts::default();
+    for root in roots.iter().filter(|root| exists_dir(root)) {
+        for (name, path) in real_subdirs(root, 64) {
+            if excluded(&name) || found.add(root, &name, &path) || name.starts_with('.') {
+                continue;
+            }
+            for (child, path) in real_subdirs(&path, 32) {
+                let name = format!("{name}/{child}");
+                if !excluded(&name) {
+                    found.add(root, &name, &path);
                 }
-                let Ok(child_kind) = child.file_type() else {
-                    continue;
-                };
-                if !child_kind.is_dir() || child_kind.is_symlink() {
-                    continue;
-                }
-                let child_path = child.path();
-                let Some(child_name) = child.file_name().into_string().ok() else {
-                    continue;
-                };
-                if is_scratch_worktree_dir(&child_name) {
-                    continue;
-                }
-                if !exists_dir(&child_path) || !exists_dir(&child_path.join(".git")) {
-                    continue;
-                }
-                repos.push((format!("{name}/{child_name}"), child_path));
             }
         }
     }
-    repos
+    found
 }
 
-pub fn discover(workspace: Option<&Path>) -> Result<Value> {
-    let root = if let Some(path) = workspace {
-        path.to_owned()
-    } else {
-        crate::sessions::home()?.join("workspace")
-    };
-    ensure!(
-        exists_dir(&root),
-        "workspace directory unavailable or symlinked"
-    );
-    let cache = root.join(".keel/projects");
-    let projects: Vec<_> = workspace_repo_roots(&root)
+/// Primary repositories across the workspace roots, without linked worktrees.
+pub(crate) fn repos_in(roots: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    workspace_settings::load(None)
+        .map(|settings| checkouts(roots, &settings).primary)
+        .unwrap_or_default()
         .into_iter()
-        .map(|(name, path)| audit(&path, &name, &cache))
+        .map(|found| (found.name, found.path))
+        .collect()
+}
+
+fn roots(workspace: Option<&Path>) -> Result<Vec<PathBuf>> {
+    match workspace {
+        Some(path) => Ok(vec![path.to_owned()]),
+        None => workspace_roots::resolve(&crate::sessions::home()?),
+    }
+}
+
+/// Audit the primary repositories in one workspace, or in every workspace root.
+pub fn discover(workspace: Option<&Path>) -> Result<Value> {
+    discover_in(&roots(workspace)?)
+}
+
+pub(crate) fn discover_in(roots: &[PathBuf]) -> Result<Value> {
+    Ok(survey(roots)?.0)
+}
+
+/// `discover`, plus a short unaudited row for each linked worktree.
+pub fn report(workspace: Option<&Path>) -> Result<Value> {
+    let (mut report, linked) = survey(&roots(workspace)?)?;
+    if let Some(rows) = report["projects"].as_array_mut() {
+        rows.extend(linked.into_iter().map(|(name, path)| {
+            json!({"name":name,"path":path,"kind":"linked_worktree","is_linked_worktree":true})
+        }));
+    }
+    Ok(report)
+}
+
+fn survey(roots: &[PathBuf]) -> Result<(Value, Vec<(String, PathBuf)>)> {
+    let roots: Vec<_> = roots
+        .iter()
+        .filter(|root| exists_dir(root))
+        .cloned()
         .collect();
+    let root = roots.first().with_context(|| {
+        format!(
+            "workspace directory unavailable or symlinked; pass --workspace or set {}",
+            workspace_roots::ENV
+        )
+    })?;
+    let found = checkouts(&roots, &workspace_settings::load(None)?);
+    let projects = found
+        .primary
+        .into_iter()
+        .map(|found| {
+            let cache = keel::state_dir::for_home(found.root)?.join("projects");
+            Ok(audit(&found.path, &found.name, &cache))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let hubs = projects
         .iter()
         .filter(|p| p["kind"] == "context_hub")
         .count();
-    Ok(
-        json!({"workspace_root":root,"total_projects":projects.len(),"hubs":hubs,"projects":projects}),
-    )
+    let linked = found
+        .linked
+        .into_iter()
+        .map(|found| (found.name, found.path))
+        .collect();
+    Ok((
+        json!({"workspace_root":root,"workspace_roots":roots,"total_projects":projects.len(),"hubs":hubs,"projects":projects}),
+        linked,
+    ))
 }
 
 #[derive(Subcommand)]
@@ -524,31 +667,296 @@ pub enum ContextCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Emit a content-addressed pin for an approved Context Hub revision (Spec 56).
+    Snapshot {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resolve a canonical query against a pinned snapshot into deterministic slice bytes (Spec 56).
+    Resolve {
+        #[arg(long)]
+        query: PathBuf,
+        #[arg(long)]
+        pin: Option<PathBuf>,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        turn: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        observed_slice: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replay a receipt and verify its sliceId and supplementId (Spec 56).
+    Verify {
+        receipt: PathBuf,
+        #[arg(long)]
+        observed_slice: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare two receipts without reading documents (Spec 56).
+    Diff {
+        left: PathBuf,
+        right: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show local session pins, pin splits and local-only freshness (Spec 56).
+    Status {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check L0 core instruction budget, mandatory controls and volatile content (Spec 53).
+    CoreCheck {
+        /// Core instruction files loaded in every session (repeat for imports).
+        #[arg(long = "file", required = true)]
+        files: Vec<PathBuf>,
+        /// Mandatory control label or text that must remain in the core.
+        #[arg(long = "required-control")]
+        required_controls: Vec<String>,
+        #[arg(long = "max-lines", default_value_t = keel::on_demand_context::CORE_MAX_LINES)]
+        max_lines: usize,
+        #[arg(long = "max-bytes", default_value_t = keel::on_demand_context::CORE_MAX_BYTES)]
+        max_bytes: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find up to three bounded context pointers via Spec 56 pinned snapshot retrieval (Spec 53).
+    Lookup {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        query: String,
+        #[arg(long, value_enum)]
+        role: Option<keel::context_hub::Role>,
+        #[arg(long = "path")]
+        paths: Vec<String>,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        #[arg(long)]
+        pin: Option<PathBuf>,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long = "max-tokens")]
+        max_tokens: Option<u64>,
+        #[arg(long = "task-tokens-used", default_value_t = 0)]
+        task_tokens_used: u64,
+        #[arg(long = "task-token-limit", default_value_t = keel::on_demand_context::TASK_DEFAULT_MAX_TOKENS)]
+        task_token_limit: u64,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        turn: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read one bounded section from a Spec 53 pointer, re-verifying Spec 56 grants (Spec 53).
+    Read {
+        #[arg(long = "ref")]
+        pointer: PathBuf,
+        #[arg(long)]
+        pin: Option<PathBuf>,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long = "max-tokens")]
+        max_tokens: Option<u64>,
+        #[arg(long = "task-tokens-used", default_value_t = 0)]
+        task_tokens_used: u64,
+        #[arg(long = "task-token-limit", default_value_t = keel::on_demand_context::TASK_DEFAULT_MAX_TOKENS)]
+        task_token_limit: u64,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        turn: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build a deterministic keel.context.report.v1 report from normalized trace JSON (Spec 53).
+    Report {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Score a paired eager-vs-on-demand context evaluation with task-level bootstrap (Spec 53).
+    Eval {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 impl ContextCommand {
-    pub fn run(self, out: &mut impl Write) -> Result<ExitCode> {
-        let Self::Audit { repo, json } = self;
-        let audit = audit_decisions(&crate::managed_fs::absolute(&repo)?)?;
-        if json {
-            serde_json::to_writer(&mut *out, &audit)?;
-            writeln!(out)?;
-        } else {
-            writeln!(
-                out,
-                "{} records, {} findings",
-                audit.records,
-                audit.findings.len()
-            )?;
-            for finding in &audit.findings {
-                writeln!(out, "{}  {}", finding.kind, finding.file)?;
-            }
+    pub fn json_requested(&self) -> bool {
+        match self {
+            Self::Audit { json, .. }
+            | Self::Snapshot { json, .. }
+            | Self::Resolve { json, .. }
+            | Self::Verify { json, .. }
+            | Self::Diff { json, .. }
+            | Self::Status { json, .. }
+            | Self::CoreCheck { json, .. }
+            | Self::Lookup { json, .. }
+            | Self::Read { json, .. }
+            | Self::Report { json, .. }
+            | Self::Eval { json, .. } => *json,
         }
-        Ok(if audit.findings.is_empty() {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::from(2)
-        })
+    }
+
+    pub fn run(self, state: &Path, out: &mut impl Write) -> Result<ExitCode> {
+        match self {
+            Self::Audit { repo, json } => {
+                let audit = audit_decisions(&crate::managed_fs::absolute(&repo)?)?;
+                if json {
+                    serde_json::to_writer(&mut *out, &audit)?;
+                    writeln!(out)?;
+                } else {
+                    writeln!(
+                        out,
+                        "{} records, {} findings",
+                        audit.records,
+                        audit.findings.len()
+                    )?;
+                    for finding in &audit.findings {
+                        writeln!(out, "{}  {}", finding.kind, finding.file)?;
+                    }
+                }
+                Ok(if audit.findings.is_empty() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(2)
+                })
+            }
+            Self::Snapshot { project, json } => {
+                keel::context_hub::cli::run_snapshot(state, &project, json, out)
+            }
+            Self::Resolve {
+                query,
+                pin,
+                repo,
+                session,
+                turn,
+                harness,
+                observed_slice,
+                json,
+            } => keel::context_hub::cli::run_resolve(
+                state,
+                &query,
+                pin.as_deref(),
+                repo.as_deref(),
+                session,
+                turn,
+                harness,
+                observed_slice.as_deref(),
+                json,
+                out,
+            ),
+            Self::Verify {
+                receipt,
+                observed_slice,
+                json,
+            } => keel::context_hub::cli::run_verify(
+                state,
+                &receipt,
+                observed_slice.as_deref(),
+                json,
+                out,
+            ),
+            Self::Diff { left, right, json } => {
+                keel::context_hub::cli::run_diff(&left, &right, json, out)
+            }
+            Self::Status { project, json } => {
+                keel::context_hub::cli::run_status(state, project.as_deref(), json, out)
+            }
+            Self::CoreCheck {
+                files,
+                required_controls,
+                max_lines,
+                max_bytes,
+                json,
+            } => keel::on_demand_context::run_core_check(
+                &files,
+                &required_controls,
+                max_lines,
+                max_bytes,
+                json,
+                out,
+            ),
+            Self::Lookup {
+                project,
+                query,
+                role,
+                paths,
+                tags,
+                pin,
+                repo,
+                max_tokens,
+                task_tokens_used,
+                task_token_limit,
+                session,
+                turn,
+                harness,
+                json,
+            } => keel::on_demand_context::run_lookup(
+                state,
+                project,
+                query,
+                role,
+                paths,
+                tags,
+                pin.as_deref(),
+                repo.as_deref(),
+                max_tokens,
+                task_tokens_used,
+                task_token_limit,
+                session,
+                turn,
+                harness,
+                json,
+                out,
+            ),
+            Self::Read {
+                pointer,
+                pin,
+                repo,
+                max_tokens,
+                task_tokens_used,
+                task_token_limit,
+                session,
+                turn,
+                harness,
+                json,
+            } => keel::on_demand_context::run_read(
+                state,
+                &pointer,
+                pin.as_deref(),
+                repo.as_deref(),
+                max_tokens,
+                task_tokens_used,
+                task_token_limit,
+                session,
+                turn,
+                harness,
+                json,
+                out,
+            ),
+            Self::Report { input, json } => keel::on_demand_context::run_report(&input, json, out),
+            Self::Eval { input, json } => keel::on_demand_context::run_eval(&input, json, out),
+        }
     }
 }
 
@@ -720,4 +1128,44 @@ fn audit_decisions(root: &Path) -> Result<DecisionAudit> {
         report.gap("no_readable_records", ".");
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn health_uses_repository_signals_without_house_conventions() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("keel-projects-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let score = || audit(&root, "sample", &root);
+
+        let empty = score();
+        assert_eq!(empty["health_score"], 25);
+        assert_eq!(empty["proposals"][0]["kind"], "stage_0");
+
+        fs::write(root.join("README.md"), "# Sample\n").unwrap();
+        fs::write(root.join(".gitignore"), "").unwrap();
+        fs::write(root.join("go.mod"), "").unwrap();
+        // A test helper name alone is not a test.
+        fs::write(root.join("latest.go"), "").unwrap();
+        assert_eq!(score()["health_score"], 75);
+        fs::create_dir(root.join("server")).unwrap();
+        fs::write(root.join("server/main_test.go"), "").unwrap();
+        let healthy = score();
+        // No hub, agent instructions, path rules or lockfile, and no penalty.
+        assert_eq!(healthy["health_score"], 100);
+        assert_eq!(healthy["kind"], "unlinked");
+        assert_eq!(healthy["proposals"], json!([]));
+
+        fs::write(root.join("README.md"), "[gone](missing.md)\n").unwrap();
+        let broken = score();
+        assert_eq!(broken["health_score"], 95);
+        assert_eq!(broken["proposals"][0]["kind"], "docs");
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

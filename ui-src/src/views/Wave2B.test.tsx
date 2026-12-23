@@ -120,7 +120,7 @@ describe("Wave 2B Studio UI overhaul", () => {
             id: "local",
             data: {
               metrics: {
-                ram_used_bytes: 16 * GIB,
+                ram_used_bytes: 31 * GIB,
                 ram_total_bytes: 32 * GIB,
                 swap_used_bytes: 5 * GIB,
                 free_disk_bytes: 80 * GIB,
@@ -130,7 +130,7 @@ describe("Wave 2B Studio UI overhaul", () => {
           { id: "remote", error: "ssh timeout" },
         ],
       },
-      governor: { state: "RED", reasons: ["Swap RED on local"] },
+      governor: { state: "RED", reasons: ["RAM RED on local"] },
       network: {
         hosts: [
           {
@@ -167,7 +167,7 @@ describe("Wave 2B Studio UI overhaul", () => {
     expect(items[1].getAttribute("aria-current")).toBe("step");
     expect(items[2].textContent).toContain("Complete");
     expect(
-      guide.getByText(/Swap is critical on local\. Select Free up memory/),
+      guide.getByText(/RAM is critical on local\. Select Free up memory/),
     ).toBeTruthy();
     expect(guide.getByText(/1 remote host offline/)).toBeTruthy();
 
@@ -359,10 +359,10 @@ describe("Wave 2B Studio UI overhaul", () => {
               severity: "urgent",
               host: "station",
               title: "claude: refresh_required",
-              why: "Run `quota-axi` on `station` to refresh credentials.",
+              why: "Run `keel accounts` on `station` to refresh credentials.",
               action_id: "account.refresh_token",
               action_params: { host: "station", provider: "claude" },
-              command_hint: "quota-axi --provider claude --json",
+              command_hint: "usage-probe --provider claude --json",
             },
             {
               id: "acct:local:codex",
@@ -385,10 +385,18 @@ describe("Wave 2B Studio UI overhaul", () => {
       { view: "decisions" },
     );
 
+    // Backticks are cleaned and the embedded command becomes a plain step.
     expect(
-      screen.getByText("Run quota-axi on station to refresh credentials."),
+      screen.getByText(
+        "Refresh provider quota on station to refresh credentials.",
+      ),
     ).toBeTruthy();
-    expect(screen.getByText("Target · station")).toBeTruthy();
+    expect(
+      screen.queryByText(
+        "Run keel accounts on station to refresh credentials.",
+      ),
+    ).toBeNull();
+    expect(screen.getByText(/Target · station/)).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Refresh token" }));
     expect(value.plan).toHaveBeenCalledWith("account.refresh_token", {
       host: "station",
@@ -467,7 +475,7 @@ describe("Wave 2B Studio UI overhaul", () => {
     const dock = within(
       screen.getByRole("complementary", { name: "Watching 1 agent" }),
     );
-    expect(dock.getByText(/Live Watch Dock · Watching 1 agent/)).toBeTruthy();
+    expect(dock.getByText("Watching 1 agent")).toBeTruthy();
     expect(dock.getByRole("link", { name: "Open in Rex" })).toBeTruthy();
     expect(dock.getByText("Investigate flaky build")).toBeTruthy();
     expect(dock.getByText("Fixed the lockfile mismatch.")).toBeTruthy();
@@ -533,7 +541,11 @@ describe("Wave 2B Studio UI overhaul", () => {
       },
       { view: "workers" },
     );
-    expect(screen.getByText(/1 host unavailable/)).toBeTruthy();
+    expect(
+      screen.getByText("0 need you · 1 needs a look · 1 working · 0 idle"),
+    ).toBeTruthy();
+    const scan = screen.getByRole("row", { name: /remote-1/ });
+    expect(within(scan).getByText("· scan incomplete")).toBeTruthy();
     const link = screen.getByRole("link", { name: "Open in Omnigent" });
     expect(link.getAttribute("href")).toBe("https://omnigent.example.org/w/55");
   });
@@ -616,7 +628,9 @@ describe("Wave 2B Studio UI overhaul", () => {
     ).toBeNull();
     expect(screen.getByRole("button", { name: "Setup Tracing" })).toBeTruthy();
     expect(
-      screen.getByText("1/2 hosts sampled · 48 sessions scanned"),
+      within(screen.getByRole("article", { name: "Skill heatmap" })).getByText(
+        "1/2 hosts sampled · 48 sessions scanned",
+      ),
     ).toBeTruthy();
     expect(
       screen.getAllByRole("button", { name: "Connect Method Kit" }).length,
@@ -719,7 +733,7 @@ describe("Wave 2B Studio UI overhaul", () => {
     await user.click(
       screen.getByRole("button", { name: "Run Retro analysis" }),
     );
-    expect(value.plan).toHaveBeenCalledWith("backpass.run", { dry_run: false });
+    expect(value.plan).toHaveBeenCalledWith("retro.run", { dry_run: true });
   });
 
   it("renders Matrix live adapter health, hides Trace unaligned when unconfigured, and offers Deploy Keel", async () => {
@@ -743,7 +757,7 @@ describe("Wave 2B Studio UI overhaul", () => {
             {
               slot: "secrets",
               layer: "guardrails",
-              choice: "kunchen",
+              choice: "vault",
               status: "contract-only",
               live_status: "missing_prereq",
               detail: "Binary missing",
@@ -785,7 +799,7 @@ describe("Wave 2B Studio UI overhaul", () => {
                 label: "Refresh Token",
                 run_host: "remote-node",
                 interactive: false,
-                command_hint: "quota-axi --provider claude --json",
+                command_hint: "usage-probe --provider claude --json",
                 action_params: { host: "remote-node", provider: "claude" },
               },
             },
@@ -855,11 +869,18 @@ describe("Wave 2B Studio UI overhaul", () => {
               hub_audit: { missing_sections: [] },
             },
             {
-              name: "wt-scratch",
-              path: "/workspace/.treehouse/wt-scratch",
+              name: "keel-feature",
+              path: "/workspace/keel-feature",
+              kind: "linked_worktree",
+              is_linked_worktree: true,
+            },
+            {
+              name: "wt-tools",
+              path: "/workspace/wt-tools",
               kind: "unlinked",
+              is_linked_worktree: false,
               health_score: 50,
-              delivery: { branch: "scratch", worktree_count: 1, stack: [] },
+              delivery: { branch: "main", worktree_count: 1, stack: [] },
               stage_0: { broken_doc_links: 0 },
               hub_audit: { missing_sections: [] },
             },
@@ -872,7 +893,10 @@ describe("Wave 2B Studio UI overhaul", () => {
     expect(screen.queryByText("2 worktrees")).toBeNull();
     await user.click(screen.getByRole("button", { name: "Details for keel" }));
     expect(screen.getAllByText("2 worktrees")).toHaveLength(1);
-    expect(screen.queryByText("wt-scratch")).toBeNull();
+    expect(screen.queryByText("keel-feature")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Details for wt-tools" }),
+    ).toBeTruthy();
     expect(
       screen.getByRole("button", { name: "Create catalog entry for keel" }),
     ).toBeTruthy();

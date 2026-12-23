@@ -145,12 +145,13 @@ fn quota_endpoint_only_exposes_sanitized_percentages() {
         f.0.join("fleet.yaml"),
         "schema_version: '2'\nrung: 1\nhosts:\n  local: {profile: laptop, connection: {kind: local}}\nquota: {probe_mode: cli_only}\n",
     ).unwrap();
-    let script = f.0.join("bin/quota-axi");
+    let script = f.0.join("bin/quota-adapter");
     fs::write(&script, "#!/bin/sh\nprintf '%s\\n' '{\"providers\":[{\"provider\":\"codex\",\"state\":{\"status\":\"fresh\",\"error\":\"PRIVATE_MARKER\"},\"windows\":[{\"percentRemaining\":99.7},{\"percentUsed\":87.6},{\"percentRemaining\":2,\"shareOf\":\"other\"}]}]}'\n").unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
     let mut child = f
         .command()
         .env("PATH", f.0.join("bin"))
+        .env("KEEL_QUOTA_CMD", "quota-adapter")
         .args([
             "ui",
             "--config",

@@ -131,26 +131,29 @@ test("Start a worker plans a dispatch and never confirms it alone", async ({
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/#/workers");
   const workers = page.locator("#workers");
-  await expect(workers.getByText("No milestones running")).toBeVisible();
+  await expect(workers.getByText("No milestones running")).toHaveCount(0);
   await expect(workers.locator("table")).toHaveCount(0);
   expect(await workers.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
     true,
   );
   await workers.getByRole("button", { name: "Start a worker" }).click();
-  await page.getByLabel("Folder").fill("/workspace/sample");
-  await page.getByLabel("Task").fill("Fix the tests");
+  // P3-1: the project is picked from a list, never typed.
+  const picker = page.getByRole("dialog", { name: "Start a worker" });
+  await picker.getByRole("radio", { name: /sample/ }).check();
+  await picker.getByLabel("Task").fill("Fix the tests");
   const drawer = page.locator("#drawer");
   const command = drawer.getByText(dispatchCommand, { exact: true });
-  await drawer.getByText("Start an interactive session instead").click();
-  await expect(drawer.locator("code")).toHaveText(
+  await picker.getByText("Start an interactive session instead").click();
+  await expect(picker.locator("code")).toHaveText(
     "cd /workspace/sample && codex",
   );
-  await expect(drawer.locator("code")).toBeVisible();
-  await page.getByRole("button", { name: "Review plan" }).click();
+  await expect(picker.locator("code")).toBeVisible();
+  await picker.getByRole("button", { name: "Review plan" }).click();
+  await expect(picker).toBeHidden();
   await expect(page.getByRole("button", { name: "Start Codex" })).toBeVisible();
   await expect(
     drawer.getByRole("heading", {
-      name: "Ready to start: Codex in /workspace/sample",
+      name: "Ready to start: Codex on this machine in sample, in the existing folder",
     }),
   ).toBeVisible();
   await expect(

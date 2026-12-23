@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { brandId } from "../components/BrandMark";
 import { Layers } from "lucide-react";
 import {
+  controlPlaneLabel,
   providers,
   statusCommand,
   traceStore,
@@ -13,12 +14,14 @@ import { openHost, pickFloor } from "../console/inspectors";
 import { useConsole } from "../console/store";
 import { AddMachineModal } from "../components/AddMachineModal";
 import { DomainIcon } from "../components/icons";
-import { hostOs } from "../components/PeerHealth";
+import { connectionMode, hostOs, machineTints } from "../components/PeerHealth";
 import { RunAction } from "../components/RunAction";
 import { StatusIcon } from "../components/TraceStatus";
 import { isWorker, persist, stored } from "../model";
+import { scopedWorkers } from "./Workers";
 import { createFloorStage, type LayerName } from "../stage/stageEngine";
 import { fleetVerdict, FloorMap, hostStatus } from "./FloorMap";
+import { fleetHeadlineFor, floorVerdict } from "../console/headline";
 
 /** Each row doubles as the colour key, so the canvas carries no legend. */
 const LAYERS: {
@@ -251,8 +254,26 @@ export function FloorView() {
   const links = floor?.links ?? [];
   const os = Object.fromEntries(hosts.map(({ id }) => [id, hostOs(e, id)]));
   const active = useMemo(() => runningHarnesses(e.workers), [e.workers]);
+  const workerCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    // The same factory-scoped roster Workers shows, so a jump never
+    // promises workers the filtered page will not list.
+    for (const worker of scopedWorkers(c))
+      counts[worker.host] = (counts[worker.host] ?? 0) + 1;
+    return counts;
+  }, [c]);
+  const tints = useMemo(
+    () => machineTints(e, Object.keys(workerCounts)),
+    [e, workerCounts],
+  );
+  const modes = Object.fromEntries(
+    hosts.map(({ id }) => [id, connectionMode(e, id)]),
+  );
   const topology = e.shell?.topology;
-  const [verdict, verdictTone] = fleetVerdict(hosts);
+  const [verdict, verdictTone] = floorVerdict(
+    fleetVerdict(hosts),
+    fleetHeadlineFor(c),
+  );
   const choose = (next: Mode) => {
     persist(MODE_KEY, next);
     setMode(next);
@@ -321,6 +342,10 @@ export function FloorView() {
           active={active}
           onPick={(kind, id) => pickFloor(c, kind, id)}
           onAdd={grow}
+          tints={tints}
+          modes={modes}
+          workers={workerCounts}
+          onWorkers={c.showWorkersOn}
         />
       ) : (
         <p className="fm-empty hint">Loading your machines…</p>
@@ -407,8 +432,8 @@ export function FloorView() {
         <ul>
           {topology?.control_plane && (
             <li>
-              Control plane · Omnigent on {topology.control_plane.omnigent_host}{" "}
-              via{" "}
+              {controlPlaneLabel(topology.control_plane)} on{" "}
+              {topology.control_plane.host} via{" "}
               {topology.control_plane.exposure === "tailscale-serve"
                 ? "Tailscale Serve"
                 : "loopback"}

@@ -3,9 +3,11 @@ import { useEffect, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Tabs from "@radix-ui/react-tabs";
 import { getJson, postJson } from "../api";
+import { L0_BUDGET_LINES } from "../console/model";
 import type { SetupHubTab } from "../console/store";
 import type { Row } from "../model";
 import { Command, InfoTip, Pill, Tags } from "./kit";
+import { useReturnFocus } from "../lib/returnFocus";
 
 interface HostSummary {
   id: string;
@@ -134,7 +136,7 @@ export interface MethodPack {
 }
 
 /** The L0 budget when an older server omits it (Spec 36: `<= 100` lines). */
-export const DEFAULT_L0_BUDGET = 100;
+export const DEFAULT_L0_BUDGET = L0_BUDGET_LINES;
 /**
  * Tokens per line when the server sends no estimate to derive a ratio from.
  * Matches Rust `method_pack.rs` (`estimated_l0_lines * 13`).
@@ -286,6 +288,7 @@ export function SetupHubModal({
   interactive: boolean;
   onApplied: () => void;
 }) {
+  const returnFocus = useReturnFocus();
   const [tab, setTab] = useState<SetupHubTab>(initialTab);
   const [loading, setLoading] = useState(false);
   const [state, setState] = useState<SetupHubState | null>(null);
@@ -654,7 +657,10 @@ export function SetupHubModal({
     >
       <Dialog.Portal>
         <Dialog.Overlay className="overlay" />
-        <Dialog.Content className="modal onboard-modal setup-hub-modal">
+        <Dialog.Content
+          className="modal onboard-modal setup-hub-modal"
+          {...returnFocus}
+        >
           <header className="modal-head">
             <div>
               <p className="eyebrow">Setup Hub</p>
@@ -1097,7 +1103,7 @@ export function SetupHubModal({
                   </div>
                 </details>
                 {pack && scannedRoot && (
-                  <p className="hint mono">
+                  <p className="hint">
                     Assets scanned from <code>{scannedRoot}</code>
                   </p>
                 )}
@@ -1178,7 +1184,7 @@ export function SetupHubModal({
                                   <span className="hint">{asset.summary}</span>
                                 )}
                               </span>
-                              <span className="mono hint">
+                              <span className="hint">
                                 {Number(asset.l0_lines) || 0} L0
                               </span>
                               {asset.installed && (

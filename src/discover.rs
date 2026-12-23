@@ -38,6 +38,25 @@ pub struct TailscalePeerHealth {
     pub path_kind: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReachabilityState {
+    #[default]
+    Unknown,
+    Discovered,
+    Online,
+    Offline,
+}
+
+pub const PROBE_RECORD_TTL_SECS: u64 = 300;
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ProbeRecord {
+    pub target: String,
+    pub status: SshProbeStatus,
+    pub probed_at_epoch_s: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct DiscoveredHost {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,6 +72,8 @@ pub struct DiscoveredHost {
     pub ip: Option<String>,
     pub os: String,
     pub online: bool,
+    #[serde(default)]
+    pub reachability: ReachabilityState,
     pub supported: bool,
     pub unsupported_reason: Option<String>,
     pub in_fleet: bool,
@@ -301,10 +322,13 @@ pub fn tailscale_peers(
         } else {
             (true, None)
         };
-        let online = peer
-            .get("Online")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
+        let online_opt = peer.get("Online").and_then(serde_json::Value::as_bool);
+        let online = online_opt.unwrap_or(false);
+        let reachability = match online_opt {
+            Some(true) => ReachabilityState::Online,
+            Some(false) => ReachabilityState::Offline,
+            None => ReachabilityState::Unknown,
+        };
         let id = sanitize_id(&label);
         let candidate_identity = format!("{user}@{host}");
         let suggested_identity = if schema::valid_ssh(&candidate_identity) {
@@ -353,6 +377,7 @@ pub fn tailscale_peers(
             ip: preferred_ip,
             os,
             online,
+            reachability,
             supported,
             unsupported_reason,
             in_fleet: false,
@@ -597,10 +622,32 @@ fn parse_ssh_stanzas(text: &str) -> Vec<SshStanza> {
     stanzas
 }
 
+fn coalesce_ssh_candidate(target: &mut DiscoveredHost, duplicate: DiscoveredHost) {
+    if !duplicate.supported && target.supported {
+        target.supported = false;
+        target.unsupported_reason = duplicate.unsupported_reason;
+    }
+    if target.host_key_alias.is_none() {
+        target.host_key_alias = duplicate.host_key_alias;
+    }
+    for kh in duplicate.known_hosts_files {
+        if !target.known_hosts_files.contains(&kh) {
+            target.known_hosts_files.push(kh);
+        }
+    }
+    // Never treat an unprobed SSH duplicate as online.
+    if target.tailscale_health.is_none() {
+        target.online = false;
+        if target.reachability == ReachabilityState::Online {
+            target.reachability = ReachabilityState::Discovered;
+        }
+    }
+}
+
 /// Parse `~/.ssh/config` lexically without invoking `ssh -G` (which executes `Match exec`).
 pub fn parse_ssh_config(text: &str, default_user: &str) -> Vec<DiscoveredHost> {
     let user_fallback = clean_user(default_user);
-    let mut results = Vec::new();
+    let mut results: Vec<DiscoveredHost> = Vec::new();
     for stanza in parse_ssh_stanzas(text) {
         let aliases: Vec<&str> = stanza
             .patterns
@@ -609,9 +656,6 @@ pub fn parse_ssh_config(text: &str, default_user: &str) -> Vec<DiscoveredHost> {
             .filter(|pat| !pat.contains(['*', '?', '!']) && !pat.is_empty())
             .collect();
         for alias in aliases {
-            if results.len() >= MAX_PEERS {
-                return results;
-            }
             let effective_host = stanza
                 .host_name
                 .as_deref()
@@ -633,7 +677,7 @@ pub fn parse_ssh_config(text: &str, default_user: &str) -> Vec<DiscoveredHost> {
             } else {
                 (true, None)
             };
-            results.push(DiscoveredHost {
+            let candidate = DiscoveredHost {
                 tailscale_health: None,
                 ssh_host_keys: Vec::new(),
                 id: sanitize_id(alias),
@@ -643,7 +687,8 @@ pub fn parse_ssh_config(text: &str, default_user: &str) -> Vec<DiscoveredHost> {
                 dns_name: None,
                 ip: None,
                 os: "ssh".to_owned(),
-                online: true,
+                online: false,
+                reachability: ReachabilityState::Discovered,
                 supported,
                 unsupported_reason,
                 in_fleet: false,
@@ -652,10 +697,67 @@ pub fn parse_ssh_config(text: &str, default_user: &str) -> Vec<DiscoveredHost> {
                 suggested_identity: alias.to_owned(),
                 host_key_alias: stanza.host_key_alias.clone(),
                 known_hosts_files: stanza.known_hosts_files.clone(),
-            });
+            };
+            if let Some(existing) = results
+                .iter_mut()
+                .find(|entry| entry.label.eq_ignore_ascii_case(alias))
+            {
+                coalesce_ssh_candidate(existing, candidate);
+                continue;
+            }
+            if results.len() >= MAX_PEERS {
+                return results;
+            }
+            results.push(candidate);
         }
     }
     results
+}
+
+/// Apply bounded probe evidence to discovered candidates without network I/O.
+pub fn apply_probe_records(
+    candidates: &mut [DiscoveredHost],
+    records: &[ProbeRecord],
+    now_epoch_s: u64,
+    ttl_secs: u64,
+) {
+    for candidate in candidates {
+        let mut latest: Option<&ProbeRecord> = None;
+        for record in records {
+            if !identity_matches_candidate(&record.target, candidate) {
+                continue;
+            }
+            latest = match latest {
+                None => Some(record),
+                Some(prev) if record.probed_at_epoch_s > prev.probed_at_epoch_s => Some(record),
+                Some(prev)
+                    if record.probed_at_epoch_s == prev.probed_at_epoch_s
+                        && prev.status == SshProbeStatus::Ok
+                        && record.status != SshProbeStatus::Ok =>
+                {
+                    Some(record)
+                }
+                Some(prev) => Some(prev),
+            };
+        }
+        let Some(record) = latest else {
+            continue;
+        };
+        let fresh = record.probed_at_epoch_s <= now_epoch_s
+            && now_epoch_s.saturating_sub(record.probed_at_epoch_s) <= ttl_secs;
+        if fresh {
+            if record.status == SshProbeStatus::Ok {
+                candidate.online = true;
+                candidate.reachability = ReachabilityState::Online;
+            } else {
+                candidate.online = false;
+                candidate.reachability = ReachabilityState::Offline;
+            }
+        } else if candidate.tailscale_health.is_none() {
+            candidate.online = false;
+            candidate.reachability = ReachabilityState::Unknown;
+        }
+    }
 }
 
 fn identity_matches_candidate(identity: &str, candidate: &DiscoveredHost) -> bool {
@@ -759,6 +861,11 @@ pub fn merge_discovered(
                     }
                 }
             }
+        } else if let Some(existing) = extras
+            .iter_mut()
+            .find(|entry: &&mut DiscoveredHost| entry.label.eq_ignore_ascii_case(&ssh_entry.label))
+        {
+            coalesce_ssh_candidate(existing, ssh_entry);
         } else {
             extras.push(ssh_entry);
         }
@@ -889,8 +996,8 @@ pub fn render_fleet_addition(
                         cap,
                         Capability::Core
                             | Capability::Hygiene
-                            | Capability::Firstmate
-                            | Capability::Omnigent
+                            | Capability::Coordinator
+                            | Capability::ControlPlane
                             | Capability::TailnetServe
                             | Capability::TraceStore
                             | Capability::MlflowGateway
@@ -1181,4 +1288,176 @@ pub fn pin_reviewed_host(
         managed_fs::atomic_write(&path, updated.as_bytes(), private())?;
     }
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn k09_unprobed_ssh_alias_is_not_online() {
+        let cfg = "Host fixture.invalid\n    HostName 192.0.2.10\n    User alice\n";
+        let aliases = parse_ssh_config(cfg, "operator");
+        assert_eq!(aliases.len(), 1);
+        assert!(!aliases[0].online);
+        assert_eq!(aliases[0].reachability, ReachabilityState::Discovered);
+
+        let mut merged = merge_discovered(vec![], aliases, None);
+        assert_eq!(merged.len(), 1);
+        assert!(!merged[0].online);
+        assert_eq!(merged[0].reachability, ReachabilityState::Discovered);
+
+        apply_probe_records(&mut merged, &[], 1_000, PROBE_RECORD_TTL_SECS);
+        assert!(!merged[0].online);
+        assert_eq!(merged[0].reachability, ReachabilityState::Discovered);
+    }
+
+    #[test]
+    fn k09_failed_probe_marks_offline() {
+        let cfg = "Host fixture.invalid\n    HostName 192.0.2.10\n";
+        for status in [
+            SshProbeStatus::Unreachable,
+            SshProbeStatus::AuthDenied,
+            SshProbeStatus::UnknownHostKey,
+            SshProbeStatus::HostKeyChanged,
+        ] {
+            let mut candidates = parse_ssh_config(cfg, "operator");
+            apply_probe_records(
+                &mut candidates,
+                &[ProbeRecord {
+                    target: "fixture.invalid".into(),
+                    status,
+                    probed_at_epoch_s: 950,
+                }],
+                1_000,
+                PROBE_RECORD_TTL_SECS,
+            );
+            assert!(!candidates[0].online, "{status:?}");
+            assert_eq!(
+                candidates[0].reachability,
+                ReachabilityState::Offline,
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn k09_fresh_successful_probe_marks_online() {
+        let mut candidates = parse_ssh_config(
+            "Host fixture.invalid\n    HostName 192.0.2.10\n",
+            "operator",
+        );
+        apply_probe_records(
+            &mut candidates,
+            &[ProbeRecord {
+                target: "fixture.invalid".into(),
+                status: SshProbeStatus::Ok,
+                probed_at_epoch_s: 1_000 - PROBE_RECORD_TTL_SECS,
+            }],
+            1_000,
+            PROBE_RECORD_TTL_SECS,
+        );
+        assert!(candidates[0].online);
+        assert_eq!(candidates[0].reachability, ReachabilityState::Online);
+    }
+
+    #[test]
+    fn k09_expired_and_future_probe_records_revert_to_unknown() {
+        let cfg = "Host fixture.invalid\n    HostName 192.0.2.10\n";
+        for ts in [1_000 - PROBE_RECORD_TTL_SECS - 1, 1_001] {
+            let mut candidates = parse_ssh_config(cfg, "operator");
+            apply_probe_records(
+                &mut candidates,
+                &[ProbeRecord {
+                    target: "fixture.invalid".into(),
+                    status: SshProbeStatus::Ok,
+                    probed_at_epoch_s: ts,
+                }],
+                1_000,
+                PROBE_RECORD_TTL_SECS,
+            );
+            assert!(!candidates[0].online, "ts={ts}");
+            assert_eq!(
+                candidates[0].reachability,
+                ReachabilityState::Unknown,
+                "ts={ts}"
+            );
+        }
+    }
+
+    #[test]
+    fn k09_duplicate_aliases_and_probe_ties_coalesce_safely() {
+        let cfg = "\
+Host fixture.invalid
+    HostName 192.0.2.10
+    User first
+    UserKnownHostsFile ~/.ssh/kh_one
+
+Host FIXTURE.INVALID
+    HostName 192.0.2.99
+    User second
+    UserKnownHostsFile ~/.ssh/kh_two
+    ProxyJump bastion.invalid
+";
+        let aliases = parse_ssh_config(cfg, "operator");
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(aliases[0].host, "192.0.2.10");
+        assert_eq!(aliases[0].suggested_user, "first");
+        assert_eq!(
+            aliases[0].known_hosts_files,
+            vec!["~/.ssh/kh_one", "~/.ssh/kh_two"]
+        );
+        assert!(!aliases[0].supported);
+        assert!(!aliases[0].online);
+        assert_eq!(aliases[0].reachability, ReachabilityState::Discovered);
+
+        // Duplicate SSH DiscoveredHost inputs into merge_discovered coalesce into one.
+        let mut dup = aliases[0].clone();
+        dup.label = "FIXTURE.INVALID".into();
+        dup.online = true; // even if caller supplied stale online=true
+        let mut merged = merge_discovered(vec![], vec![aliases[0].clone(), dup], None);
+        assert_eq!(merged.len(), 1);
+        assert!(!merged[0].online);
+
+        // Duplicate probe records: latest timestamp wins; same-timestamp tie fails closed.
+        apply_probe_records(
+            &mut merged,
+            &[
+                ProbeRecord {
+                    target: "fixture.invalid".into(),
+                    status: SshProbeStatus::Unreachable,
+                    probed_at_epoch_s: 900,
+                },
+                ProbeRecord {
+                    target: "fixture.invalid".into(),
+                    status: SshProbeStatus::Ok,
+                    probed_at_epoch_s: 950,
+                },
+            ],
+            1_000,
+            PROBE_RECORD_TTL_SECS,
+        );
+        assert!(merged[0].online);
+        assert_eq!(merged[0].reachability, ReachabilityState::Online);
+
+        apply_probe_records(
+            &mut merged,
+            &[
+                ProbeRecord {
+                    target: "fixture.invalid".into(),
+                    status: SshProbeStatus::Ok,
+                    probed_at_epoch_s: 980,
+                },
+                ProbeRecord {
+                    target: "fixture.invalid".into(),
+                    status: SshProbeStatus::AuthDenied,
+                    probed_at_epoch_s: 980,
+                },
+            ],
+            1_000,
+            PROBE_RECORD_TTL_SECS,
+        );
+        assert!(!merged[0].online);
+        assert_eq!(merged[0].reachability, ReachabilityState::Offline);
+    }
 }

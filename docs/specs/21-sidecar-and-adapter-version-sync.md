@@ -16,7 +16,7 @@ Pin truth (components.lock v2 / mise.toml / profile) + fleet.yaml + keel adapter
                                   │
         Safety preflight (active workers + disk + Spec 15/20 health)
                                   │
-        Delegate to native host owner (mise | agent-kit | wrapper)
+        Delegate to native host owner (mise | method_kit | external_cli | wrapper)
                       ─▶ post-probe verify ─▶ before/after receipt
 ```
 
@@ -86,12 +86,34 @@ Keep `schema_version: "1"` unchanged and add `schema_version: "2"` with strict
 3. **Thin `owner` pointer (never inline shell):**
    - Each platform target names a built-in owner tag only:
      `release_archive` (existing SHA-256 verified binary swap), `mise` (local
-     `mise install <pkg>@<ver>`), `agent-kit` (`agent-kit observe serve
-     component <name> setup --apply`), or `wrapper` (`/usr/local/sbin/fleet-upgrade-<name>`).
+     `mise install <pkg>@<ver>`), `method_kit` or `external_cli` (the declared
+     `upgrade.<target>.apply` command), or `wrapper` (the declared wrapper, or
+     `/usr/local/sbin/fleet-upgrade-<name>` by convention).
    - Keel may also import/read pin values from an existing `mise.toml` or
      `serve_profile.json` so operators keep one source of truth.
 
 See [the public example lockfile](../../examples/components.lock.example.yaml).
+
+### Upgrade descriptors
+
+A component declares how each host class upgrades it under `upgrade`, keyed
+like `owners`. `keel upgrade` and `component sync --execute` read the same
+steps. Commands are argument lists. Keel rejects shells, interpreters, `sudo`
+and unknown placeholders.
+
+| Field | Meaning |
+| --- | --- |
+| `apply` | Mutating command. It must pass `{ref}`. |
+| `checkout` | Git checkout that fast-forwards to the requested commit. |
+| `wrapper` | Absolute path that `sudo -n` permits for one commit argument. |
+| `preflight` | Read-only check that must pass on every host before any apply. |
+| `verify`, `commit_path` | Independent evidence of the installed commit. |
+| `state_path` | Directory where a queued apply publishes `<job>/result.json`. |
+| `rollback` | Hint shown after a failure. Keel never runs it. |
+
+Declare exactly one of `apply`, `checkout` or `wrapper`. A `method_kit` or
+`external_cli` owner without a declared `apply` blocks `--execute`. The earlier
+owner name `agent-kit` still loads as `method_kit`.
 
 ## Pillar 2 · Cross-host drift, adapter alignment, and visibility
 
@@ -137,7 +159,7 @@ See [the public example lockfile](../../examples/components.lock.example.yaml).
   `keel adapter check` alignment, and `keel decisions` / Studio summary.
 - **Slice 2 (Safety Preflight Gate & Thin Owner Delegation):**
   worker-lease/health preflight gate, `--execute --plan-hash` delegation to
-  `release_archive` / `mise` / `agent-kit` / `wrapper`, post-probe verify, and
+  `release_archive` / `mise` / `method_kit` / `external_cli` / `wrapper`, post-probe verify, and
   before/after receipt.
 
 ## Budgets and acceptance cases

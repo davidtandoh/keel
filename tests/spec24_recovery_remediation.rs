@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::Value;
 
+include!("support/fixture_disk.rs");
+
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 struct Fixture {
@@ -54,11 +56,11 @@ impl Fixture {
             self.root.join("bin").display(),
             std::env::var("PATH").unwrap_or_default()
         );
+        // Inherited variables such as Cargo's CARGO_HOME relocate caches to the host.
         cmd.current_dir(&self.root)
+            .env_clear()
             .env("HOME", &self.home)
-            .env("PATH", path)
-            .env_remove("KEEL_TEST_HOME")
-            .env_remove("XDG_CACHE_HOME");
+            .env("PATH", path);
         cmd
     }
 }
@@ -129,6 +131,7 @@ esac
     let out = fixture
         .keel_cmd()
         .env("KEEL_QUOTA_PROBE_MODE", "cli_only")
+        .env("KEEL_QUOTA_CMD", "quota-axi")
         .args(["advise", "--operator-evidence", "--json"])
         .output()
         .unwrap();
@@ -182,7 +185,7 @@ printf '%s\n' '{"providers":[{"provider":"claude","state":{"status":"fresh","sta
 "#,
     );
     fixture.write_bin("ssh", "#!/bin/sh\nexit 1\n");
-    fixture.write_home(".claude-work/CLAUDE.md", b"agent-kit");
+    fixture.write_home(".claude-work/CLAUDE.md", b"local notes");
     fixture.write_home(".claude-work/settings.json", b"{}");
 
     let manifest_unconfigured = fixture.root.join("fleet-no-tracing.yaml");
@@ -283,6 +286,7 @@ fn decisions_why_precedence_and_action_bindings_match_spec24() {
         urgent: 0,
         warnings: 0,
         items: Vec::new(),
+        mcp_pending: Some(0),
         attention_budget: Value::Null,
         pressure_coverage: Vec::new(),
         account_evidence: "unavailable",
@@ -315,7 +319,7 @@ fn decisions_why_precedence_and_action_bindings_match_spec24() {
     assert_eq!(refresh.action_params["config_dir"], "~/.claude-refresh");
 
     let pak = find("pak");
-    assert_eq!(pak.why, "Agent Kit instructions are missing or drifted.");
+    assert_eq!(pak.why, "Method instructions are missing or drifted.");
     assert_eq!(pak.action_id.as_deref(), Some("fleet.sync_preview"));
 
     let trace = find("trace");
@@ -384,10 +388,10 @@ fn housekeep_unifies_dev_cache_broken_worktree_and_dead_codex_projects() {
     fixture.write_home(".npm/_cacache/pkg.bin", &vec![b'a'; 4096]);
     fixture.write_home(".cache/uv/wheel.bin", &vec![b'b'; 2048]);
 
-    let clean_wt = fixture.home.join(".treehouse/clean-wt");
+    let clean_wt = fixture.home.join("pool/clean-wt");
     init_repo_and_worktree(&fixture.root.join("origin-clean"), &clean_wt, "wt-clean");
 
-    let broken_wt = fixture.home.join(".treehouse/broken-wt");
+    let broken_wt = fixture.home.join("pool/broken-wt");
     fs::create_dir_all(&broken_wt).unwrap();
     fs::write(
         broken_wt.join(".git"),
@@ -426,6 +430,8 @@ fn housekeep_unifies_dev_cache_broken_worktree_and_dead_codex_projects() {
             &root_str,
             "--state-dir",
             &state_str,
+            "--worktree-root",
+            "~/pool",
             "--json",
         ])
         .output()
@@ -455,7 +461,8 @@ fn housekeep_unifies_dev_cache_broken_worktree_and_dead_codex_projects() {
     }));
     assert!(preview["estimated_reclaimable_bytes"].as_u64().unwrap() >= 6144);
 
-    // Apply Tier 1 safe reclaim: caches and clean_wt removed; dead_proj pruned; broken_wt (with draft.md) refused and preserved; live_proj kept.
+    // Apply Tier 1 safe reclaim: caches removed; dead_proj pruned; clean_wt kept for approval;
+    // broken_wt (with draft.md) refused and preserved; live_proj kept.
     let apply_out = fixture
         .keel_cmd()
         .args([
@@ -467,6 +474,8 @@ fn housekeep_unifies_dev_cache_broken_worktree_and_dead_codex_projects() {
             "--apply",
             "--tier",
             "safe",
+            "--worktree-root",
+            "~/pool",
             "--json",
         ])
         .output()
@@ -484,7 +493,11 @@ fn housekeep_unifies_dev_cache_broken_worktree_and_dead_codex_projects() {
     );
     assert!(!fixture.home.join(".npm/_cacache").exists());
     assert!(!fixture.home.join(".cache/uv").exists());
-    assert!(!clean_wt.exists());
+    assert!(clean_wt.exists());
+    assert_eq!(
+        applied["worktree_buckets"]["merged_clean"][0]["path"],
+        clean_wt.to_str().unwrap()
+    );
     assert!(broken_wt.exists());
     assert_eq!(
         fs::read_to_string(broken_wt.join("draft.md")).unwrap(),
@@ -575,7 +588,7 @@ esac
 #[test]
 fn housekeep_reclaim_python_revalidates_active_leases_and_dirty_worktrees() {
     let fixture = Fixture::new("reclaim-py");
-    let wt = fixture.home.join(".treehouse/leased-wt");
+    let wt = fixture.home.join("pool/leased-wt");
     init_repo_and_worktree(&fixture.root.join("origin-lease"), &wt, "wt-leased");
     let leases_dir = fixture.state.join("worktrees/.leases");
     fs::create_dir_all(&leases_dir).unwrap();
@@ -609,7 +622,7 @@ fn housekeep_reclaim_python_revalidates_active_leases_and_dirty_worktrees() {
     assert!(wt.exists());
 
     // Broken worktree with uncertain git status must also be refused by housekeep_reclaim.py.
-    let broken_wt = fixture.home.join(".treehouse/broken-wt");
+    let broken_wt = fixture.home.join("pool/broken-wt");
     fs::create_dir_all(&broken_wt).unwrap();
     fs::write(
         broken_wt.join(".git"),
@@ -650,6 +663,7 @@ fn housekeep_reclaim_python_revalidates_active_leases_and_dirty_worktrees() {
 #[test]
 fn inspect_and_housekeep_align_reclaimable_bytes_and_accounts_include_auth_state() {
     let fixture = Fixture::new("parity-auth");
+    confine_disk_probes(&fixture.root.join("bin"));
     fixture.write_home(".npm/_cacache/a.bin", b"1");
     fixture.write_home(".npm/_logs/2026.log", b"1234567890");
     fixture.write_home(".cache/uv/wheel.whl", b"12345");

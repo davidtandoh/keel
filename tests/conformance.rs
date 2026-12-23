@@ -179,8 +179,12 @@ fn slice1_production_src_has_no_destructive_fs_calls() {
         let code = production_code_only(&raw);
         for pattern in forbidden {
             if pattern == "remove_file("
-                && file.file_name().is_some_and(|name| name == "worktree.rs")
+                && (file.file_name().is_some_and(|name| name == "worktree.rs")
+                    || file.ends_with(Path::new("context_hub/retrieval.rs")))
             {
+                // `worktree.rs` removes lease metadata after explicit --apply.
+                // `context_hub/retrieval.rs` prunes only expired/over-cap JSON
+                // receipts inside Keel's private receipts directory.
                 continue;
             }
             assert!(

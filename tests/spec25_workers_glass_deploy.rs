@@ -193,8 +193,8 @@ hosts:
     session_backend: {default: rex}
 topology:
   control_plane:
-    omnigent_host: local
-    omnigent_url: https://control.example.ts.net
+    host: local
+    url: https://control.example.ts.net
     exposure: tailscale-serve
 "#,
     )?;
@@ -295,8 +295,8 @@ src = sys.stdin.read()
 tree = ast.parse(src)
 wanted = [
     n for n in tree.body
-    if (isinstance(n, ast.Assign) and any(getattr(t, "id", "") in {"CODEX_DAEMON_SUBCOMMANDS", "CODEX_VALUE_FLAGS", "ALLOWLISTED_ENV_KEYS"} for t in n.targets))
-    or (isinstance(n, ast.FunctionDef) and n.name in {"is_codex_daemon", "safe_glass_id", "classify_glass"})
+    if (isinstance(n, ast.Assign) and any(getattr(t, "id", "") in {"CODEX_DAEMON_SUBCOMMANDS", "CODEX_VALUE_FLAGS"} for t in n.targets))
+    or (isinstance(n, ast.FunctionDef) and n.name in {"is_codex_daemon", "safe_glass_id"})
 ]
 import re
 ns = {"re": re, "Path": __import__("pathlib").Path, "SECRET_MARKER": re.compile(r"(?:^|[^a-z0-9])(?:sk-|bearer)")}
@@ -305,14 +305,40 @@ assert ns["is_codex_daemon"](["codex", "app-server"]) is True
 assert ns["is_codex_daemon"](["codex", "exec", "fix bug"]) is False
 assert ns["safe_glass_id"]("session:abc-123") == "session:abc-123"
 assert ns["safe_glass_id"]("sk-leak") is None
-assert ns["classify_glass"]({"REX_BLOCK": "block:1"}, []) == ("rex", "block:1")
-assert ns["classify_glass"]({"OMNIGENT_SESSION": "om-9"}, []) == ("omnigent", "om-9")
-assert ns["classify_glass"]({}, [(10, "node", ["omnigent", "run"])]) == ("omnigent", None)
-assert ns["classify_glass"]({"TMUX": "/tmp/tmux-501/default,1,0"}, []) == ("tmux", None)
-assert ns["classify_glass"]({}, []) == ("cli", None)
+
+exec(sys.argv[1], ns)
+def classify(env, chain):
+    return ns["classify_session"](env, chain, ns["safe_glass_id"])
+def ran(comm, *words):
+    return classify({}, [(10, comm, list(words))])[0]
+assert classify({"REX_BLOCK": "block:1"}, []) == ("rex", "block:1")
+assert classify({"OMNIGENT_SESSION": "om-9"}, []) == ("omnigent", "om-9")
+assert classify({"TMUX": "/tmp/tmux-501/default,1,0"}, []) == ("tmux", None)
+assert classify({}, []) == ("cli", None)
+# Exact executable names, directly or behind a launcher.
+assert ran("node", "omnigent", "run") == "omnigent"
+assert ran("node", "/usr/bin/node", "--no-warnings", "/opt/bin/omnigent.js") == "omnigent"
+assert ran("python3", "python3.12", "-m", "omnigent.cli") == "omnigent"
+assert ran("uv", "uv", "run", "omnigent") == "omnigent"
+assert ran("tmux: server", "tmux", "new") == "tmux"
+assert ran("bash", "-bash") == "cli"
+# A name inside a path, an argument or a longer word is not a session.
+assert ran("codex", "codex", "exec", "fix omnigent") == "cli"
+assert ran("vim", "vim", "/work/omnigent/README.md") == "cli"
+assert ran("python3", "python3", "/work/omnigent/tests/probe.py") == "cli"
+assert ran("node", "node", "my-omnigent-helper") == "cli"
+assert ran("sh", "sh", "-c", "rex") == "cli"
+# An adapter without a descriptor can declare itself; a bad name cannot.
+assert classify({"KEEL_SESSION_KIND": "zellij", "KEEL_SESSION_ID": "s-1"}, []) == ("zellij", "s-1")
+assert classify({"KEEL_SESSION_KIND": "Bad Kind"}, []) == ("cli", None)
 "#;
     let mut child = Command::new("python3")
-        .args(["-IBS", "-c", check])
+        .args([
+            "-IBS",
+            "-c",
+            check,
+            include_str!("../src/session_adapters.py"),
+        ])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -809,12 +835,22 @@ hosts:
 fn deploy_self_cross_os_requires_from_source_and_cleans_up_failed_first_install() -> Result<()> {
     let fixture = Fixture::new("keel-deploy-from-source")?;
     let remote_home = fixture.0.join("remote-home");
-    fs::create_dir_all(remote_home.join("workspace/infra/keel"))?;
-    fs::write(
-        remote_home.join("workspace/infra/keel/Cargo.toml"),
-        "[package]\nname = \"keel\"\nversion = \"0.1.1\"\n",
+    // One repository holds the crate in a subfolder, the other is the crate itself.
+    for manifest in ["monorepo/keel", "standalone"] {
+        fs::create_dir_all(remote_home.join(manifest))?;
+        fs::write(
+            remote_home.join(manifest).join("Cargo.toml"),
+            "[package]\nname = \"keel\"\nversion = \"0.1.1\"\n",
+        )?;
+    }
+    fixture.script(
+        "cargo",
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/cargo-args"
+mkdir -p "$HOME/.keel/build/release"
+printf '#!/bin/sh\necho keel 0.1.1\n' > "$HOME/.keel/build/release/keel"
+"#,
     )?;
-    fixture.script("cargo", "#!/bin/sh\nexit 0\n")?;
     let target_os = if cfg!(target_os = "macos") {
         "Linux"
     } else {
@@ -891,16 +927,44 @@ PATH="$HOME/.shim:$PATH" exec sh -c "$1"
     );
     assert!(combined.contains("--from-source"), "{combined}");
 
-    // Passing --from-source explicitly selects remote_cargo_build.
-    let with_flag = fixture.json(&[
+    // A source build needs an explicit checkout; no folder is guessed.
+    let from_source = [
         "fleet",
         "deploy-self",
         "--config",
         fleet_path.to_str().unwrap(),
         "--from-source",
         "--json",
-    ])?;
-    assert_eq!(with_flag["hosts"][0]["strategy"], "remote_cargo_build");
+    ];
+    let unset = fixture.cmd(&from_source).output()?;
+    assert!(!unset.status.success());
+    let report = String::from_utf8_lossy(&unset.stdout) + String::from_utf8_lossy(&unset.stderr);
+    assert!(report.contains("KEEL_DEPLOY_SOURCE"), "{unset:?}");
+
+    // Both layouts resolve, from the flag or the environment.
+    let mut by_flag = from_source.to_vec();
+    by_flag.extend(["--source-repo", "~/monorepo"]);
+    let planned = fixture.json(&by_flag)?;
+    assert_eq!(planned["hosts"][0]["strategy"], "remote_cargo_build");
+    assert_eq!(planned["hosts"][0]["source_repo"], "~/monorepo");
+    by_flag.push("--apply");
+    assert_eq!(fixture.json(&by_flag)?["hosts"][0]["status"], "applied");
+    let by_env = fixture
+        .cmd(&from_source)
+        .arg("--apply")
+        .env("KEEL_DEPLOY_SOURCE", remote_home.join("standalone"))
+        .output()?;
+    assert!(by_env.status.success(), "{by_env:?}");
+    let cargo_args = fs::read_to_string(remote_home.join("cargo-args"))?;
+    for manifest in ["monorepo/keel/Cargo.toml", "standalone/Cargo.toml"] {
+        let expected = format!("--manifest-path {}", remote_home.join(manifest).display());
+        assert!(cargo_args.contains(&expected), "{cargo_args}");
+    }
+    let relative = fixture
+        .cmd(&from_source)
+        .env("KEEL_DEPLOY_SOURCE", "relative/checkout")
+        .output()?;
+    assert!(!relative.status.success());
 
     // Failed first install on local host (no .bak) must delete the failing target binary.
     let local_fleet = fixture.0.join("local-fleet.yaml");

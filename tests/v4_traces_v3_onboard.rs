@@ -449,7 +449,9 @@ fn quota_native_default_and_cli_override_do_not_leak_credentials() {
             .env("KEEL_TEST_HOME", &fixture.0)
             .env("CLAUDE_CONFIG_DIR", fixture.0.join("custom-claude"));
         if let Some(mode) = mode {
-            command.env("KEEL_QUOTA_PROBE_MODE", mode);
+            command
+                .env("KEEL_QUOTA_PROBE_MODE", mode)
+                .env("KEEL_QUOTA_CMD", "quota-adapter");
         }
         let report = Ui::start(command, &["--config", "fleet.yaml"]).get("/api/quota");
         (report.to_string(), report)
@@ -480,16 +482,16 @@ fn quota_native_default_and_cli_override_do_not_leak_credentials() {
     }));
 
     fixture.write(
-        "missing-bin/quota-axi",
+        "missing-bin/quota-adapter",
         "#!/bin/sh\n[ \"$1\" = --json ] || exit 2\nprintf '%s\\n' '{\"providers\":[{\"provider\":\"codex\",\"state\":{\"status\":\"fresh\"},\"windows\":[{\"percentRemaining\":42}]}]}'\n",
     );
     fs::set_permissions(
-        fixture.0.join("missing-bin/quota-axi"),
+        fixture.0.join("missing-bin/quota-adapter"),
         fs::Permissions::from_mode(0o700),
     )
     .unwrap();
     let rich = quota(&fixture, Some("cli_only")).1;
-    assert_eq!(rich["providers"][0]["source"], "quota-axi");
+    assert_eq!(rich["providers"][0]["source"], "quota_command");
     assert_eq!(rich["providers"][0]["remaining_percent"], 42);
 }
 

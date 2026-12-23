@@ -29,7 +29,8 @@ supporting:
   composable Sans-I/O reducer primitives; and
 - One generic declarative **`StagePipeline`** engine where methodologies ship as
   YAML presets pairing orchestration patterns with typed `command`,
-  `no-mistakes`, `lavish`, and `human_approval` gate adapters.
+  `project_verify`, `validation`, `artifact_review`, and `human_approval` gate
+  adapters.
 
 ### Non-Goals
 
@@ -150,7 +151,7 @@ per-repo `.keel/pipeline.yaml`) resolves `ai_dlc.mechanism` to a `StagePipeline`
 
 ```yaml
 pipeline:
-  name: kunchen-axi
+  name: review-gate
   max_stage_retries: 3
   stages:
     - id: spec
@@ -161,19 +162,18 @@ pipeline:
     - id: build
       pattern: parallel_lanes
       gate:
-        type: command
-        run: ["cargo", "test", "--locked"]
+        type: project_verify
         timeout_secs: 600
     - id: review_board
       pattern: specialist_reviewers
       gate:
-        type: lavish
+        type: artifact_review
         publish_html: true
         require_owner_signoff: true
     - id: ship
       pattern: builder_verifier
       gate:
-        type: no_mistakes
+        type: validation
         open_pr: true
         merge_authority: human_only
 ```
@@ -187,15 +187,15 @@ mechanism accepts any valid pipeline name and requires an override.
 
 Keel embeds built-in declarative presets for every declared mechanism:
 
-- `keel-native` — `builder_verifier` + `command` gate + milestone PR.
-- `kunchen-axi` — `parallel_lanes` / `builder_verifier` + `lavish` visual
-  review board + `no-mistakes` validation & PR gate.
+- `keel-native` — `builder_verifier` + `project_verify` gate + milestone PR.
+- `review-gate` — `parallel_lanes` / `builder_verifier` + `artifact_review`
+  board + `validation` & PR gate.
 - `aws-aidlc` — Inception (human spec checkpoint) → Construction (bounded bolt
-  iterations with `command` gate) → Operations (verification receipt).
+  iterations with `project_verify` gate) → Operations (verification receipt).
 - `anthropic-harness` — Initializer (`FEATURES.md` + progress ledger) →
   incremental `builder_verifier` loop with end-to-end verification gate.
 - `google-spec` — Design doc → task breakdown → `specialist_reviewers` → PR.
-- `poteto` — Minimal 2-stage `builder_verifier` + test gate.
+- `standard` — Minimal 2-stage `builder_verifier` + repeated `project_verify`.
 - `custom` — User-supplied `StagePipeline` YAML validated against `fleet-v2.json`.
 
 ### 4.3 Typed Gate Adapters
@@ -204,10 +204,13 @@ Every gate adapter implements one trait (`GateAdapter::evaluate`) emitting a
 canonical JSON receipt into `.keel/events.jsonl`:
 
 - `command`: bounded subprocess execution with PGID `-TERM`/`-KILL` timeout.
-- `no_mistakes`: invokes the `no-mistakes` validation CLI and parses its
-  structured pass/fail/PR-URL JSON output.
-- `lavish`: publishes the stage HTML summary/diff artifact to the configured
-  Lavish board URL and transitions the pipeline to `AwaitingHuman` until an
+- `project_verify`: runs the factory's verify command. Without one, it detects
+  a Make target or a single language manifest. It fails closed and asks for
+  `verify_cmd` when it finds none or several.
+- `validation`: invokes the operator's validation adapter and parses its
+  structured pass/fail/PR-URL JSON output. `no_mistakes` still parses.
+- `artifact_review`: publishes the stage HTML summary/diff artifact through the
+  operator's review publisher (`lavish` still parses) and transitions the pipeline to `AwaitingHuman` until an
   owner annotation/approval receipt is recorded.
 - `human_approval`: halts the pipeline in `AwaitingHuman`, posts a notification
   to configured channels (Studio UI badge / optional `front_door`), and resumes

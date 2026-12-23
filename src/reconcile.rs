@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Result, ensure};
+use keel::harnesses;
 use serde::Serialize;
 
-use crate::inspect::SPOTLIGHT_DIRS;
-use crate::managed_fs;
 use crate::schema::{self, Connection, Fleet, Profile, Tracing, TracingBackend, TracingBindMode};
+use crate::{managed_fs, managed_paths, workspace_settings};
 
 const BACKUP_LIMIT: usize = 1024 * 1024;
 const RECEIPT: &str = "receipts/apply-latest.json";
@@ -41,6 +41,19 @@ struct QuietPoint {
     active_processes: Vec<String>,
 }
 
+/// The control plane is not a coding harness and never counts as a worker, but a
+/// host running it is not quiet.
+const CONTROL_PLANE_PROCESS: &str = "omnigent";
+
+/// Return `<pid> <name>` when a `ps` row belongs to a process that blocks a quiet point.
+fn busy_process(row: &str) -> Option<String> {
+    let mut fields = row.split_whitespace();
+    let pid = fields.next()?;
+    let name = fields.next()?.rsplit('/').next()?;
+    (name == CONTROL_PLANE_PROCESS || harnesses::for_process(name).is_some())
+        .then(|| format!("{pid} {name}"))
+}
+
 fn quiet_point() -> QuietPoint {
     let output = crate::process::bounded_output(Command::new("ps").args(["-eo", "pid=,comm="]), 5);
     let active_processes: Vec<String> = output
@@ -49,12 +62,7 @@ fn quiet_point() -> QuietPoint {
         .map(|bytes| {
             String::from_utf8_lossy(&bytes)
                 .lines()
-                .filter_map(|line| {
-                    let mut fields = line.split_whitespace();
-                    let pid = fields.next()?;
-                    let name = fields.next()?.rsplit('/').next()?;
-                    matches!(name, "omnigent" | "claude" | "codex").then(|| format!("{pid} {name}"))
-                })
+                .filter_map(busy_process)
                 .take(64)
                 .collect()
         })
@@ -77,6 +85,7 @@ pub struct ApplyReceipt {
 
 fn desired_files(fleet: &Fleet, state_dir: &Path) -> Result<BTreeMap<PathBuf, String>> {
     let rendered = state_dir.join("rendered");
+    let marker_dirs = managed_paths::declared(&workspace_settings::load(None)?);
     let mut files = BTreeMap::new();
     for (id, host) in &fleet.hosts {
         let root = rendered.join(id);
@@ -92,7 +101,7 @@ fn desired_files(fleet: &Fleet, state_dir: &Path) -> Result<BTreeMap<PathBuf, St
             format!("{}\n", serde_json::to_string_pretty(&policy)?),
         );
         if host.profile != Profile::LinuxWorker && resources.spotlight_exclude_managed_dirs {
-            for dir in SPOTLIGHT_DIRS {
+            for dir in &marker_dirs {
                 files.insert(root.join(dir).join(".metadata_never_index"), String::new());
             }
         }
@@ -531,5 +540,23 @@ pub fn run(
             crate::terminal(&receipt_path.display().to_string())
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_point_recognizes_harnesses_and_the_control_plane() {
+        for name in harnesses::process_names().chain([CONTROL_PLANE_PROCESS]) {
+            let expected = Some(format!("42 {name}"));
+            assert_eq!(busy_process(&format!("   42 {name}")), expected);
+            assert_eq!(busy_process(&format!("42 /usr/local/bin/{name}")), expected);
+        }
+        for row in ["", "42", "42 sh", "42 claude-helper", "42 coordinator"] {
+            assert_eq!(busy_process(row), None, "{row}");
+        }
+        assert!(harnesses::for_process(CONTROL_PLANE_PROCESS).is_none());
     }
 }

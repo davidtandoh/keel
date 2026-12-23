@@ -132,6 +132,15 @@ impl GateLease {
     }
 }
 
+impl Drop for GateLease {
+    fn drop(&mut self) {
+        // A child forked by another thread shares this lock until it calls exec.
+        // Closing our descriptor would leave the gate busy for that window.
+        // Closing still releases the lock if this explicit unlock fails.
+        let _ = self.lock.unlock();
+    }
+}
+
 impl TakeoverGate {
     pub fn for_milestone(milestone: &str) -> Result<Self> {
         let home = std::env::var_os("KEEL_TEST_HOME")
@@ -150,8 +159,8 @@ impl TakeoverGate {
             "invalid milestone id"
         );
         Ok(Self {
-            directory: managed_fs::absolute(home)?
-                .join(".keel/milestones")
+            directory: crate::state_dir::for_home(&managed_fs::absolute(home)?)?
+                .join("milestones")
                 .join(milestone),
         })
     }
@@ -405,5 +414,30 @@ impl TakeoverGate {
         }
         lease.lock.sync_all()?;
         Ok(receipt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_a_lease_releases_a_lock_shared_with_a_forked_child() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("keel-takeover-{}", std::process::id()));
+        let gate = TakeoverGate::at_home(&home, "sample")?;
+        std::fs::create_dir_all(&gate.directory)?;
+        let lease = gate.lease()?;
+        // A duplicate shares the open file description, as a forked child's copy does.
+        let inherited = lease.lock.try_clone()?;
+        let busy = gate.lease().err().context("held gate was not busy")?;
+        assert_eq!(
+            busy.downcast_ref::<ProtocolError>(),
+            Some(&ProtocolError::Busy)
+        );
+        drop(lease);
+        let released = gate.lease().map(drop);
+        drop(inherited);
+        std::fs::remove_dir_all(&home)?;
+        released
     }
 }

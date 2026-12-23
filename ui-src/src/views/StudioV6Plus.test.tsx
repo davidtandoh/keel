@@ -165,14 +165,30 @@ it("puts only actionable waiting count on the Decisions rail badge and uses plai
     },
   );
   const decisions = screen.getByRole("button", { name: /Decisions/ });
-  expect(
-    within(decisions).getByLabelText("2 waiting on you, 1 urgent"),
-  ).toBeTruthy();
+  expect(within(decisions).getByLabelText("Needs you · 2")).toBeTruthy();
   expect(screen.getByText("Local")).toBeTruthy();
   expect(screen.queryByText(/^R1$/)).toBeNull();
   const stop = screen.getByRole("alert");
   expect(stop.textContent).toContain("Autonomous actions revoked");
   expect(stop.textContent).not.toContain("L3");
+});
+
+it("does not badge Decisions for a proposal outside the selected factory", () => {
+  mount(
+    <SidebarRail open onClose={vi.fn()} />,
+    {
+      shell: { meta: { config_loaded: true } },
+      decisions: {
+        items: [],
+        mcp_proposals: [
+          { proposal_id: "p1", status: "pending_review", factory: "b" },
+        ],
+      },
+    } as Partial<Evidence>,
+    { factory: "a" },
+  );
+  const decisions = screen.queryByRole("button", { name: /Decisions/ });
+  expect(decisions?.querySelector("[aria-label^='Needs you']")).toBeFalsy();
 });
 
 it("separates Health from System and keeps running jobs neutral", () => {
@@ -189,14 +205,32 @@ it("separates Health from System and keeps running jobs neutral", () => {
   expect(count.matches(".warn, .bad")).toBe(false);
 });
 
+it("shows the shared fleet headline in the rail footer, never a bare GREEN", () => {
+  const decision = { source: "keel_job", severity: "warning", title: "Job" };
+  mount(<SidebarRail open onClose={vi.fn()} />, {
+    shell: { meta: { config_loaded: true } },
+    governor: { state: "GREEN", reasons: [] },
+    decisions: { items: [decision, decision] },
+  } as Partial<Evidence>);
+  const summary = screen.getByText("Health").closest("summary")!;
+  const state = summary.querySelector(".rail-state")!;
+  expect(state.textContent).toBe("Needs you · 2");
+  expect(state.getAttribute("title")).toBe("Needs you · 2");
+  expect(state.classList.contains("warn")).toBe(true);
+  expect(summary.textContent).not.toMatch(/GREEN|healthy/);
+});
+
 it.each([
-  [null, "Set up this machine", 0],
-  ["GREEN", "See your first agent", 2],
-  ["YELLOW", "See your first agent", 2],
-  ["RED", "Check it's ready", 1],
+  // Amber checks keep step 2 from counting as complete, but the walkthrough
+  // still moves on to step 3.
+  [null, "Set up this machine", 0, 0],
+  ["GREEN", "See your first agent", 2, 1],
+  ["YELLOW", "See your first agent", 2, 1],
+  ["RED", "Check it's ready", 1, 1],
 ] as const)(
   "only expands the current setup step (%s)",
-  async (state, title, current) => {
+  async (state, title, current, completed) => {
+    const steps0 = (g: ReturnType<typeof within>) => g.getAllByRole("listitem");
     const user = userEvent.setup();
     mount(<OverviewView />, {
       shell: {
@@ -230,7 +264,11 @@ it.each([
     expect(
       screen.queryByRole("region", { name: "Control summary" }),
     ).toBeNull();
-    expect(guide.getByText(`Setup · ${current}/3 complete`)).toBeTruthy();
+    expect(guide.getByText(`Setup · ${completed}/3 complete`)).toBeTruthy();
+    if (state === "GREEN" || state === "YELLOW")
+      expect(steps0(guide)[1].querySelector(".sr-only")?.textContent).toBe(
+        "Needs attention · ",
+      );
     const steps = guide.getAllByRole("listitem");
     expect(
       steps.map((step) => step.querySelector("strong")?.lastChild?.textContent),
@@ -304,64 +342,10 @@ function roster(
     },
   } as unknown as Console;
   mount(<WorkersView host="" onHost={vi.fn()} />, value.e, value);
-  const drawer = async (user: ReturnType<typeof userEvent.setup>) => {
-    await user.click(screen.getByRole("button", { name: /Run checks/ }));
-    return render(open.mock.calls[0][2](value));
-  };
-  return { value, drawer };
+  return value;
 }
 
-it("badges worker hosts with Tailscale peer health only when reported", async () => {
-  const user = userEvent.setup();
-  const workers = ["alpha", "beta", "gamma", "delta"].map((host, i) => ({
-    ...agent,
-    host,
-    pid: 50 + i,
-    summary: `Task ${host}`,
-  }));
-  const health = (value: unknown) => ({ tailscale_health: value });
-  const open = vi.fn();
-  const value = {
-    view: "workers",
-    factory: "",
-    open,
-    pin: vi.fn(),
-    e: {
-      factories: [],
-      loops: [],
-      workers: { workers },
-      session: { interactive: true, mode: "local_interactive" },
-      shell: {
-        hosts_meta: {
-          alpha: health({
-            online: true,
-            key_expiring_soon: true,
-            path_kind: "direct",
-          }),
-          beta: health({ online: false, path_kind: "derp" }),
-          gamma: health({ online: true, path_kind: "peer_relay" }),
-          delta: { connection_kind: "ssh" },
-        },
-      },
-    },
-  } as unknown as Console;
-  mount(<WorkersView host="" onHost={vi.fn()} />, value.e, value);
-  const row = (host: string) =>
-    within(screen.getByRole("row", { name: new RegExp(`Task ${host}`) }));
-  expect(row("alpha").getByText("Key expires <7d").className).toContain("warn");
-  expect(row("alpha").getByText("Direct")).toBeTruthy();
-  // An offline peer shows Offline, not its stale path.
-  expect(row("beta").getByText("Offline")).toBeTruthy();
-  expect(row("beta").queryByText("DERP")).toBeNull();
-  expect(row("gamma").getByText("Peer Relay").className).toContain("warn");
-  expect(row("delta").queryByLabelText("Tailscale peer health")).toBeNull();
-
-  await user.click(row("alpha").getByRole("button", { name: /Task alpha/ }));
-  const inspector = within(render(open.mock.calls[0][2](value)).container);
-  expect(inspector.getByText("Key expires <7d")).toBeTruthy();
-});
-
-it("routes Watch, drawer takeover and both kinds of handback to the correct agent", async () => {
+it("opens workers and routes both kinds of handback to the correct agent", async () => {
   const user = userEvent.setup();
   const human = {
     ...agent,
@@ -370,49 +354,33 @@ it("routes Watch, drawer takeover and both kinds of handback to the correct agen
     state: "human_driving",
   };
   const local = { ...agent, pid: 43, summary: "Build" };
-  const { value, drawer } = roster([agent, human, local], true, {
+  const select = vi.fn();
+  const value = roster([agent, human, local], true, {
     controlled: { "alpha:43": true },
+    select,
   });
-  expect(screen.getAllByRole("columnheader").map((h) => h.textContent)).toEqual(
-    ["Status", "Agent", "Doing now", "Age", "Action"],
-  );
-  expect(screen.getByText("Local interactive")).toBeTruthy();
+  expect(screen.queryByText("Local interactive")).toBeNull();
   expect(screen.queryByText(/PID|CPU|Take control/)).toBeNull();
   for (const worker of [agent, human, local]) {
     const row = within(
       screen.getByRole("row", { name: new RegExp(worker.summary) }),
     );
-    expect(row.getByText("Codex · alpha · fix")).toBeTruthy();
+    expect(row.getByText("alpha").closest(".worker-host")).toBeTruthy();
     expect(
-      row.getByRole("cell", {
-        name: worker === agent ? "Working" : "You're in control",
-      }),
+      row.getByText(worker === agent ? "Working" : "You're in control"),
     ).toBeTruthy();
-    await user.click(row.getByRole("button", { name: "Watch" }));
+    await user.click(row.getByText(worker.summary));
     if (worker !== agent)
-      await user.click(row.getByRole("button", { name: "Hand back" }));
-    else expect(row.queryByRole("button", { name: "Hand back" })).toBeNull();
+      await user.click(row.getByRole("button", { name: /Hand back .* on / }));
+    else expect(row.queryByRole("button", { name: /Hand back/ })).toBeNull();
   }
-  await drawer(user);
-  expect(screen.getByText("PID 41")).toBeTruthy();
-  expect(screen.getByText(/CPU .*12% .*80 MB/)).toBeTruthy();
-  await user.click(screen.getByRole("button", { name: "Take control" }));
-  expect(value.pin).toHaveBeenNthCalledWith(1, agent);
-  expect(value.pin).toHaveBeenNthCalledWith(2, human);
-  expect(value.pin).toHaveBeenNthCalledWith(3, local);
-  expect(value.takeover).toHaveBeenCalledExactlyOnceWith(agent);
+  expect(select).toHaveBeenNthCalledWith(1, agent);
+  expect(select).toHaveBeenNthCalledWith(2, human);
+  expect(select).toHaveBeenNthCalledWith(3, local);
+  expect(value.pin).not.toHaveBeenCalled();
+  expect(value.takeover).not.toHaveBeenCalled();
   expect(value.handback).toHaveBeenNthCalledWith(1, human);
   expect(value.handback).toHaveBeenNthCalledWith(2, local);
-});
-
-it("keeps takeover disabled in a read-only drawer", async () => {
-  const { drawer } = roster([agent], false);
-  expect(screen.getByText("Read-only")).toBeTruthy();
-  await drawer(userEvent.setup());
-  expect(
-    (screen.getByRole("button", { name: "Take control" }) as HTMLButtonElement)
-      .disabled,
-  ).toBe(true);
 });
 
 it("keeps the session command behind the empty roster's action", async () => {
@@ -424,6 +392,43 @@ it("keeps the session command behind the empty roster's action", async () => {
   await user.click(screen.getByText("Start an interactive session instead"));
   await user.click(screen.getByRole("button", { name: "Copy codex" }));
   expect(await navigator.clipboard.readText()).toBe("codex");
+});
+
+it("lists real recent runs under an empty roster, and nothing without jobs", () => {
+  const open = vi.fn();
+  const e = {
+    factories: [],
+    loops: [],
+    workers: { workers: [] },
+    session: { interactive: true, mode: "local_interactive" },
+    jobs: [
+      {
+        job_id: "j1",
+        status: "success",
+        kind: "sync",
+        started_utc: "2026-12-18T09:00:00Z",
+      },
+      {
+        job_id: "j2",
+        status: "failure",
+        kind: "doctor",
+        started_utc: "2026-12-18T10:00:00Z",
+      },
+    ],
+  };
+  mount(<WorkersView host="" onHost={vi.fn()} />, e as Partial<Evidence>, {
+    view: "workers",
+    open,
+  });
+  const runs = screen.getByRole("region", { name: "Recent runs" });
+  expect(
+    within(runs)
+      .getAllByRole("button")
+      .map((button) => button.textContent?.split("2026")[0]),
+  ).toEqual(["failuredoctor", "successsync"]);
+  cleanup();
+  roster([]);
+  expect(screen.queryByRole("region", { name: "Recent runs" })).toBeNull();
 });
 
 it("does not show the empty activity message on a failed request", () => {
@@ -475,7 +480,9 @@ it("reserves a CLI lease with required milestone, keeps errors inside the dialog
   );
   expect(dock.queryByRole("button", { name: "Watch" })).toBeNull();
   const reserve = () => dock.getByRole("button", { name: "Take control" });
-  expect(dock.getByText("Watching")).toBeTruthy();
+  expect(
+    dock.getByText("Agent driving", { selector: ".ctrl-pill" }),
+  ).toBeTruthy();
   expect(dock.getByRole("tab", { name: "Split" })).toBeTruthy();
   expect(dock.queryByText(/Take over|Human Driving/)).toBeNull();
   expect(dock.queryByRole("button", { name: "Hand back" })).toBeNull();
@@ -491,15 +498,9 @@ it("reserves a CLI lease with required milestone, keeps errors inside the dialog
   const details = dialog.getByText("Control details").closest("details")!;
   expect(details.open).toBe(false);
   await user.click(dialog.getByText("Control details"));
-  expect(details.textContent).toContain("milestone control lease");
-  expect(
-    dialog.getByText("codex resume --last", { selector: "code" }),
-  ).toBeTruthy();
-  expect(dialog.getByText(/Session-reopen command/)).toBeTruthy();
-  await user.click(
-    dialog.getByRole("button", { name: "Copy codex resume --last" }),
-  );
-  expect(await navigator.clipboard.readText()).toBe("codex resume --last");
+  expect(details.textContent).not.toMatch(/lease/i);
+  expect(details.querySelector("input")).toBeNull();
+  expect(dialog.queryByRole("note")).toBeNull();
 
   const confirm = dialog.getByRole("button", { name: "Take control" });
   await user.type(
@@ -525,13 +526,19 @@ it("reserves a CLI lease with required milestone, keeps errors inside the dialog
   // Retry succeeds.
   expect(dock.queryByText("Operator lease active")).toBeNull();
   await user.click(confirm);
-  expect(await dock.findByText("You're in control")).toBeTruthy();
-  expect(dock.getByText("Operator lease active")).toBeTruthy();
   expect(
-    dock.getByText("Task m1-feature · continue in your terminal"),
+    await dock.findByText("You're in control", { selector: ".ctrl-pill" }),
   ).toBeTruthy();
+  expect(dock.queryByText("Operator lease active")).toBeNull();
+  expect(dock.getByText("Continue in your own terminal")).toBeTruthy();
   expect(readCliLease("alpha:41")?.milestone).toBe("m1-feature");
+  await user.click(dock.getByText("Details"));
+  await user.click(dock.getByText("Continue in your terminal"));
   const note = within(dock.getByRole("note", { name: "CLI attach" }));
+  await user.click(
+    note.getByRole("button", { name: "Copy codex resume --last" }),
+  );
+  expect(await navigator.clipboard.readText()).toBe("codex resume --last");
   expect(note.getByText(/own terminal/)).toBeTruthy();
   expect(note.getByText(/m1-feature/)).toBeTruthy();
   expect(
@@ -539,9 +546,21 @@ it("reserves a CLI lease with required milestone, keeps errors inside the dialog
   ).toBeTruthy();
   expect(dock.queryByRole("button", { name: "Take control" })).toBeNull();
   await user.click(dock.getByRole("button", { name: "Hand back" }));
-  expect(await dock.findByText("Watching")).toBeTruthy();
+  const handbackDialog = within(
+    screen.getByRole("dialog", { name: "Hand back control?" }),
+  );
+  await user.click(handbackDialog.getByRole("button", { name: "Hand back" }));
+  expect(
+    await dock.findByText("Agent driving", { selector: ".ctrl-pill" }),
+  ).toBeTruthy();
   expect(readCliLease("alpha:41")).toBeNull();
-  expect(dock.queryByRole("note", { name: "CLI attach" })).toBeNull();
+  // Attach instructions fall back to their unreserved form under Details.
+  expect(
+    dock.getByRole("note", { name: "CLI attach" }).closest(".pane-attach"),
+  ).toBeTruthy();
+  expect(dock.getByRole("note", { name: "CLI attach" }).textContent).toContain(
+    "after taking control",
+  );
   expect(reserve()).toBeTruthy();
   expect(post.mock.calls).toEqual([
     [
@@ -558,6 +577,25 @@ it("reserves a CLI lease with required milestone, keeps errors inside the dialog
     ],
   ]);
 });
+
+/** Take control of task m1-feature from the pane and wait for the lease. */
+async function reserveTask(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(screen.getByRole("button", { name: "Take control" }));
+  const dialog = within(screen.getByRole("dialog", { name: "Take control?" }));
+  const field = dialog.getByLabelText("Task ID") as HTMLInputElement;
+  if (field.closest("details")) {
+    expect(field.closest("details")?.open).toBe(false);
+    expect(field.value).toBe("worker-alpha-41");
+    await user.click(dialog.getByText("Control details"));
+    await user.clear(field);
+  }
+  await user.type(dialog.getByLabelText("Task ID"), "m1-feature");
+  await user.type(dialog.getByLabelText("Why are you taking over?"), "Inspect");
+  await user.click(dialog.getByRole("button", { name: "Take control" }));
+  expect(
+    await screen.findByText("You're in control", { selector: ".ctrl-pill" }),
+  ).toBeTruthy();
+}
 
 it("restores persisted CLI lease and milestone across reloads and handles stale lease release", async () => {
   const user = userEvent.setup();
@@ -579,12 +617,7 @@ it("restores persisted CLI lease and milestone across reloads and handles stale 
       session={{ interactive: true, mode: "local_interactive" }}
     />,
   );
-  await user.click(screen.getByRole("button", { name: "Take control" }));
-  const dialog = within(screen.getByRole("dialog", { name: "Take control?" }));
-  await user.type(dialog.getByLabelText("Task ID"), "m1-feature");
-  await user.type(dialog.getByLabelText("Why are you taking over?"), "Inspect");
-  await user.click(dialog.getByRole("button", { name: "Take control" }));
-  expect(await screen.findByText("You're in control")).toBeTruthy();
+  await reserveTask(user);
   first.unmount();
 
   // Simulate page reload where process probe still reports "working".
@@ -596,10 +629,10 @@ it("restores persisted CLI lease and milestone across reloads and handles stale 
       session={{ interactive: true, mode: "local_interactive" }}
     />,
   );
-  expect(screen.getByText("You're in control")).toBeTruthy();
   expect(
-    screen.getByText("Restored task m1-feature · agent reports Working"),
+    screen.getByText("You're in control", { selector: ".ctrl-pill" }),
   ).toBeTruthy();
+  expect(screen.getByText("Control restored")).toBeTruthy();
 
   await user.click(screen.getByRole("button", { name: "Hand back" }));
   expect(post.mock.calls[1]).toEqual([
@@ -607,12 +640,14 @@ it("restores persisted CLI lease and milestone across reloads and handles stale 
     { reason: "Operator handback", milestone: "m1-feature", host: "alpha" },
   ]);
   expect((await screen.findByRole("alert")).textContent).toContain("404");
-  await user.click(screen.getByRole("button", { name: "Clear local lease" }));
-  expect(screen.getByText("Watching")).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "Clear saved control" }));
+  expect(
+    screen.getByText("Agent driving", { selector: ".ctrl-pill" }),
+  ).toBeTruthy();
   expect(readCliLease("alpha:41")).toBeNull();
 });
 
-it("does not offer Clear local lease when handback fails with generic 400 lock contention or 5xx", async () => {
+it("does not offer Clear saved control when handback fails with generic 400 lock contention or 5xx", async () => {
   const user = userEvent.setup();
   vi.spyOn(api, "useResource").mockReturnValue({
     data: {},
@@ -634,30 +669,37 @@ it("does not offer Clear local lease when handback fails with generic 400 lock c
       session={{ interactive: true, mode: "local_interactive" }}
     />,
   );
-  await user.click(screen.getByRole("button", { name: "Take control" }));
-  const dialog = within(screen.getByRole("dialog", { name: "Take control?" }));
-  await user.type(dialog.getByLabelText("Task ID"), "m1-feature");
-  await user.type(dialog.getByLabelText("Why are you taking over?"), "Inspect");
-  await user.click(dialog.getByRole("button", { name: "Take control" }));
-  expect(await screen.findByText("You're in control")).toBeTruthy();
+  await reserveTask(user);
 
   await user.click(screen.getByRole("button", { name: "Hand back" }));
+  await user.click(
+    within(
+      screen.getByRole("dialog", { name: "Hand back control?" }),
+    ).getByRole("button", { name: "Hand back" }),
+  );
   expect((await screen.findByRole("alert")).textContent).toContain("400");
   expect(
-    screen.queryByRole("button", { name: "Clear local lease" }),
+    screen.queryByRole("button", { name: "Clear saved control" }),
   ).toBeNull();
 
   await user.click(screen.getByRole("button", { name: "Hand back" }));
+  await user.click(
+    within(
+      screen.getByRole("dialog", { name: "Hand back control?" }),
+    ).getByRole("button", { name: "Hand back" }),
+  );
   expect((await screen.findByRole("alert")).textContent).toContain("503");
   expect(
-    screen.queryByRole("button", { name: "Clear local lease" }),
+    screen.queryByRole("button", { name: "Clear saved control" }),
   ).toBeNull();
   expect(readCliLease("alpha:41")?.milestone).toBe("m1-feature");
-  expect(screen.getByText("You're in control")).toBeTruthy();
+  expect(
+    screen.getByText("You're in control", { selector: ".ctrl-pill" }),
+  ).toBeTruthy();
 });
 
-it("disables drawer takeover and row handback while a request is busy", async () => {
-  const { drawer } = roster(
+it("disables row handback while a request is busy", () => {
+  roster(
     [agent, { ...agent, summary: "Review", pid: 42, state: "human_driving" }],
     true,
     {
@@ -669,13 +711,11 @@ it("disables drawer takeover and row handback while a request is busy", async ()
     screen.getByText("You're controlling 4 agents. Hand one back first."),
   ).toBeTruthy();
   expect(
-    (screen.getByRole("button", { name: "Hand back" }) as HTMLButtonElement)
-      .disabled,
-  ).toBe(true);
-  await drawer(userEvent.setup());
-  expect(
-    (screen.getByRole("button", { name: "Take control" }) as HTMLButtonElement)
-      .disabled,
+    (
+      screen.getByRole("button", {
+        name: /Hand back .* on /,
+      }) as HTMLButtonElement
+    ).disabled,
   ).toBe(true);
 });
 
@@ -703,19 +743,20 @@ it("prefers a backend resume command and blocks reservation when read-only", asy
   const dock = within(
     screen.getByRole("complementary", { name: /^Watching \d+ agents?$/ }),
   );
-  expect(dock.getByText("Watching")).toBeTruthy();
-  await user.click(dock.getByRole("button", { name: "Take control" }));
-  const dialog = within(screen.getByRole("dialog", { name: "Take control?" }));
-  await user.click(dialog.getByText("Control details"));
   expect(
-    dialog.getByText("herdr terminal attach keel-41", { selector: "code" }),
+    dock.getByText("Agent driving", { selector: ".ctrl-pill" }),
   ).toBeTruthy();
-  expect(dialog.getByText(/Reported by the session backend/)).toBeTruthy();
-  await user.type(dialog.getByLabelText("Task ID"), "m1-feature");
-  await user.type(dialog.getByLabelText("Why are you taking over?"), "Inspect");
-  const confirm = dialog.getByRole("button", { name: "Take control" });
-  expect((confirm as HTMLButtonElement).disabled).toBe(true);
-  expect(dialog.getByRole("alert").textContent).toMatch(/cannot reserve/);
+  const takeControl = dock.getByRole("button", {
+    name: "Take control",
+  }) as HTMLButtonElement;
+  expect(takeControl.disabled).toBe(true);
+  expect(takeControl.title).toMatch(/cannot reserve/);
+  await user.click(dock.getByText("Details"));
+  await user.click(dock.getByText("Continue in your terminal"));
+  expect(
+    dock.getByText("herdr terminal attach keel-41", { selector: "code" }),
+  ).toBeTruthy();
+  expect(dock.getByText(/Reported by the session backend/)).toBeTruthy();
   expect(post).not.toHaveBeenCalled();
 });
 
@@ -904,9 +945,11 @@ it("draws the decision queue as a Day-0 workspace in plain words and separates c
   );
   const page = within(screen.getByRole("region", { name: "Decisions" }));
   expect(page.getByRole("heading", { name: "Waiting on you" })).toBeTruthy();
-  expect(page.getByText("2 decisions · 1 urgent · 1 notice")).toBeTruthy();
+  expect(page.getByText("Needs you · 2 · 1 urgent · 1 notice")).toBeTruthy();
   expect(page.getByText("codex: Sign-in required")).toBeTruthy();
-  expect(page.getByText("Milestone")).toBeTruthy();
+  expect(
+    page.getByText("Milestone", { selector: ".decision-source-part" }),
+  ).toBeTruthy();
   expect(page.getByText("Coverage & status notices")).toBeTruthy();
   expect(page.queryByText("Loop")).toBeNull();
 });
@@ -943,5 +986,34 @@ it("only treats explicit /handback missing-lease errors as safe to clear locally
         "No active takeover lease",
       ),
     ),
+  ).toBe(true);
+});
+
+it("does not use an automatic task ID if a scan identifies a managed worker", async () => {
+  const user = userEvent.setup();
+  vi.spyOn(api, "useResource").mockReturnValue({
+    data: {},
+    loading: false,
+    error: "",
+  });
+  const dock = (managed: boolean) => (
+    <WorkerDock
+      workers={[{ ...agent, has_loop_lease: managed }]}
+      session={{ interactive: true }}
+      revision={0}
+      onWorkers={vi.fn()}
+    />
+  );
+  const view = render(dock(false));
+  await user.click(screen.getByRole("button", { name: "Take control" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect((dialog.getByLabelText("Task ID") as HTMLInputElement).value).toBe(
+    "worker-alpha-41",
+  );
+  view.rerender(dock(true));
+  expect((dialog.getByLabelText("Task ID") as HTMLInputElement).value).toBe("");
+  expect(
+    (dialog.getByRole("button", { name: "Take control" }) as HTMLButtonElement)
+      .disabled,
   ).toBe(true);
 });

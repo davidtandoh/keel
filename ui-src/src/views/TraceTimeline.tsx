@@ -151,7 +151,7 @@ export function TraceTimeline({
                         />
                       )}
                     </svg>
-                    <span className="mono">{traceDuration(duration)}</span>
+                    <span>{traceDuration(duration)}</span>
                   </button>
                 </li>
               );

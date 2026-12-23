@@ -8,6 +8,7 @@ import * as api from "../api";
 import { SetupHubModal } from "../components/SetupHubModal";
 import type { Evidence } from "../console/model";
 import { ConsoleProvider, type Console } from "../console/store";
+import { makeConsoleFixture } from "./consoleTestFixture";
 import {
   authGuidance,
   FlowsView,
@@ -35,40 +36,10 @@ function mountView(
   evidence: Partial<Evidence> = {},
   context: Partial<Omit<Console, "e">> = {},
 ) {
-  const value = {
-    view: "flows",
-    factory: "",
-    pane: "skills",
-    open: vi.fn(),
-    close: vi.fn(),
-    show: vi.fn(),
-    showPane: vi.fn(),
-    plan: vi.fn(),
-    pin: vi.fn(),
-    takeover: vi.fn(),
-    refresh: vi.fn(),
-    openPalette: vi.fn(),
-    openSetupHub: vi.fn(),
-    openTrace: vi.fn(),
-    setFactory: vi.fn(),
-    drawer: null,
-    floor: null,
-    revision: 0,
-    connected: true,
-    sessionsNote: "",
-    unavailable: 0,
-    stage: { current: null },
-    theme: "dark",
-    ...context,
-    e: { factories: [], loops: [], ...evidence },
-  };
+  const value = makeConsoleFixture({ view: "flows", evidence, context });
   return {
     value,
-    ...render(
-      <ConsoleProvider value={value as unknown as Console}>
-        {view}
-      </ConsoleProvider>,
-    ),
+    ...render(<ConsoleProvider value={value}>{view}</ConsoleProvider>),
   };
 }
 
@@ -87,6 +58,37 @@ const traceRows = [
 ];
 
 describe("trace analytics", () => {
+  it("explains why canary delivery is unconfirmed", () => {
+    mountView(<FlowsView />, {
+      traces: {
+        status: "ok",
+        traces: [],
+        canary: { state: "sent", unconfirmed: true, reason: "auth_required" },
+      },
+    });
+    expect(
+      screen.getByText("Canary sent · delivery unconfirmed (auth required)"),
+    ).toBeTruthy();
+  });
+
+  it.each([
+    ["configured", "ok", "Canary configured"],
+    ["sent", "unavailable", "Canary sent · delivery unconfirmed"],
+    ["observed", "ok", "Canary observed"],
+  ])(
+    "shows the %s canary independently of trace counts",
+    (state, status, label) => {
+      mountView(<FlowsView />, {
+        traces: {
+          status,
+          traces: [],
+          canary: { state, unconfirmed: state === "sent" },
+        },
+      });
+      expect(screen.getByText(label)).toBeTruthy();
+    },
+  );
+
   it("renders the server analytics strip with source, loop rate and p50/p95", () => {
     mountView(<FlowsView />, {
       traces: {
@@ -399,12 +401,20 @@ describe("skill attribution and retro ledger", () => {
         eval: { total_cases: 1, by_category: { skill_edit: 1 } },
       }),
     ).toEqual({ total: 1, tiers: [["skill_edit", 1]], codeGuardPct: 0 });
+    // K12: `ratchet.code_guard_pct` is emitted on a 0–100 scale (`ratchet.rs`,
+    // `demo_seed.rs`), never rescaled by magnitude.
     expect(
       retroLedgerTotals({
-        ratchet: { total_findings: 4, code_guard_pct: 0.5 },
+        ratchet: { total_findings: 4, code_guard_pct: 50 },
         eval: { total_cases: 4 },
       }),
     ).toMatchObject({ total: 4, codeGuardPct: 50 });
+    expect(
+      retroLedgerTotals({
+        ratchet: { total_findings: 100, code_guard_pct: 1 },
+        eval: { total_cases: 100 },
+      }),
+    ).toMatchObject({ total: 100, codeGuardPct: 1 });
     expect(retroLedgerTotals(null)).toMatchObject({
       total: 0,
       codeGuardPct: null,

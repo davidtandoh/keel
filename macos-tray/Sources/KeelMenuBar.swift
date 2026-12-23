@@ -224,6 +224,15 @@ struct Snapshot: Sendable {
         online ? label(studio?.governor?.state, fallback: "Unknown") : "Offline"
     }
 
+    static func indicator(for band: String) -> (symbol: String, color: NSColor) {
+        switch band {
+        case "GREEN": ("checkmark.circle.fill", .systemGreen)
+        case "YELLOW": ("exclamationmark.triangle.fill", .systemYellow)
+        case "RED": ("xmark.octagon.fill", .systemRed)
+        default: ("questionmark.circle", .secondaryLabelColor)
+        }
+    }
+
     var title: String {
         guard online else { return "Keel · Offline" }
         var parts = ["Keel"]
@@ -370,16 +379,10 @@ final class KeelMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func updateButton(_ state: Snapshot) {
-        let color: NSColor =
-            switch state.governor {
-            case "GREEN": .systemGreen
-            case "YELLOW": .systemYellow
-            case "RED": .systemRed
-            default: .secondaryLabelColor
-            }
-        let symbol = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: state.governor)
+        let indicator = Snapshot.indicator(for: state.governor)
+        let symbol = NSImage(systemSymbolName: indicator.symbol, accessibilityDescription: state.governor)
         item.button?.image =
-            state.online ? symbol?.withSymbolConfiguration(.init(paletteColors: [color])) : nil
+            state.online ? symbol?.withSymbolConfiguration(.init(paletteColors: [indicator.color])) : nil
         item.button?.imagePosition = .imageLeading
         item.button?.title = state.title
         item.button?.toolTip =

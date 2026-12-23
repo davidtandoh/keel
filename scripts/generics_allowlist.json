@@ -1,0 +1,188 @@
+{
+  "placeholders": {
+    "home_users": [
+      "alice",
+      "demo",
+      "example",
+      "fixture-private",
+      "me",
+      "name",
+      "sample",
+      "tester",
+      "u",
+      "user",
+      "username",
+      "you"
+    ],
+    "tailnets": [
+      "alpha",
+      "beta",
+      "example",
+      "hidden-marker",
+      "tail1234",
+      "tailnet"
+    ],
+    "private_ips": [
+      "10.0.0.",
+      "10.1.2.3",
+      "100.64.0.",
+      "100.64.1.",
+      "100.64.12.34",
+      "100.70.1.2",
+      "100.127.255.254",
+      "172.30.4.3",
+      "192.168.1.2"
+    ]
+  },
+  "private_key_headers": {
+    "src/workers.rs": 2,
+    "tests/hooks_mcp_init.rs": 2,
+    "tests/kb_backpass.rs": 1
+  },
+  "debt": [
+    {
+      "file": "src/dispatch.rs",
+      "token": "firstmate",
+      "count": 1,
+      "reason": "Audit H/M, Wave 2: legacy coordinator: config aliases, probes and upgrade target"
+    },
+    {
+      "file": "src/inspect.rs",
+      "token": "treehouse",
+      "count": 1,
+      "reason": "Audit H/M, Wave 2: retired worktree tool: migration and retirement checks"
+    },
+    {
+      "file": "src/pipeline.rs",
+      "token": "no-mistakes",
+      "count": 2,
+      "reason": "Audit H/M, Wave 2: external delivery gate: adapter, inventory and scan paths"
+    },
+    {
+      "file": "src/probe.rs",
+      "token": "firstmate",
+      "count": 28,
+      "reason": "Audit H/M, Wave 2: legacy coordinator: config aliases, probes and upgrade target"
+    },
+    {
+      "file": "src/probe.rs",
+      "token": "no-mistakes",
+      "count": 1,
+      "reason": "Audit H/M, Wave 2: external delivery gate: adapter, inventory and scan paths"
+    },
+    {
+      "file": "src/probe.rs",
+      "token": "treehouse",
+      "count": 1,
+      "reason": "Audit H/M, Wave 2: retired worktree tool: migration and retirement checks"
+    },
+    {
+      "file": "src/schema.rs",
+      "token": "firstmate",
+      "count": 3,
+      "reason": "Audit H/M, Wave 2: legacy coordinator: config aliases, probes and upgrade target"
+    },
+    {
+      "file": "src/schema.rs",
+      "token": "secondmate",
+      "count": 1,
+      "reason": "Audit H/M, Wave 2: legacy coordinator role: helper capability"
+    },
+    {
+      "file": "src/workers_probe.py",
+      "token": "firstmate",
+      "count": 3,
+      "reason": "Audit H/M, Wave 2: legacy coordinator: config aliases, probes and upgrade target"
+    },
+    {
+      "file": "tests/cli.rs",
+      "token": "treehouse",
+      "count": 2,
+      "reason": "Audit H/M, Wave 2: fixture for the retired worktree tool: migration and retirement checks"
+    },
+    {
+      "file": "tests/estate_boundary.rs",
+      "token": "firstmate",
+      "count": 4,
+      "reason": "Audit H/M, Wave 2: fixture for the legacy coordinator: config aliases, probes and upgrade target"
+    },
+    {
+      "file": "tests/estate_boundary.rs",
+      "token": "secondmate",
+      "count": 3,
+      "reason": "Audit H4, Wave 2: fixture proving the legacy coordinator role alias parses and never serializes"
+    },
+    {
+      "file": "tests/onboard_tracing.rs",
+      "token": "firstmate",
+      "count": 1,
+      "reason": "Audit H/M, Wave 2: fixture for the legacy coordinator: config aliases, probes and upgrade target"
+    },
+    {
+      "file": "tests/onboard_tracing.rs",
+      "token": "no-mistakes",
+      "count": 1,
+      "reason": "Audit H/M, Wave 2: fixture for the external delivery gate: adapter, inventory and scan paths"
+    },
+    {
+      "file": "tests/onboard_tracing.rs",
+      "token": "treehouse",
+      "count": 1,
+      "reason": "Audit H/M, Wave 2: fixture for the retired worktree tool: migration and retirement checks"
+    },
+    {
+      "file": "tests/orchestration_pipeline.rs",
+      "token": "firstmate",
+      "count": 2,
+      "reason": "Audit H/M, Wave 2: fixture for the legacy coordinator: config aliases, probes and upgrade target"
+    },
+    {
+      "file": "tests/orchestration_pipeline.rs",
+      "token": "no-mistakes",
+      "count": 1,
+      "reason": "Audit H/M, Wave 2: fixture for the external delivery gate: adapter, inventory and scan paths"
+    },
+    {
+      "file": "tests/v2_live_audit_fixes.rs",
+      "token": "no-mistakes",
+      "count": 1,
+      "reason": "Audit H/M, Wave 2: fixture for the external delivery gate: adapter, inventory and scan paths"
+    },
+    {
+      "file": "tests/v2_live_audit_fixes.rs",
+      "token": "treehouse",
+      "count": 1,
+      "reason": "Audit H/M, Wave 2: fixture for the retired worktree tool: migration and retirement checks"
+    },
+    {
+      "file": "tests/v4_workers.rs",
+      "token": "firstmate",
+      "count": 1,
+      "reason": "Audit H/M, Wave 2: fixture for the legacy coordinator: config aliases, probes and upgrade target"
+    },
+    {
+      "file": "ui-src/src/components/BrandMark.test.tsx",
+      "token": "firstmate",
+      "count": 2,
+      "reason": "Audit H/M, Wave 2: fixture for the legacy coordinator: config aliases, probes and upgrade target"
+    },
+    {
+      "file": "ui-src/src/components/BrandMark.tsx",
+      "token": "firstmate",
+      "count": 2,
+      "reason": "Audit H/M, Wave 2: legacy coordinator: config aliases, probes and upgrade target"
+    },
+    {
+      "file": "ui-src/src/views/UpliftPhase3.test.tsx",
+      "token": "treehouse",
+      "count": 3,
+      "reason": "Audit H/M, Wave 2: fixture for the retired worktree tool: migration and retirement checks"
+    },
+    {
+      "file": "ui-src/tests/uplift-phase3.spec.ts",
+      "token": "treehouse",
+      "count": 2,
+      "reason": "Audit H/M, Wave 2: fixture for the retired worktree tool: migration and retirement checks"
+    }
+  ]
+}

@@ -173,6 +173,76 @@ printf 'v=0\r\n'
 }
 
 #[test]
+fn control_plane_and_capability_aliases_serialize_to_generic_names() {
+    let current = "schema_version: '2'\nrung: 3\nhosts:\n  station:\n    profile: station\n    connection: {kind: local}\n    capabilities: [core, coordinator, control-plane, coordinator-helper]\ntopology:\n  control_plane: {host: station, url: 'https://console.example.org', exposure: localhost}\nagent_profiles:\n  - {id: work, harness: claude, label: Work, sync_method: true}\n";
+    let legacy = current
+        .replace(
+            "coordinator, control-plane, coordinator-helper",
+            "firstmate, omnigent, second-mate",
+        )
+        .replace("{host:", "{omnigent_host:")
+        .replace(" url:", " omnigent_url:")
+        .replace("sync_method", "sync_pak");
+    let expected = serde_yaml_ng::to_string(&schema::parse(current).unwrap()).unwrap();
+    for name in [
+        "omnigent",
+        "second-mate",
+        "sync_pak",
+        "label: null",
+        "adapter: null",
+    ] {
+        assert!(!expected.contains(name), "{expected}");
+    }
+    assert_neutral(&expected);
+    let parsed = schema::parse(&legacy).unwrap();
+    assert!(parsed.agent_profiles[0].sync_method);
+    assert_eq!(serde_yaml_ng::to_string(&parsed).unwrap(), expected);
+
+    let default = schema::parse(&current.replace(", sync_method: true", "")).unwrap();
+    assert!(!default.agent_profiles[0].sync_method);
+    let labelled = current.replace(
+        "{host: station",
+        "{host: station, label: Console, adapter: my-cli",
+    );
+    let plane = schema::parse(&labelled)
+        .unwrap()
+        .topology
+        .control_plane
+        .unwrap();
+    assert_eq!(plane.label.as_deref(), Some("Console"));
+    assert_eq!(plane.adapter.as_deref(), Some("my-cli"));
+    for invalid in [
+        "label: ' '",
+        "label: \"a\\tb\"",
+        "adapter: 'my cli'",
+        "adapter: ../cli",
+    ] {
+        let source = current.replace("{host: station", &format!("{{host: station, {invalid}"));
+        assert!(schema::parse(&source).is_err(), "admitted {invalid}");
+    }
+    let error = schema::parse(&current.replace("{host: station", "{host: absent")).unwrap_err();
+    assert!(error.to_string().contains("control_plane.host"));
+}
+
+#[test]
+fn starter_profiles_and_examples_use_generic_names() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut paths: Vec<_> = fs::read_dir(root.join("profiles"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    paths.push(root.join("examples/fleet-v2.example.yaml"));
+    paths.push(root.join("examples/components.lock.example.yaml"));
+    for path in paths {
+        let text = fs::read_to_string(&path).unwrap();
+        assert_neutral(&text);
+        for name in ["omnigent", "second-mate", "agent-kit", "herdr"] {
+            assert!(!text.contains(name), "{name} in {}", path.display());
+        }
+    }
+}
+
+#[test]
 fn old_and_new_fleet_names_round_trip_to_the_same_neutral_yaml() {
     let current = format!("{STATION}{ADAPTERS}");
     let legacy = current

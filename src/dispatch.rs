@@ -301,7 +301,7 @@ pub struct Receipt<'a, Admission> {
     pub harness: Option<schema::HarnessDefinition>,
 }
 
-/// Bind a harness to the quota-axi provider whose account can admit it.
+/// Bind a harness to the quota provider whose account can admit it.
 pub fn resolve_harness(
     fleet: &schema::Fleet,
     name: &str,

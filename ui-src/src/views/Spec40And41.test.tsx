@@ -150,7 +150,7 @@ describe("Spec 40 — Worker Lifecycle Enum, Fail-Closed Unknown & Project Tags"
     );
 
     expect(
-      screen.getByText(/8 workers · 1 working · 1 needs you · 1 unknown/),
+      screen.getByText("1 needs you · 2 need a look · 3 working · 2 idle"),
     ).toBeTruthy();
 
     // Waiting vs Needs you distinction and fail-closed Unknown pill tone.
@@ -166,15 +166,17 @@ describe("Spec 40 — Worker Lifecycle Enum, Fail-Closed Unknown & Project Tags"
     const unknownRow = screen.getByRole("row", { name: /Task unknown/ });
     const unknownPill = within(unknownRow).getByText("Unknown");
     expect(unknownPill.className).toContain("bad");
-    expect(unknownRow.querySelector(".status-dot.bad")).toBeTruthy();
+    expect(
+      unknownRow.querySelector(".worker-status .state-glyph.square-bad.bad"),
+    ).toBeTruthy();
 
     const filterGroup = screen.getByRole("group", {
-      name: "Filter workers by lifecycle",
+      name: "Filter workers",
     });
     await user.click(
       within(filterGroup).getByRole("button", { name: "Needs you · 1" }),
     );
-    expect(screen.getAllByRole("row")).toHaveLength(2); // header + 1 row
+    expect(document.querySelectorAll(".worker-row")).toHaveLength(1);
     expect(
       screen.getByRole("row", { name: /Task needs_captain/ }),
     ).toBeTruthy();
@@ -293,7 +295,7 @@ describe("Spec 40 — Worker Lifecycle Enum, Fail-Closed Unknown & Project Tags"
     );
     const needsCard = screen.getByRole("button", { name: /Needs you/ });
     expect(within(needsCard).getByText(/3 waiting/)).toBeTruthy();
-    expect(screen.getByText(/3 things need you/)).toBeTruthy();
+    expect(screen.getByText(/Needs you · 3/)).toBeTruthy();
   });
 });
 
@@ -363,17 +365,23 @@ describe("Spec 40 — Pending MCP Proposals Queue in Decisions & Method", () => 
     expect(screen.getByText("Pending MCP proposals")).toBeTruthy();
     expect(screen.getByText(/test-repair/)).toBeTruthy();
 
-    const approveBtns = screen.getAllByRole("button", { name: "Approve" });
-    const dismissBtns = screen.getAllByRole("button", { name: "Dismiss" });
-    expect(approveBtns).toHaveLength(2);
-    expect(dismissBtns).toHaveLength(2);
+    // P2-2: Approve and Dismiss are option rows; Approve is recommended and
+    // the single primary action runs the chosen option.
+    const approveRows = screen.getAllByRole("radio", { name: /^Approve/ });
+    const dismissRows = screen.getAllByRole("radio", { name: /^Dismiss/ });
+    expect(approveRows).toHaveLength(2);
+    expect(dismissRows).toHaveLength(2);
+    expect(approveRows[0].getAttribute("aria-checked")).toBe("true");
 
+    const approveBtns = screen.getAllByRole("button", { name: "Approve" });
+    expect(approveBtns).toHaveLength(2);
     await user.click(approveBtns[0]);
     expect(c.plan).toHaveBeenNthCalledWith(1, "mcp.proposal_decide", {
       proposal_id: decisionProposalId,
       approve: true,
     });
-    await user.click(dismissBtns[1]);
+    await user.click(dismissRows[1]);
+    await user.click(screen.getByRole("button", { name: "Dismiss" }));
     expect(c.plan).toHaveBeenNthCalledWith(2, "mcp.proposal_decide", {
       proposal_id: methodProposalId,
       approve: false,

@@ -344,7 +344,7 @@ fn project(home: Option<&Path>, root: Option<&Path>, source: Option<&Path>) -> V
                 .zip(native)
                 .and_then(|(method, harness)| method.body(harness).ok())
                 .or_else(|| source.and_then(|dir| read(&dir.join(template), INSTRUCTION_BYTES)));
-            let has_managed_markers = text.lines().any(|line| line.starts_with("<!-- agent-kit:"));
+            let has_managed_markers = text.lines().any(method_sync::is_managed_marker);
             let sync_status = match (installed.is_some(), source.as_deref()) {
                 (false, _) => "missing",
                 (true, None) => "local_only",
@@ -374,9 +374,10 @@ fn projection_matches(text: &str, harness: &str, expected: &str) -> bool {
     } else {
         &[harness]
     };
-    labels.iter().any(|label| {
-        let begin = format!("<!-- agent-kit:{label}-global:begin -->");
-        let end = format!("<!-- agent-kit:{label}-global:end -->");
+    let mut pairs = labels
+        .iter()
+        .flat_map(|label| method_sync::marker_pairs(&format!("{label}-global")));
+    pairs.any(|(begin, end)| {
         let mut lines = text.lines();
         if lines.clone().filter(|line| *line == begin).count() != 1
             || lines.clone().filter(|line| *line == end).count() != 1
@@ -918,6 +919,7 @@ fn skill_inventory(
     home: Option<&Path>,
     repository: Option<&Path>,
     extra_skill_roots: &[PathBuf],
+    workspace_roots: &[PathBuf],
     workspace_repos: &[(String, PathBuf)],
     triggers: &TriggerFile,
 ) -> BTreeMap<String, Skill> {
@@ -939,11 +941,11 @@ fn skill_inventory(
             trusted_roots.push(canon);
         }
     }
-    if let Some(home) = home
-        && let Some(canon) = canonical_trusted_root(&home.join("workspace"))
-    {
-        trusted_roots.push(canon);
-    }
+    trusted_roots.extend(
+        workspace_roots
+            .iter()
+            .filter_map(|root| canonical_trusted_root(root)),
+    );
 
     let mut seen_dirs = BTreeSet::new();
     let mut scan = |dir: PathBuf,
@@ -1302,9 +1304,10 @@ fn discover_method_at_options(
                 .collect()
         })
         .unwrap_or_default();
-    let workspace_repos = home
-        .map(|home| crate::projects::workspace_repo_roots(&home.join("workspace")))
+    let workspace_roots = home
+        .and_then(|home| crate::workspace_roots::resolve(home).ok())
         .unwrap_or_default();
+    let workspace_repos = crate::projects::repos_in(&workspace_roots);
     let source = root.as_ref().map(|root| root.join("global-instructions"));
     let source = source.as_deref();
     let source_outline = |file| {
@@ -1323,6 +1326,7 @@ fn discover_method_at_options(
         home,
         root.as_deref(),
         &extra_skill_roots,
+        &workspace_roots,
         &workspace_repos,
         &triggers,
     );
@@ -1378,6 +1382,8 @@ fn discover_method_at_options(
         }
     }
     let is_partial = !remote.hosts_missing.is_empty()
+        || !stale_hosts.is_empty()
+        || !incomplete_hosts.is_empty()
         || local_report.hit_cap
         || remote.any_truncated
         || merged_partial
@@ -1385,48 +1391,23 @@ fn discover_method_at_options(
     for skill in skills.values_mut() {
         skill.metrics.update_coverage_status(is_partial);
     }
-    let coverage_summary = if is_partial {
-        if !remote.hosts_missing.is_empty() {
-            format!(
-                "{}/{} hosts sampled (missing: {}); {} sessions scanned (partial)",
-                remote.hosts_sampled,
-                remote.hosts_total,
-                remote.hosts_missing.join(", "),
-                sessions_scanned
-            )
-        } else if !stale_hosts.is_empty() || !incomplete_hosts.is_empty() {
-            format!(
-                "{}/{} hosts sampled (stale: {:?}, truncated: {:?}); {} sessions scanned (partial)",
-                remote.hosts_sampled,
-                remote.hosts_total,
-                stale_hosts,
-                incomplete_hosts,
-                sessions_scanned
-            )
-        } else if telemetry_sources.is_empty() {
-            format!(
-                "{}/{} hosts sampled; 0 sessions scanned (no telemetry sources)",
-                remote.hosts_sampled, remote.hosts_total
-            )
-        } else {
-            format!(
-                "{}/{} hosts sampled; {} sessions scanned (capped sample, agy limit {})",
-                remote.hosts_sampled,
-                remote.hosts_total,
-                sessions_scanned,
-                telemetry::ANTIGRAVITY_SESSIONS
-            )
-        }
-    } else {
-        format!(
-            "{}/{} hosts sampled; {} sessions scanned (complete)",
-            remote.hosts_sampled, remote.hosts_total, sessions_scanned
-        )
-    };
+    let coverage_summary = telemetry::format_coverage_summary(
+        remote.hosts_sampled,
+        remote.hosts_total,
+        &remote.hosts_missing,
+        &stale_hosts,
+        &incomplete_hosts,
+        sessions_scanned,
+        is_partial,
+        telemetry_sources.is_empty(),
+    );
     let telemetry_coverage = telemetry::TelemetryCoverage {
         hosts_sampled: remote.hosts_sampled,
         hosts_total: remote.hosts_total,
         hosts_missing: remote.hosts_missing,
+        stale_hosts,
+        incomplete_hosts,
+        window_days,
         sessions_scanned,
         antigravity_limit: telemetry::ANTIGRAVITY_SESSIONS,
         is_partial,

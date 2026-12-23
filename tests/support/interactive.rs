@@ -59,8 +59,9 @@ esac
         );
         command
             .current_dir(&self.root)
+            // Inherited variables such as Cargo's CARGO_HOME relocate caches to the host.
+            .env_clear()
             .env("HOME", &self.root)
-            .env_remove("XDG_CONFIG_HOME")
             .env("KEEL_TEST_HOME", &self.root)
             .env("PATH", path);
         command

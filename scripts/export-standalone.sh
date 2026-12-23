@@ -21,6 +21,16 @@ while (( $# )); do
 done
 [[ -n $output ]] || usage
 
+# Optional private terms, one per line. The Cargo scan reads the same variable.
+# Check the real path here because later steps scan a copy of this tree.
+if [[ -n ${KEEL_PRIVATE_DENYLIST:-} ]]; then
+    KEEL_PRIVATE_DENYLIST=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$KEEL_PRIVATE_DENYLIST")
+    export KEEL_PRIVATE_DENYLIST
+    if [[ ! -f $KEEL_PRIVATE_DENYLIST || $KEEL_PRIVATE_DENYLIST == "$root/"* ]]; then
+        printf 'KEEL_PRIVATE_DENYLIST must name a file outside the Keel source tree.\n' >&2
+        exit 2
+    fi
+fi
 # Build beside the destination so a failed check cannot leave a partial export.
 parent=$(cd -- "$(dirname -- "$output")" && pwd -P)
 output="$parent/$(basename -- "$output")"

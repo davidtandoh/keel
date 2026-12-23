@@ -1,4 +1,5 @@
-import { expect, test, type Locator, type Page } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
+import { locatorContrast as contrast } from "./fixtures/contrast";
 import { floorEvidence, serveFloor } from "./fixtures/floor";
 
 const open = async (page: Page, theme = "dark", evidence = floorEvidence()) => {
@@ -12,35 +13,6 @@ const open = async (page: Page, theme = "dark", evidence = floorEvidence()) => {
   await expect(floor.getByRole("button", { name: /^station/ })).toBeVisible();
   return floor;
 };
-
-/** The WCAG contrast of an element's colour against its first solid backdrop. */
-const contrast = (locator: Locator, property: "color" | "stroke" = "color") =>
-  locator.evaluate((node, property) => {
-    const context = document.createElement("canvas").getContext("2d")!;
-    const rgba = (color: string) => {
-      context.clearRect(0, 0, 1, 1);
-      context.fillStyle = color;
-      context.fillRect(0, 0, 1, 1);
-      return context.getImageData(0, 0, 1, 1).data;
-    };
-    const light = (color: string) => {
-      const [r, g, b] = [...rgba(color)].map((channel) => {
-        const value = channel / 255;
-        return value <= 0.04045
-          ? value / 12.92
-          : ((value + 0.055) / 1.055) ** 2.4;
-      });
-      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    };
-    let back: Element | null = node;
-    while (back && rgba(getComputedStyle(back).backgroundColor)[3] < 255)
-      back = back.parentElement;
-    const pair = [
-      light(getComputedStyle(node)[property]),
-      light(getComputedStyle(back ?? document.body).backgroundColor),
-    ].sort((a, b) => b - a);
-    return (pair[0] + 0.05) / (pair[1] + 0.05);
-  }, property);
 
 test("the flat map is the default and names each machine's state", async ({
   page,
@@ -182,8 +154,9 @@ test("a single machine offers buttons and tucks commands away", async ({
   page,
 }) => {
   const floor = await open(page, "dark", floorEvidence(true));
+  // The machine reads healthy, but the fleet headline wins: quota is low.
   await expect(floor.getByRole("heading", { level: 2 })).toHaveText(
-    "This machine is healthy",
+    "Codex quota is low",
   );
   await floor.getByRole("button", { name: "Add a machine" }).click();
   const drawer = page.locator("#drawer");

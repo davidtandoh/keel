@@ -1,27 +1,10 @@
-/* Workers. Pipeline, activity strip and live table. */
+/* Workers. Live list and detail pane. */
 .view-workers {
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
   align-content: start;
 }
-.view-workers:has(.pipeline-sheet),
-.view-workers:has(.tl-strip) {
-  grid-template-rows: auto minmax(0, 1fr);
-}
-.view-workers:has(.pipeline-sheet):has(.tl-strip) {
-  grid-template-rows: auto auto minmax(0, 1fr);
-}
-.view-workers .tl-strip {
-  max-height: clamp(8.5rem, 26vh, 14rem);
-  overflow: hidden;
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
-}
-.view-workers .tl-lanes {
-  overflow-y: auto;
-  min-height: 0;
-}
-.view-workers > .sheet:not(.pipeline-sheet) {
+.view-workers > .worker-list {
   display: flex;
   flex-direction: column;
   align-self: start;
@@ -30,19 +13,20 @@
 }
 .view-workers .sheet-head {
   flex: none;
-  padding: 10px 12px;
+  padding: 12px 16px;
 }
 .view-workers .sheet-head :is(button, .pill),
 .worker-table :is(th, button, .pill) {
-  font: 500 12px/16px var(--sans);
+  font: 500 var(--text-xs)/16px var(--sans);
 }
 .worker-table {
   width: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
-  font: 400 13px/18px var(--sans);
+  font: 400 var(--text-sm)/18px var(--sans);
 }
 .worker-table :is(th, td) {
-  padding: 10px 12px;
+  padding: 12px 16px;
   text-align: start;
   vertical-align: middle;
 }
@@ -51,41 +35,149 @@
   top: 0;
   background: var(--card);
   color: var(--ink-muted);
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .worker-table td {
   border-top: 1px solid var(--hair);
 }
-.worker-table :is(td:nth-child(2), td:nth-child(3)) {
-  min-width: 10rem;
-  overflow-wrap: anywhere;
+.worker-table :is(th, td).group-tinted {
+  background-color: color-mix(
+    in oklch,
+    var(--group, transparent) var(--group-tint),
+    var(--card)
+  );
 }
-.worker-table :is(th, td):is(:first-child, :nth-child(4), :last-child) {
-  width: 1%;
+.worker-heading,
+.worker-identity,
+.worker-host,
+.worker-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+/* One row, two lines. The state glyph leads the task title; the state word
+   sits quietly at the far end of the title line, the machine under it. */
+.worker-heading {
+  gap: 10px;
+  min-height: 20px;
+}
+.worker-status {
+  display: contents;
+}
+.worker-status > span:not(.glyph-slot),
+.worker-age {
+  flex: none;
+  white-space: nowrap;
+  font-size: var(--text-xs);
+}
+.worker-status > span:not(.glyph-slot) {
+  order: 9;
+  margin-inline-start: auto;
+  padding-inline-start: 8px;
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+.worker-summary {
+  color: var(--ink);
+  font: 600 var(--text-md) / 20px var(--sans);
+  letter-spacing: -0.005em;
+}
+.worker-summary,
+.worker-context,
+.worker-host-name,
+.worker-identity > span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.worker-meta,
+.worker-context {
+  color: var(--ink-soft);
+  font: 400 var(--text-xs)/18px var(--sans);
+}
+.worker-context {
+  font-size: var(--text-sm);
+}
+.worker-meta {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  margin-top: 4px;
+  padding-inline-start: 24px;
+}
+.worker-host,
+.worker-host .conn-cue {
+  color: var(--ink-muted);
+  font-weight: 400;
+}
+/* Room for one line: identity on the left, machine and age at the far end. */
+@media (width >= 900px) {
+  .worker-meta {
+    display: flex;
+    gap: 16px;
+  }
+  .worker-identity {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+  .worker-host {
+    flex: 0 1 auto;
+    min-width: 0;
+    margin-inline-start: auto;
+  }
+}
+.worker-identity {
+  gap: 4px;
   white-space: nowrap;
 }
-.worker-table .tags {
-  flex-wrap: nowrap;
+.worker-host-name {
+  color: var(--ink-soft);
+  font-weight: 500;
 }
-.worker-table .worker-agent {
-  padding: 0;
-  border: 0;
-  font: 500 13px/18px var(--sans);
+.worker-question {
+  padding-inline-start: 24px;
+  margin-top: 6px;
   overflow-wrap: anywhere;
+  color: var(--ink);
 }
-.worker-agent span:last-child {
-  color: var(--ink-muted);
-  font: 400 12px/16px var(--sans);
+/* Attention lanes sort by state, so rows stay on the plain card surface;
+   the machine wash belongs to the machine grouping. */
+.worker-table:not(.is-grouped) td.group-tinted {
+  background-color: transparent;
 }
-.worker-table .worker-agent:hover {
-  background: none;
-  color: var(--accent);
-}
-.worker-table .worker-agent:focus-visible {
-  outline-offset: 3px;
-}
-.worker-table tbody tr:hover {
+.worker-table .worker-row:hover > td {
   background: var(--raised);
+}
+.worker-table .worker-row.watching > td {
+  background: var(--accent-tint);
+}
+.worker-table .worker-row:focus-visible > td {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+@media (width < 720px) {
+  .worker-meta {
+    display: flex;
+    gap: 6px;
+    padding: 0;
+  }
+  .worker-host {
+    min-width: 0;
+  }
+  .worker-context,
+  .worker-identity > span,
+  .worker-heading .glass-link {
+    display: none;
+  }
+  /* Keep the remote mark and its accessible description on the compact line. */
+  .worker-row .conn-cue {
+    flex: 0 0 12px;
+    overflow: hidden;
+  }
+  .worker-question {
+    padding: 0;
+  }
 }
 
 /* Empty roster: sample agent cards, one sentence and one action. */
@@ -108,7 +200,7 @@
   fill: var(--status-good);
 }
 .agent-cards .warn .agent-dot {
-  fill: var(--status-warn);
+  fill: var(--status-warn-mark);
 }
 .agent-name {
   fill: color-mix(in srgb, var(--ink) 45%, var(--card));
@@ -128,39 +220,23 @@
   margin-inline: auto;
 }
 
-/* Start a worker form, shown in the inspector drawer. */
-.start-worker {
-  display: grid;
-  gap: 14px;
-}
-.start-worker label {
-  display: grid;
-}
-.start-worker .start-label {
-  display: block;
-  margin-bottom: 5px;
-  color: var(--ink-soft);
-  font: 500 12px/16px var(--sans);
-}
-.start-worker :is(input, textarea) {
-  width: 100%;
-  min-height: 2.2rem;
-  padding: 0.4rem 0.6rem;
-  border: 1px solid var(--rule);
-  background: var(--card);
-  font: 400 13px/18px var(--sans);
-}
-.start-worker textarea {
-  resize: vertical;
-}
-
 /* Milestones: one row each, with the current stage highlighted. */
 .pipeline-sheet {
   grid-template-rows: auto auto;
 }
-.pipeline-none {
-  color: var(--ink-muted);
-  font: 400 13px/18px var(--sans);
+.worker-milestones[open] {
+  order: 1;
+  flex-basis: 100%;
+  min-width: 0;
+}
+.worker-milestones > summary,
+.dock-more > summary {
+  cursor: pointer;
+  list-style: none;
+  width: 2rem;
+  line-height: 1.75rem;
+  text-align: center;
+  color: var(--ink);
 }
 .ms-scroll {
   max-height: 30vh;
@@ -193,11 +269,13 @@
 .ms-track > .is-done {
   background: color-mix(in srgb, var(--ink) 38%, var(--card));
 }
+/* In progress reads as accent, like a Working worker: green is reserved
+   for healthy or succeeded. */
 .ms-track.good > .is-current {
-  background: var(--status-good);
+  background: var(--accent);
 }
 .ms-track.warn > .is-current {
-  background: var(--status-warn);
+  background: var(--status-warn-mark);
 }
 .ms-stages button,
 .ms-name {
@@ -212,17 +290,17 @@
 }
 .ms-stages button {
   color: var(--ink-muted);
-  font: 500 12px/16px var(--sans);
+  font: 500 var(--text-xs)/16px var(--sans);
 }
 .ms-name {
-  font: 500 13px/18px var(--sans);
+  font: 500 var(--text-sm)/18px var(--sans);
 }
 .ms-state {
   color: var(--ink-muted);
-  font: 500 12px/16px var(--sans);
+  font: 500 var(--text-xs)/16px var(--sans);
 }
 .ms-state.good {
-  color: var(--status-good);
+  color: var(--ink);
 }
 .ms-state.warn {
   color: var(--status-warn);
@@ -232,35 +310,788 @@
 .worker-table .worker-row {
   cursor: pointer;
 }
-.worker-table .worker-row:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
+.machine-group-head > th,
+.lane-head > th {
+  padding: 7px 16px;
+  border-top: 1px solid var(--hair);
+  text-align: start;
+  font: 500 var(--text-xs) / 18px var(--sans);
+  color: var(--ink-soft);
 }
-.worker-table .worker-row.watching {
-  background: var(--accent-tint);
+.lane-head > th {
+  background: color-mix(in srgb, var(--ink) 3.5%, var(--card));
 }
-.worker-status {
+.machine-group-head > th > *,
+.lane-head > th > * {
+  margin-inline-end: 10px;
+  vertical-align: middle;
+}
+.machine-group-toggle {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  padding: 2px 6px;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font: 600 var(--text-sm) / 18px var(--sans);
 }
-.status-dot {
+.machine-chevron {
+  display: inline-block;
+  width: 12px;
+  font-size: var(--text-md);
+  transition: transform 180ms var(--ease-out);
+  transform: rotate(90deg);
+}
+.machine-group-toggle[aria-expanded="false"] .machine-chevron {
+  transform: none;
+}
+.machine-group-needs {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ink);
+}
+.machine-group-needs.warn {
+  color: var(--status-warn);
+  font-weight: 600;
+}
+.machine-group-needs.is-zero {
+  color: var(--ink-soft);
+}
+.machine-group-scan {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ink);
+}
+/* Attention lanes (W1): flat headers, no row motion when a worker moves. */
+.lane-name {
+  color: var(--ink);
+  font: 600 var(--text-xs) / 18px var(--sans);
+}
+.lane-head .lane-name {
+  margin-inline-end: 4px;
+}
+.lane-count {
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+.scan-row > td {
+  font-size: var(--text-xs);
+  color: var(--ink);
+}
+.scan-row .worker-host-name {
+  font-weight: 500;
+}
+.view-workers .empty > button {
+  margin-inline-start: 10px;
+}
+.machine-group.is-closing .worker-row {
+  animation: keel-group-out 180ms var(--ease-out) forwards;
+}
+@keyframes keel-group-out {
+  to {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .machine-group .worker-row,
+  .machine-chevron {
+    animation: none !important;
+    transition: none;
+  }
+}
+.worker-filters {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+  flex-wrap: wrap;
+}
+.worker-filters .chips {
+  flex-wrap: nowrap;
+}
+.worker-filters :is(button, select, label) {
+  font: 500 var(--text-xs)/16px var(--sans);
+}
+.worker-filters select {
+  max-width: 9rem;
+  border-color: var(--rule);
+  text-overflow: ellipsis;
+}
+.worker-shortcuts.modal,
+.modal.take-control {
+  box-shadow: none;
+}
+/* The Needs you filter is a neutral chip led by one amber dot. */
+.worker-filters .chips button.is-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink);
+  font-weight: 600;
+}
+.worker-filters .chips button.is-warn::before {
   flex: none;
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
-  background: var(--ink-muted);
+  background: var(--status-warn-mark);
+  content: "";
 }
-.status-dot.good {
-  background: var(--status-good);
+.worker-row .worker-status > span.warn {
+  color: var(--status-warn);
+  font-weight: 600;
 }
-.status-dot.warn {
-  background: var(--status-warn);
+.worker-observed {
+  font-variant-numeric: tabular-nums;
 }
-.status-dot.bad {
+.start-worker-trigger {
+  margin-inline-start: auto;
+  flex: none;
+}
+/* Banners stay on a neutral band; one dot carries the tone. */
+.worker-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-top: 1px solid var(--hair);
+  background: var(--raised);
+  color: var(--ink-soft);
+  font: 500 var(--text-xs)/18px var(--sans);
+}
+.worker-banner > :last-child:not(:first-child) {
+  margin-inline-start: auto;
+}
+.worker-banner::before {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--status-warn-mark);
+  content: "";
+}
+.worker-banner.is-bad {
+  color: var(--status-bad);
+}
+.worker-banner.is-bad::before {
   background: var(--status-bad);
 }
-.worker-table button.watching {
-  border-color: var(--accent);
-  color: var(--accent);
+.roster-status,
+.roster-error {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  padding: 18px 16px;
+}
+.roster-error h3 {
+  margin: 0;
+  font: 600 var(--text-sm)/20px var(--sans);
+  color: var(--status-bad);
+}
+.empty-host-unavailable {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+}
+.empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: center;
+}
+.activity-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-field);
+  font: 400 var(--text-xs)/18px var(--sans);
+}
+.worker-recent-runs {
+  flex: none;
+  padding: 6px 12px 10px;
+  border-top: 1px solid var(--hair);
+  font: 400 var(--text-xs)/18px var(--sans);
+}
+.worker-recent-runs > summary {
+  cursor: pointer;
+  color: var(--ink-soft);
+  font-weight: 500;
+}
+.worker-recent-runs ul {
+  display: grid;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.worker-recent-runs li button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 4px 2px;
+  border: 0;
+  border-bottom: 1px solid var(--hair);
+  border-radius: 0;
+  background: none;
+  text-align: start;
+}
+.conn-cue.is-offline {
+  color: var(--status-bad);
+  font-weight: 500;
+}
+.worker-filters .chips-glide {
+  transition: none;
+}
+.worker-filters :focus-visible,
+.worker-shortcuts :focus-visible,
+.worker-detail:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* Recent runs under an empty roster: real job records only. */
+.recent-runs {
+  display: grid;
+  gap: 6px;
+  width: min(100%, 26rem);
+  margin-top: 20px;
+  text-align: start;
+}
+.recent-runs h4 {
+  color: var(--ink-muted);
+  font: 500 var(--text-xs)/16px var(--sans);
+}
+.recent-runs ul {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--hair);
+  list-style: none;
+}
+.recent-runs button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 2rem;
+  padding: 4px 2px;
+  border: 0;
+  border-bottom: 1px solid var(--hair);
+  border-radius: 0;
+  background: none;
+  font: 400 var(--text-sm)/18px var(--sans);
+  text-align: start;
+}
+.recent-runs button .hint {
+  margin-inline-start: auto;
+}
+
+/* Worker Dock: the pinned worker's decision and the nudge receipt. */
+.dock-decision {
+  padding: 12px 0 0;
+}
+.dock-decision .decision-card {
+  padding: 14px 16px;
+}
+.dock-decision-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-control);
+}
+.nudge-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+}
+.nudge-box input {
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+.pane-title .conn-cue {
+  margin-inline-start: 8px;
+}
+
+/* Worker detail (W3): beside a full-height list at 1100 px and wider, a
+   full-width view with "‹ Workers" below that. Flat: hairlines, no shadow,
+   no hover lift, no motion. */
+.view-workers.has-detail {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.view-workers.has-detail > .worker-list {
+  align-self: stretch;
+  height: 100%;
+}
+/* Beside a detail the list keeps ten or more rows in view: identity and
+   machine share one line and rows sit closer together. */
+.view-workers.has-detail .worker-table td {
+  padding-block: 6px;
+}
+.view-workers.has-detail .worker-table th {
+  padding-block: 6px;
+}
+.view-workers.has-detail .worker-meta {
+  display: flex;
+  gap: 12px;
+  margin-top: 2px;
+}
+.view-workers.has-detail .worker-identity {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.view-workers.has-detail .worker-host {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-inline-start: auto;
+}
+.view-workers.has-detail .worker-context {
+  display: none;
+}
+.view-workers.has-detail .sheet-head {
+  padding-block: 8px;
+}
+.worker-detail {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-panel);
+  background: var(--card);
+}
+@media (min-width: 1100px) {
+  .view-workers.has-detail {
+    grid-template-columns: minmax(20rem, 1fr) minmax(26rem, 1.2fr);
+  }
+  .worker-detail .detail-back {
+    display: none;
+  }
+}
+@media (max-width: 1099.98px) {
+  .view-workers.has-detail {
+    grid-template-rows: minmax(0, 1fr);
+  }
+  .view-workers.has-detail > .worker-filters,
+  .view-workers.has-detail > .worker-list {
+    display: none;
+  }
+  .worker-detail .detail-close {
+    display: none;
+  }
+}
+.detail-back {
+  align-self: flex-start;
+  margin: 8px 12px 0;
+}
+/* Selection is a neutral raised row; `aria-selected` carries the state. */
+.worker-table .worker-row.is-selected > td {
+  background: color-mix(in srgb, var(--ink) 7%, var(--card));
+}
+.worker-pane.is-detail {
+  padding: 14px 16px;
+  overflow: visible;
+  outline: 0;
+}
+
+/* The identity header both pane layouts share. */
+.pane-title.pane-identity {
+  display: grid;
+  gap: 6px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--hair);
+}
+.pane-headline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.pane-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font: 600 var(--text-sm) / 20px var(--sans);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.is-detail .pane-summary {
+  font-size: var(--text-lg);
+  letter-spacing: -0.01em;
+}
+.pane-headline .tags {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 6px;
+}
+.pane-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin: 0;
+  color: var(--ink-soft);
+  font: 400 var(--text-xs) / 18px var(--sans);
+}
+.pane-meta > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.pane-host {
+  color: var(--ink);
+}
+.pinned-switcher {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.pinned-label {
+  color: var(--ink-soft);
+  font: 500 var(--text-xs) / 16px var(--sans);
+}
+/* The current worker reads by weight and underline, not colour alone. */
+.pinned-chip[aria-current="true"] {
+  border-color: var(--select-edge);
+  font-weight: 650;
+  text-decoration: underline;
+}
+
+/* The last nudge receipt sits on its own line under the controls. */
+.receipt-line {
+  padding: 2px 10px;
+}
+/* Nothing to say yet: keep the live region mounted but take no space. */
+.receipt-line:is(.is-idle, .is-sending) {
+  height: 0;
+  padding-block: 0;
+  overflow: hidden;
+}
+.delivery-receipt.is-unknown {
+  color: var(--status-warn);
+}
+
+/* Status on the left, actions grouped on the right. */
+.worker-pane .ctrl-bar {
+  justify-content: flex-start;
+}
+.worker-pane .ctrl-status {
+  margin-inline-end: auto;
+}
+
+/* Detail tabs: Activity · Diffs · Terminal. */
+.pane-tabs [role="tablist"] {
+  display: flex;
+  gap: 2px;
+  margin: 12px 0 8px;
+}
+.pane-tabs [role="tab"] {
+  border-color: transparent;
+  background: none;
+  color: var(--ink-muted);
+}
+.pane-tabs [role="tab"]:is([data-state="active"], [aria-selected="true"]) {
+  background: var(--accent-tint);
+  color: var(--ink);
+}
+
+/* A run of work between two conversation cards, folded to one line. */
+.event-run {
+  border: 1px solid var(--hair);
+  border-radius: var(--r-control);
+  background: var(--paper-2);
+  font-size: var(--text-xs);
+}
+.event-run > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0.3rem 0.55rem;
+  color: var(--ink-soft);
+  list-style: none;
+  cursor: pointer;
+}
+.event-run > summary::-webkit-details-marker {
+  display: none;
+}
+.run-chevron {
+  display: inline-block;
+  width: 0.7em;
+}
+.event-run[open] > summary .run-chevron {
+  transform: rotate(90deg);
+}
+.run-error {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--status-bad);
+  font-weight: 600;
+}
+.event-run > .event {
+  margin: 0 0.4rem 0.4rem;
+}
+
+/* Details ▸ identifiers, lease wording and terminal attach (W-D4). */
+.pane-details {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hair);
+  font-size: var(--text-xs);
+}
+.pane-details summary {
+  cursor: pointer;
+  font: 500 var(--text-xs) / 22px var(--sans);
+}
+.pane-attach {
+  margin-top: 4px;
+  padding-inline-start: 12px;
+}
+
+/* Worker launch picker (P3-1): two flat panes in one modal. Native radios
+   keep arrow-key and Tab navigation; disabled rows say why in plain words. */
+.launch-picker {
+  width: min(56rem, 95vw);
+  max-height: 86vh;
+  top: 7vh;
+}
+.lp-panes {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(16rem, 22rem);
+  gap: 16px;
+  align-items: start;
+}
+.lp-pane {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+.lp-right {
+  padding-inline-start: 16px;
+  border-inline-start: 1px solid var(--rule);
+}
+.lp-group {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.launch-picker .start-label,
+.lp-group legend {
+  display: block;
+  margin-bottom: 4px;
+  padding: 0;
+  color: var(--ink-soft);
+  font: 600 var(--text-xs) / 16px var(--sans);
+}
+.lp-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 10px;
+}
+.lp-row > .lp-choice {
+  flex: 1 1 18rem;
+}
+.lp-choice {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 2px 8px;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-control);
+  background: var(--card);
+  color: var(--ink);
+  font: 500 var(--text-sm) / 18px var(--sans);
+  cursor: pointer;
+  transition:
+    border-color var(--duration-hover) var(--ease-hover),
+    background-color var(--duration-hover) var(--ease-hover);
+}
+.lp-choice:hover:not(.is-disabled) {
+  background: var(--raised);
+}
+.lp-choice.is-checked {
+  border-color: var(--select-edge);
+  background: var(--accent-tint);
+}
+.lp-choice.is-disabled {
+  cursor: not-allowed;
+  color: var(--ink-soft);
+  background: var(--paper);
+}
+.lp-choice-label {
+  display: contents;
+}
+.lp-choice input {
+  margin: 0;
+  accent-color: var(--ink);
+}
+.lp-choice:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.lp-choice-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.lp-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.lp-tags {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.lp-tag {
+  padding: 0 6px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-pill, 999px);
+  background: var(--paper);
+  color: var(--ink-soft);
+  font: 500 var(--text-xs) / 16px var(--sans);
+}
+.lp-tag-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 4px 0 6px 24px;
+  padding: 8px 10px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-sm, 6px);
+  background: var(--paper);
+}
+.lp-tag-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: 500 var(--text-xs) / 16px var(--sans);
+  color: var(--ink);
+  cursor: pointer;
+}
+.lp-preview {
+  margin: 4px 0 0 24px;
+  overflow-wrap: anywhere;
+}
+.lp-clone-path {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.lp-meta,
+.lp-reason {
+  color: var(--ink-soft);
+  font: 400 var(--text-xs) / 16px var(--sans);
+  overflow-wrap: anywhere;
+}
+.lp-reason {
+  grid-column: 2;
+}
+.lp-scroll {
+  display: grid;
+  gap: 4px;
+  max-height: 12.5rem;
+  overflow: auto;
+}
+.lp-live {
+  font: 500 var(--text-xs) / 16px var(--sans);
+}
+.lp-folder,
+.lp-folder label,
+.lp-task,
+.lp-model label {
+  display: grid;
+  gap: 4px;
+}
+.launch-picker :is(textarea, select, .lp-folder input) {
+  width: 100%;
+  min-height: 2.2rem;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--control-edge);
+  border-radius: var(--r-control);
+  background: var(--card);
+  color: var(--ink);
+  font: 400 var(--text-sm) / 18px var(--sans);
+}
+.lp-model {
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  gap: 10px;
+}
+.lp-summary {
+  display: grid;
+  gap: 6px;
+  padding: var(--card-pad);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-panel);
+  background: var(--paper);
+}
+.lp-summary h3 {
+  margin: 0;
+  font: 600 var(--text-sm) / 18px var(--sans);
+}
+.lp-summary dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 0;
+  font: 400 var(--text-sm) / 18px var(--sans);
+}
+.lp-summary dt {
+  color: var(--ink-soft);
+}
+.lp-summary dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.lp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px;
+}
+@media (max-width: 760px) {
+  .lp-panes {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .lp-right {
+    padding-inline-start: 0;
+    border-inline-start: 0;
+    border-top: 1px solid var(--rule);
+    padding-top: 14px;
+  }
+}
+.launch-plan {
+  display: grid;
+  gap: 6px;
+}
+.launch-plan p {
+  margin: 0;
+  font: 500 var(--text-sm) / 20px var(--sans);
 }

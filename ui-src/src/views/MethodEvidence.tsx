@@ -2,10 +2,24 @@ import { useState } from "react";
 import { BrandMark } from "../components/BrandMark";
 import { ChipGroup } from "../components/ChipGroup";
 import { DomainIcon } from "../components/icons";
-import { Command, InfoTip, Pill, Tags, Values } from "../components/kit";
+import {
+  Banner,
+  Command,
+  InfoTip,
+  Pill,
+  Tags,
+  Values,
+} from "../components/kit";
 import { RunAction } from "../components/RunAction";
-import { pendingMcpProposals, type Api } from "../console/model";
-import { useConsole, type Console } from "../console/store";
+import { actionGateState, advertisedActions } from "../console/actions";
+import {
+  isMultiHostFleet,
+  pendingMcpProposals,
+  provenanceBadge,
+  type Api,
+  type ResourceState,
+} from "../console/model";
+import { useConsole, useOptionalConsole, type Console } from "../console/store";
 import { MIB, plural, words } from "../format";
 import type { Row } from "../model";
 import { harnessName } from "../vocab";
@@ -53,6 +67,8 @@ function ArmComparisonSvg({ exp }: { exp: Api }) {
   const b = exp.arm_b ?? {};
   const hasRateA = typeof a.rate === "number";
   const hasRateB = typeof b.rate === "number";
+  // Arm rates follow the 0–1 fraction contract (`experiment_runner.rs`,
+  // `ui.rs`, `demo_seed.rs`), so they are always multiplied by 100.
   const rateA = hasRateA ? Math.max(0, Math.min(1, a.rate)) : 0;
   const rateB = hasRateB ? Math.max(0, Math.min(1, b.rate)) : 0;
   const pctA = Math.round(rateA * 100);
@@ -128,6 +144,8 @@ function RateDelta({ exp }: { exp: Api }) {
         ? exp.arm_b.rate - exp.arm_a.rate
         : null;
   if (delta == null) return null;
+  // `pass_rate_delta` and arm rates follow the 0–1 fraction contract
+  // (`experiment_runner.rs`, `ui.rs`, `demo_seed.rs`), so multiply by 100.
   const points = Math.round(delta * 100);
   return (
     <span className="exp-delta">
@@ -235,8 +253,30 @@ const ComparisonSketch = () => (
 const DEFAULT_CASE_PATH = "docs/experiment-case.json";
 const DEFAULT_SUITE_PATH = "examples/benchmarks/suite.json";
 
-export function ExperimentsSheet({ evidence }: { evidence: Api | null }) {
+export function ExperimentsSheet({
+  evidence,
+  actionCatalog,
+  multiHost,
+}: {
+  evidence: Api | null;
+  actionCatalog?: Set<string> | null;
+  multiHost?: boolean;
+}) {
   const c = useConsole();
+  const isDemo = c.e.shell?.meta?.demo === true;
+  const interactive = c.e.session?.interactive !== false;
+  const catalog =
+    actionCatalog !== undefined
+      ? actionCatalog
+      : advertisedActions(c.e.actions);
+  const runGate = actionGateState(interactive, catalog, "experiment.run");
+  const proposeGate = actionGateState(
+    interactive,
+    catalog,
+    "experiment.propose",
+  );
+  const showLocalScope = multiHost ?? isMultiHostFleet(c.e.shell);
+  const sheetProvenance = provenanceBadge(evidence?.provenance, isDemo);
   const experiments: Api[] = Array.isArray(evidence?.experiments)
     ? evidence.experiments
     : [];
@@ -261,7 +301,16 @@ export function ExperimentsSheet({ evidence }: { evidence: Api | null }) {
           <DomainIcon name="experiment" size={16} className="inline-icon" />
           Experiments
         </h2>
-        <p className="hint mono">
+        {showLocalScope && (
+          <Pill
+            quiet
+            title="Reads experiment receipts from the Studio host only"
+          >
+            Local host
+          </Pill>
+        )}
+        {sheetProvenance && <Pill quiet>{sheetProvenance.label}</Pill>}
+        <p className="hint">
           {experiments.length
             ? `${plural(experiments.length, "paired receipt")} · Arm A vs Arm B`
             : "No results yet"}
@@ -302,7 +351,8 @@ export function ExperimentsSheet({ evidence }: { evidence: Api | null }) {
         <button
           type="button"
           className="primary"
-          disabled={!runPath.trim()}
+          disabled={!runPath.trim() || !runGate.allowed}
+          title={runGate.reason}
           onClick={() =>
             c.plan("experiment.run", {
               kind: runKind,
@@ -320,9 +370,7 @@ export function ExperimentsSheet({ evidence }: { evidence: Api | null }) {
             ? exp.regressions
             : [];
           const cases: Api[] = Array.isArray(exp.cases) ? exp.cases : [];
-          const provenance = exp.provenance
-            ? words(String(exp.provenance))
-            : null;
+          const provenance = provenanceBadge(exp.provenance, isDemo);
           const nValue = exp.sample_n ?? exp.arm_a?.planned ?? null;
           const pilotBadge = [
             exp.pilot_label,
@@ -363,27 +411,13 @@ export function ExperimentsSheet({ evidence }: { evidence: Api | null }) {
                   </span>
                 </div>
                 <Tags>
-                  {pilotBadge && <Pill>{pilotBadge}</Pill>}
-                  {provenance && (
-                    <Pill
-                      tone={
-                        exp.provenance === "synthetic"
-                          ? "warn"
-                          : exp.provenance === "operator_supplied"
-                            ? "good"
-                            : ""
-                      }
-                    >
-                      {provenance}
-                    </Pill>
-                  )}
+                  {pilotBadge && <Pill quiet>{pilotBadge}</Pill>}
+                  {provenance && <Pill quiet>{provenance.label}</Pill>}
                   {exp.comparison && (
-                    <Pill>{words(String(exp.comparison))}</Pill>
+                    <Pill quiet>{words(String(exp.comparison))}</Pill>
                   )}
                   {l0Saved != null && (
-                    <Pill tone={l0Saved > 0 ? "good" : ""}>
-                      L0 saved: {l0Saved} lines
-                    </Pill>
+                    <Pill quiet>L0 saved: {l0Saved} lines</Pill>
                   )}
                 </Tags>
               </div>
@@ -423,7 +457,7 @@ export function ExperimentsSheet({ evidence }: { evidence: Api | null }) {
                   {cases.slice(0, 6).map((row) => {
                     const reg = regressions.includes(row.id);
                     return (
-                      <Pill key={row.id} tone={reg ? "bad" : ""}>
+                      <Pill key={row.id} quiet={!reg} tone={reg ? "bad" : ""}>
                         {row.id}: {row.arm_a_accepted}/{row.arm_a_planned} →{" "}
                         {row.arm_b_accepted}/{row.arm_b_planned}
                       </Pill>
@@ -436,6 +470,8 @@ export function ExperimentsSheet({ evidence }: { evidence: Api | null }) {
                   <Tags>
                     <button
                       type="button"
+                      disabled={!proposeGate.allowed}
+                      title={proposeGate.reason}
                       onClick={() =>
                         c.plan("experiment.propose", {
                           decision: "retire",
@@ -451,6 +487,8 @@ export function ExperimentsSheet({ evidence }: { evidence: Api | null }) {
                     </button>
                     <button
                       type="button"
+                      disabled={!proposeGate.allowed}
+                      title={proposeGate.reason}
                       onClick={() =>
                         c.plan("experiment.propose", {
                           decision: "keep",
@@ -519,12 +557,44 @@ interface UnifiedProposalItem {
 export function ProposalsHousekeepSheet({
   evidence,
   housekeep,
+  actionCatalog,
+  multiHost,
 }: {
   evidence: Api | null;
   housekeep: Api | null;
+  actionCatalog?: Set<string> | null;
+  multiHost?: boolean;
 }) {
   const c = useConsole();
   const [filter, setFilter] = useState<string>("all");
+  const isDemo = c.e.shell?.meta?.demo === true;
+  const interactive = c.e.session?.interactive !== false;
+  const catalog =
+    actionCatalog !== undefined
+      ? actionCatalog
+      : advertisedActions(c.e.actions);
+  const decideGate = actionGateState(
+    interactive,
+    catalog,
+    "mcp.proposal_decide",
+  );
+  const reclaimGate = actionGateState(
+    interactive,
+    catalog,
+    "housekeep.safe_reclaim",
+  );
+  const showLocalScope = multiHost ?? isMultiHostFleet(c.e.shell);
+  const sheetProvenance = provenanceBadge(
+    evidence?.provenance ?? housekeep?.provenance,
+    isDemo,
+  );
+  const mcpError =
+    typeof evidence?.mcp_proposals_error === "string" &&
+    evidence.mcp_proposals_error.trim()
+      ? evidence.mcp_proposals_error.trim()
+      : null;
+  const evidenceState = c.e.resourceState?.methodEvidence;
+  const evidenceFailed = evidenceState?.status === "error" && !evidence;
   const rawProposals: Api[] = Array.isArray(evidence?.proposals)
     ? evidence.proposals
     : [];
@@ -653,6 +723,15 @@ export function ProposalsHousekeepSheet({
           <DomainIcon name="preview" size={16} className="inline-icon" />
           Proposals &amp; Housekeep
         </h2>
+        {showLocalScope && (
+          <Pill
+            quiet
+            title="Reads proposals and housekeeping candidates from the Studio host only"
+          >
+            Local host
+          </Pill>
+        )}
+        {sheetProvenance && <Pill quiet>{sheetProvenance.label}</Pill>}
         <ChipGroup role="group" aria-label="Filter proposals by state">
           {FILTER_STATES.map(([key, label]) => (
             <button
@@ -678,6 +757,17 @@ export function ProposalsHousekeepSheet({
         )}
       </header>
       <div className="ph-list">
+        {mcpError && (
+          <Banner tone="warn" title="MCP proposal queue unavailable">
+            {mcpError}
+          </Banner>
+        )}
+        {evidenceFailed && (
+          <Banner tone="warn" title="Method evidence unavailable">
+            {evidenceState?.error ||
+              "Could not load /api/method-evidence from the Studio host."}
+          </Banner>
+        )}
         {shown.map((item) => {
           const [riskLabel, riskTone] = RISK_META[item.riskTier];
           const [statusLabel, statusTone] = STATUS_META[item.status];
@@ -735,6 +825,8 @@ export function ProposalsHousekeepSheet({
                   <button
                     type="button"
                     className="primary"
+                    disabled={!decideGate.allowed}
+                    title={decideGate.reason}
                     onClick={() =>
                       c.plan("mcp.proposal_decide", {
                         proposal_id: item.mcpProposalId,
@@ -747,6 +839,8 @@ export function ProposalsHousekeepSheet({
                   </button>
                   <button
                     type="button"
+                    disabled={!decideGate.allowed}
+                    title={decideGate.reason}
                     onClick={() =>
                       c.plan("mcp.proposal_decide", {
                         proposal_id: item.mcpProposalId,
@@ -762,6 +856,8 @@ export function ProposalsHousekeepSheet({
                   label="Preview cleanup"
                   action="housekeep.safe_reclaim"
                   params={{}}
+                  disabled={!reclaimGate.allowed}
+                  disabledReason={reclaimGate.reason}
                   command={item.primaryCmd}
                 />
               ) : (
@@ -784,7 +880,7 @@ export function ProposalsHousekeepSheet({
             </section>
           );
         })}
-        {!shown.length && (
+        {!shown.length && !mcpError && !evidenceFailed && (
           <p className="hint">
             {items.length
               ? "Nothing matches this filter."
@@ -796,6 +892,8 @@ export function ProposalsHousekeepSheet({
             label="Preview cleanup"
             action="housekeep.safe_reclaim"
             params={{}}
+            disabled={!reclaimGate.allowed}
+            disabledReason={reclaimGate.reason}
             command="keel housekeep --dry-run --json"
           />
         )}
@@ -817,16 +915,28 @@ export const tierLabel = (tier: unknown) =>
 const scalar = (value: unknown): value is string | number | boolean =>
   ["string", "number", "boolean"].includes(typeof value);
 
-function pct(value: unknown): string {
-  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
-  // Accept a 0–1 fraction or an already-scaled percentage.
-  return `${Math.round(value <= 1 ? value * 100 : value)}%`;
-}
+// Explicit numeric unit contracts verified against Rust/JSON producers (K12):
+// - 0–100 percent scale (`*_pct`, `*_percent` — never rescaled):
+//   - `ratchet.code_guard_pct`, `ratchet.skill_edit_pct`, `eval.pass_rate_pct`
+//     (`keel/src/ratchet.rs:267,616-621`, `keel/src/demo_seed.rs:1400-1402`)
+//   - `floor_min_percent` (`keel/src/coordinators.rs:133`)
+// - 0–1 fraction scale (`rate`, `*_rate`, `pass_rate_delta` — always ×100):
+//   - `arm_a.rate`, `arm_b.rate`, `pass_rate_delta`
+//     (`keel/src/experiment_runner.rs:1346,1379`, `keel/src/ui.rs:1077-1189`,
+//     `keel/src/demo_seed.rs:744-747,1545-1551`)
+//   - `gate_pass_rate`, `skill_coverage_rate` (`keel/src/report.rs:68,225,589`)
+//   - SLO `rate`, `policy_compliance` (`keel/src/slo.rs:63,128-144`)
 
-/** A value already expressed in percent (`*_pct`), never rescaled. */
-function pctScaled(value: unknown): string {
+/** Format a value already expressed on a 0–100 percent scale (`*_pct`, `*_percent`). Never rescaled. */
+export function formatPercent(value: unknown): string {
   if (typeof value !== "number" || !Number.isFinite(value)) return "—";
   return `${Math.round(value)}%`;
+}
+
+/** Format a 0–1 fractional rate (`rate`, `*_rate`, `pass_rate_delta`) as a rounded percentage. Always multiplied by 100. */
+export function formatFractionPercent(value: unknown): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  return `${Math.round(value * 100)}%`;
 }
 
 const count = (value: unknown): number | null =>
@@ -862,15 +972,11 @@ export function retroLedgerTotals(retro: Api | null): RetroLedgerTotals {
     tierSum,
   );
   const guard = tiers.find(([tier]) => tier === "code_guard")?.[1] ?? 0;
+  // Backend emits `ratchet.code_guard_pct` on a 0–100 scale (`ratchet.rs`,
+  // `demo_seed.rs`). Never rescale by magnitude.
   const explicit = count(ratchet.code_guard_pct);
   const codeGuardPct =
-    explicit != null
-      ? explicit <= 1
-        ? explicit * 100
-        : explicit
-      : total > 0
-        ? (guard / total) * 100
-        : null;
+    explicit != null ? explicit : total > 0 ? (guard / total) * 100 : null;
   return { total, tiers, codeGuardPct };
 }
 
@@ -899,11 +1005,31 @@ export function RetroLedgerSheet({
   retro,
   onPlan,
   onInspect,
+  state,
+  multiHost,
+  actionCatalog,
 }: {
   retro: Api | null;
   onPlan?: (actionId: string, params?: Row) => void;
   onInspect?: (traceId: string) => void;
+  state?: ResourceState;
+  multiHost?: boolean;
+  actionCatalog?: Set<string> | null;
 }) {
+  const c = useOptionalConsole();
+  const isDemo = c?.e.shell?.meta?.demo === true;
+  const interactive = c?.e.session?.interactive !== false;
+  const catalog =
+    actionCatalog !== undefined
+      ? actionCatalog
+      : advertisedActions(c?.e.actions);
+  const datasetGate = actionGateState(interactive, catalog, [
+    "retro.dataset",
+    "backpass.dataset",
+  ]);
+  const showLocalScope = multiHost ?? isMultiHostFleet(c?.e.shell);
+  const resolvedState = state ?? c?.e.resourceState?.retro;
+  const provenance = provenanceBadge(retro?.provenance, isDemo);
   const { total, tiers, codeGuardPct } = retroLedgerTotals(retro);
   const evalSummary: [string, unknown][] =
     retro?.eval && typeof retro.eval === "object"
@@ -912,6 +1038,13 @@ export function RetroLedgerSheet({
   const recent: Api[] = Array.isArray(retro?.findings_recent)
     ? retro.findings_recent.slice(0, 6)
     : [];
+  const statusText = retro
+    ? `${plural(total, "finding")} · ${formatPercent(codeGuardPct)} code guard`
+    : resolvedState?.status === "loading"
+      ? "Loading retro ledger…"
+      : resolvedState?.status === "error"
+        ? "Retro ledger unavailable"
+        : "Retro ledger not reported";
   return (
     <article className="sheet sheet-wide" aria-labelledby="retro-ledger-title">
       <header className="sheet-head">
@@ -923,15 +1056,20 @@ export function RetroLedgerSheet({
             text="Pinned traces become frozen findings. Each one should end as a code guard (test, lint, hook) or a skill edit, and replays as an eval case."
           />
         </span>
+        {showLocalScope && (
+          <Pill quiet title="Reads findings from the Studio host only">
+            Local host
+          </Pill>
+        )}
+        {provenance && <Pill quiet>{provenance.label}</Pill>}
         <span className="hint mono" role="status">
-          {retro
-            ? `${plural(total, "finding")} · ${codeGuardPct == null ? "—" : `${Math.round(codeGuardPct)}%`} code guard`
-            : "Retro ledger not reported"}
+          {statusText}
         </span>
         {onPlan && (
           <button
             type="button"
-            title={DATASET_ACTION_HINT}
+            disabled={!datasetGate.allowed}
+            title={datasetGate.reason ?? DATASET_ACTION_HINT}
             onClick={() => onPlan("retro.dataset")}
           >
             <DomainIcon name="eval" />
@@ -945,19 +1083,20 @@ export function RetroLedgerSheet({
           <>
             <Tags>
               {tiers.map(([tier, value]) => (
-                <Pill key={tier} tone={tier === "code_guard" ? "good" : ""}>
+                <Pill quiet key={tier}>
                   {tierLabel(tier)} · {String(value)}
                 </Pill>
               ))}
             </Tags>
             {evalSummary.length > 0 && (
               <Values
+                className="stat-strip"
                 rows={evalSummary.map(([key, value]) => [
                   words(key),
-                  key.endsWith("_pct")
-                    ? pctScaled(value)
+                  key.endsWith("_pct") || key.endsWith("_percent")
+                    ? formatPercent(value)
                     : key.endsWith("rate") && typeof value === "number"
-                      ? pct(value)
+                      ? formatFractionPercent(value)
                       : String(value),
                 ])}
               />
@@ -1019,6 +1158,15 @@ export function RetroLedgerSheet({
               </p>
             )}
           </>
+        ) : resolvedState?.status === "loading" ? (
+          <p className="hint" role="status">
+            Loading retro ledger…
+          </p>
+        ) : resolvedState?.status === "error" ? (
+          <Banner tone="warn" title="Retro ledger unavailable">
+            {resolvedState.error ||
+              "Could not load /api/retro from the Studio host."}
+          </Banner>
         ) : (
           <p className="hint">
             This server does not report a retro ledger yet. Pin a trace from

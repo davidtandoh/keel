@@ -1,6 +1,6 @@
 # 32 · Generic trace backends, Day-0 local stories, and trajectory loop detection
 
-Status — Implemented
+Status — Approved
 
 Decision record — ADR-0033
 
@@ -30,3 +30,36 @@ Keel's tracing reader (`keel/src/traces.rs`) previously required an external MLf
 
 - `cargo test --locked --test spec32_tracing_backends` passes (local Day-0 synthesis, alternating cycle detection, analytics p50/p95 math, generic backend recipes & dry-run bootstrap, zero PII/secrets).
 - `cargo test --locked checked_in_schema_matches_generator` and `cargo test --locked public_tree` pass.
+
+## Reopened for the January v1 cut
+
+The owner approved reopening this specification on 2026-12-20 for the January v1 cut: verify hub-and-spoke tracing by reading a unique host-tagged canary back from the hub and reporting configured, sent and observed states. Set the status back to Implemented when this work merges.
+
+### MLflow verification contract
+
+- Preview reports `configured` without writing an attempt. Apply sends a
+  unique 128-bit OpenTelemetry trace ID with the spoke's `host.name`.
+- A successful collector response advances the state to `sent`. The
+  CLI and Studio authenticate each MLflow request to
+  `GET /api/2.0/mlflow/traces/{request_id}/info`.
+  Request the exact ID with MLflow's `tr-` prefix. On HTTP 404, try the
+  bare ID once. Verify the returned experiment against the designated
+  experiment, match the ID with or without the prefix and require a timestamp
+  at least as recent as the start of the send in milliseconds.
+  Require `trace_info.status` to equal `OK`. An `ERROR`, `IN_PROGRESS`,
+  unknown or missing status leaves delivery unconfirmed (`not_found_yet`).
+- The CLI and Studio report `observed` only when the current read proves
+  delivery. On failure, show `delivery unconfirmed`. Collector counters,
+  matching tags and older traces cannot establish delivery. Trace list
+  pagination and project filters do not affect verification. Report
+  `canary.reason` for unconfirmed attempts as `send_failed`,
+  `not_configured`, `hub_unavailable`, `auth_required` or `not_found_yet`.
+- Verify the wire payload and reader contract with the offline
+  `mlflow_canary` test and the Studio states with `RetroTracing.test.tsx`.
+  See the [CLI procedure](../cli-reference.md#verify-an-mlflow-spoke).
+
+### PR #252 follow-up
+
+The MLflow 2.0 `/info` route is deprecated. Live MLflow 3.x interop
+remains unverified. Verify the route and response against a live 3.x
+hub before claiming compatibility.

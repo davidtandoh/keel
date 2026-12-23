@@ -521,7 +521,7 @@ fn day_zero_help_and_plain_tables_fit_a_terminal() {
         "Host state   local",
         "Config   none",
         "Session backends",
-        "Ecosystem tools",
+        "TOOL            VERSION",
     ] {
         assert!(status.contains(label), "{status}");
     }

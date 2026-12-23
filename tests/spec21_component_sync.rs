@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 const OLD_SHA: &str = "1111111111111111111111111111111111111111";
 const TARGET_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const UPSTREAM_URL: &str = "https://example.org/upstream/omnigent.git";
-const FORK_URL: &str = "https://example.org/maintainer/omnigent.git";
+const UPSTREAM_URL: &str = "https://example.org/upstream/console.git";
+const FORK_URL: &str = "https://example.org/maintainer/console.git";
 
 struct Fixture(PathBuf);
 
@@ -117,27 +117,23 @@ fi
 case "$2" in
   *'--status'*)
     cat "$KEEL_SPEC21_ROOT/hosts/$host/metrics"
-    if [ -x "$KEEL_SPEC21_ROOT/hosts/$host/bin/omnigent" ]; then
-      ver=$("$KEEL_SPEC21_ROOT/hosts/$host/bin/omnigent" --version 2>&1 | head -n 1) || ver=
-      [ -z "$ver" ] || printf 'omnigent\t%s\n' "$ver"
+    if [ -x "$KEEL_SPEC21_ROOT/hosts/$host/bin/console" ]; then
+      ver=$("$KEEL_SPEC21_ROOT/hosts/$host/bin/console" --version 2>&1 | head -n 1) || ver=
+      [ -z "$ver" ] || printf 'console\t%s\n' "$ver"
     fi
     if [ -x "$KEEL_SPEC21_ROOT/hosts/$host/bin/t3" ]; then
       ver=$("$KEEL_SPEC21_ROOT/hosts/$host/bin/t3" --version 2>&1 | head -n 1) || ver=
       [ -z "$ver" ] || printf 't3\t%s\n' "$ver"
     fi
-    if [ -x "$KEEL_SPEC21_ROOT/hosts/$host/bin/agent-kit" ]; then
-      receipt=$("$KEEL_SPEC21_ROOT/hosts/$host/bin/agent-kit" observe --state-dir "$HOME/.agents/state/observation" serve cli-link --check --json 2>/dev/null) || receipt=
-      [ -z "$receipt" ] || printf 'omnigent_commit\t%s\n' "$receipt"
-    fi
     for f in commit origin hotfix manifest_parity; do
-      if [ -f "$KEEL_SPEC21_ROOT/hosts/$host/opt_omnigent_current/$f" ]; then
-        printf 'omnigent_%s\t%s\n' "$f" "$(cat "$KEEL_SPEC21_ROOT/hosts/$host/opt_omnigent_current/$f")"
+      if [ -f "$KEEL_SPEC21_ROOT/hosts/$host/opt_console_current/$f" ]; then
+        printf 'console_%s\t%s\n' "$f" "$(cat "$KEEL_SPEC21_ROOT/hosts/$host/opt_console_current/$f")"
       fi
     done
     exit 0
     ;;
 esac
-cmd=$(printf '%s' "$2" | sed "s|/usr/local/sbin/fleet-upgrade-|$KEEL_SPEC21_ROOT/hosts/$host/bin/fleet-upgrade-|g; s|/opt/omnigent/current|$KEEL_SPEC21_ROOT/hosts/$host/opt_omnigent_current|g")
+cmd=$(printf '%s' "$2" | sed "s|/usr/local/sbin/fleet-upgrade-|$KEEL_SPEC21_ROOT/hosts/$host/bin/fleet-upgrade-|g; s|/opt/console/current|$KEEL_SPEC21_ROOT/hosts/$host/opt_console_current|g")
 exec sh -c "$cmd"
 "#,
     );
@@ -148,9 +144,9 @@ fn seed_host(
     ssh_identity: &str,
     os_name: &str,
     disk_bytes: u64,
-    omnigent_version: &str,
-    omnigent_commit: &str,
-    omnigent_origin: &str,
+    console_version: &str,
+    console_commit: &str,
+    console_origin: &str,
 ) {
     let host_dir = format!("hosts/{ssh_identity}");
     fixture.write(
@@ -166,42 +162,28 @@ fn seed_host(
     );
     fixture.mock_in(
         &format!("{host_dir}/bin"),
-        "omnigent",
+        "console",
         &format!(
-            "if [ \"${{1:-}}\" = --version ]; then\n  printf 'omnigent %s\\n' '{omnigent_version}'\nelse\n  exit 0\nfi"
+            "if [ \"${{1:-}}\" = --version ]; then\n  printf 'console %s\\n' '{console_version}'\nelse\n  exit 0\nfi"
         ),
     );
-    if os_name == "Darwin" {
+    fixture.write(
+        &format!("{host_dir}/opt_console_current/commit"),
+        console_commit,
+    );
+    fixture.write(
+        &format!("{host_dir}/opt_console_current/origin"),
+        console_origin,
+    );
+    for (name, owner) in [
+        ("kit-manager", "method_kit"),
+        ("fleet-upgrade-console", "wrapper"),
+    ] {
         fixture.mock_in(
             &format!("{host_dir}/bin"),
-            "agent-kit",
+            name,
             &format!(
-                r#"
-if [ "${{5:-}}" = cli-link ]; then
-  printf '{{"status":"current","first":{{"commit":"{omnigent_commit}","source_url":"{omnigent_origin}"}},"manifest_parity":true}}\n'
-elif [ "${{3:-}}" = component ] && [ "${{5:-}}" = setup ]; then
-  printf '%s\n' "{ssh_identity}:agent-kit" >> "$KEEL_SPEC21_ROOT/calls.log"
-  exit 0
-else
-  exit 1
-fi
-"#
-            ),
-        );
-    } else {
-        fixture.write(
-            &format!("{host_dir}/opt_omnigent_current/commit"),
-            omnigent_commit,
-        );
-        fixture.write(
-            &format!("{host_dir}/opt_omnigent_current/origin"),
-            omnigent_origin,
-        );
-        fixture.mock_in(
-            &format!("{host_dir}/bin"),
-            "fleet-upgrade-omnigent",
-            &format!(
-                "printf '%s:%s\\n' '{ssh_identity}:wrapper' \"${{1:-}}\" >> \"$KEEL_SPEC21_ROOT/calls.log\"\n"
+                "printf '%s:%s\\n' '{ssh_identity}:{owner}' \"$*\" >> \"$KEEL_SPEC21_ROOT/calls.log\"\n"
             ),
         );
     }
@@ -212,6 +194,38 @@ fi
             "printf '%s:%s\\n' '{ssh_identity}:mise' \"${{2:-}}\" >> \"$KEEL_SPEC21_ROOT/calls.log\"\n"
         ),
     );
+}
+
+/// V2 lock for a fork-tracked `console` owned on every host profile.
+fn console_lock() -> String {
+    format!(
+        r#"
+schema_version: "2"
+components:
+  console:
+    track: fork
+    version: "0.26.0.dev0"
+    commit: "{TARGET_SHA}"
+    upstream: "{UPSTREAM_URL}"
+    fork: "{FORK_URL}"
+    binary_name: "console"
+    optional: false
+    applies_to:
+      profiles: ["station", "linux_worker", "laptop"]
+      capabilities: [control-plane]
+    probe:
+      command: ["console", "--version"]
+      timeout_s: 3
+    owners:
+      station: method_kit
+      linux_worker: wrapper
+      laptop: mise
+    upgrade:
+      station:
+        apply: [kit-manager, component, "{{component}}", install, "{{ref}}"]
+        rollback: [kit-manager, component, "{{component}}", restore, "{{old_ref}}"]
+"#
+    )
 }
 
 #[test]
@@ -296,12 +310,12 @@ fn case3_fork_track_without_fork_url_fails_validation_without_upstream_fallback(
     let lock_missing_fork = r#"
 schema_version: "2"
 components:
-  omnigent:
+  console:
     track: fork
     version: "0.26.0.dev0"
     commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    upstream: "https://example.org/upstream/omnigent.git"
-    binary_name: "omnigent"
+    upstream: "https://example.org/upstream/console.git"
+    binary_name: "console"
     optional: false
     owners:
       laptop: mise
@@ -342,7 +356,7 @@ components:
         "{out}"
     );
 
-    // With fleet.yaml providing source_override.omnigent.fork: succeeds validation on any host OS!
+    // With fleet.yaml providing source_override.console.fork: succeeds validation on any host OS!
     setup_ssh_dispatch(&fixture);
     seed_host(
         &fixture,
@@ -356,7 +370,7 @@ components:
     fixture.write(
         "fleet-with-override.yaml",
         &format!(
-            "schema_version: '2'\nrung: 2\nhosts:\n  station:\n    profile: station\n    connection: {{kind: ssh, identity: laptop.example}}\nsource_override:\n  omnigent:\n    track: fork\n    fork: '{FORK_URL}'\n"
+            "schema_version: '2'\nrung: 2\nhosts:\n  station:\n    profile: station\n    connection: {{kind: ssh, identity: laptop.example}}\nsource_override:\n  console:\n    track: fork\n    fork: '{FORK_URL}'\n"
         ),
     );
     let (ok, out) = fixture.run_json(&[
@@ -374,7 +388,7 @@ components:
     // Invalid source_override (embedded credentials, bad track) and invalid v2 lock (symlink, timeout > 5, shell probe).
     fixture.write(
         "fleet-bad-cred.yaml",
-        "schema_version: '2'\nrung: 1\nhosts:\n  laptop: {profile: laptop, connection: {kind: local}}\nsource_override:\n  omnigent:\n    track: fork\n    fork: 'https://user:secret@example.org/repo.git'\n",
+        "schema_version: '2'\nrung: 1\nhosts:\n  laptop: {profile: laptop, connection: {kind: local}}\nsource_override:\n  console:\n    track: fork\n    fork: 'https://user:secret@example.org/repo.git'\n",
     );
     let (ok, _) = fixture.run_json(&[
         "component",
@@ -400,11 +414,11 @@ components:
         r#"
 schema_version: "2"
 components:
-  omnigent:
+  console:
     track: upstream
     version: "0.26.0"
-    upstream: "https://example.org/upstream/omnigent.git"
-    binary_name: "omnigent"
+    upstream: "https://example.org/upstream/console.git"
+    binary_name: "console"
     probe:
       command: ["sh", "-c", "id"]
       timeout_s: 9
@@ -442,36 +456,10 @@ hosts:
   station:
     profile: station
     connection: {kind: ssh, identity: station.example}
-glass: {adapter: omnigent}
+    capabilities: [control-plane]
 "#,
     );
-    fixture.write(
-        "lock.yaml",
-        &format!(
-            r#"
-schema_version: "2"
-components:
-  omnigent:
-    track: fork
-    version: "0.26.0.dev0"
-    commit: "{TARGET_SHA}"
-    upstream: "{UPSTREAM_URL}"
-    fork: "{FORK_URL}"
-    binary_name: "omnigent"
-    optional: false
-    applies_to:
-      profiles: ["station", "linux_worker", "laptop"]
-      adapter: "glass=omnigent"
-    probe:
-      command: ["omnigent", "--version"]
-      timeout_s: 3
-    owners:
-      station: agent-kit
-      linux_worker: wrapper
-      laptop: mise
-"#
-        ),
-    );
+    fixture.write("lock.yaml", &console_lock());
 
     let (ok, report) = fixture.run_json(&[
         "component",
@@ -498,16 +486,13 @@ components:
         report["host_drift"][0]["owner_command"]
             .as_str()
             .unwrap()
-            .contains("agent-kit")
+            .contains("kit-manager")
     );
 
     // Also verify unmanaged_hotfix classification when manifest_parity is false.
-    fixture.mock_in(
-        "hosts/station.example/bin",
-        "agent-kit",
-        &format!(
-            "printf '{{\"status\":\"current\",\"first\":{{\"commit\":\"{TARGET_SHA}\",\"source_url\":\"{FORK_URL}\"}},\"manifest_parity\":false}}\\n'"
-        ),
+    fixture.write(
+        "hosts/station.example/opt_console_current/manifest_parity",
+        "false",
     );
     let (ok, hotfix) = fixture.run_json(&[
         "component",
@@ -547,7 +532,7 @@ hosts:
   station:
     profile: station
     connection: {kind: ssh, identity: station.example}
-glass: {adapter: omnigent}
+    capabilities: [control-plane]
 "#,
     );
     fixture.write(
@@ -556,22 +541,26 @@ glass: {adapter: omnigent}
             r#"
 schema_version: "2"
 components:
-  omnigent:
+  console:
     track: fork
     version: "0.26.0.dev0"
     commit: "{TARGET_SHA}"
     upstream: "{UPSTREAM_URL}"
     fork: "{FORK_URL}"
-    binary_name: "omnigent"
+    binary_name: "console"
     optional: false
     applies_to:
       profiles: ["station"]
-      adapter: "glass=omnigent"
+      capabilities: [control-plane]
     probe:
-      command: ["omnigent", "--version"]
+      command: ["console", "--version"]
       timeout_s: 3
     owners:
-      station: agent-kit
+      station: method_kit
+    upgrade:
+      station:
+        apply: [kit-manager, component, "{{component}}", install, "{{ref}}"]
+        rollback: [kit-manager, component, "{{component}}", restore, "{{old_ref}}"]
 "#
         ),
     );
@@ -705,7 +694,7 @@ fn case7_ordered_fail_closed_delegation_and_adapter_alignment() {
     // Make LinuxWorker post-probe fail AFTER wrapper runs!
     fixture.mock_in(
         "hosts/worker.example/bin",
-        "fleet-upgrade-omnigent",
+        "fleet-upgrade-console",
         r#"
 printf 'worker.example:wrapper:%s\n' "${1:-}" >> "$KEEL_SPEC21_ROOT/calls.log"
 : > "$KEEL_SPEC21_ROOT/worker_upgraded"
@@ -713,13 +702,13 @@ printf 'worker.example:wrapper:%s\n' "${1:-}" >> "$KEEL_SPEC21_ROOT/calls.log"
     );
     fixture.mock_in(
         "hosts/worker.example/bin",
-        "omnigent",
+        "console",
         r#"
 if [ "${1:-}" = --version ]; then
   if [ -f "$KEEL_SPEC21_ROOT/worker_upgraded" ]; then
     exit 42
   fi
-  printf 'omnigent 0.25.0\n'
+  printf 'console 0.25.0\n'
 fi
 "#,
     );
@@ -733,40 +722,21 @@ hosts:
   a-laptop:
     profile: laptop
     connection: {kind: ssh, identity: laptop.example}
+    capabilities: [control-plane]
   m-worker:
     profile: linux-worker
     connection: {kind: ssh, identity: worker.example}
+    capabilities: [control-plane]
   z-station:
     profile: station
     connection: {kind: ssh, identity: station.example}
-glass: {adapter: omnigent}
+    capabilities: [control-plane]
 "#,
     );
     fixture.write(
         "lock.yaml",
-        &format!(
-            r#"
-schema_version: "2"
-components:
-  omnigent:
-    track: fork
-    version: "0.26.0.dev0"
-    commit: "{TARGET_SHA}"
-    upstream: "{UPSTREAM_URL}"
-    fork: "{FORK_URL}"
-    binary_name: "omnigent"
-    optional: false
-    applies_to:
-      profiles: ["station", "linux_worker", "laptop"]
-      adapter: "glass=omnigent"
-    probe:
-      command: ["omnigent", "--version"]
-      timeout_s: 3
-    owners:
-      station: agent-kit
-      linux_worker: wrapper
-      laptop: mise
-  t3code:
+        &(console_lock()
+            + r#"  t3code:
     track: upstream
     version: "0.1.0"
     upstream: "https://example.org/releases/t3code/v0.1.0"
@@ -780,8 +750,7 @@ components:
       timeout_s: 3
     owners:
       darwin: mise
-"#
-        ),
+"#),
     );
 
     let (ok, plan) = fixture.run_json(&[
@@ -845,12 +814,12 @@ components:
     assert_eq!(exec_res["steps"][2]["status"], "skipped");
     assert_eq!(exec_res["audit"][0]["old_ref"], OLD_SHA);
     assert_eq!(exec_res["audit"][0]["old_source_url"], UPSTREAM_URL);
-    assert_eq!(exec_res["audit"][0]["owner"], "agent-kit");
+    assert_eq!(exec_res["audit"][0]["owner"], "method_kit");
     assert!(
         exec_res["audit"][0]["rollback_hint"]
             .as_str()
             .unwrap()
-            .contains("agent-kit")
+            .contains("kit-manager")
     );
     assert_eq!(exec_res["audit"][1]["old_ref"], OLD_SHA);
     assert_eq!(exec_res["audit"][1]["old_source_url"], UPSTREAM_URL);
@@ -859,11 +828,11 @@ components:
         exec_res["audit"][1]["rollback_hint"]
             .as_str()
             .unwrap()
-            .contains("fleet-upgrade-omnigent")
+            .contains("fleet-upgrade-console")
     );
 
     let calls = fs::read_to_string(fixture.0.join("calls.log")).unwrap();
-    assert!(calls.contains("station.example:agent-kit"));
+    assert!(calls.contains("station.example:method_kit"));
     assert!(calls.contains("worker.example:wrapper"));
     assert!(!calls.contains("laptop.example"));
     assert!(fixture.0.join("state/sync-execute-latest.json").is_file());
@@ -874,8 +843,18 @@ components:
     let server = thread::spawn(move || {
         for _ in 0..2 {
             if let Ok((mut stream, _)) = listener.accept() {
+                // Read the full request head before responding. `write!` on the
+                // client may deliver the request in several segments, and
+                // closing with unread bytes still queued makes the kernel send
+                // a reset, which surfaces to the client as Broken pipe.
+                let mut request = Vec::new();
                 let mut buf = [0u8; 256];
-                let _ = stream.read(&mut buf);
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
                 let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
             }
         }
@@ -1040,10 +1019,11 @@ hosts:
   station:
     profile: station
     connection: {kind: ssh, identity: station.example}
+    capabilities: [control-plane]
   worker:
     profile: linux-worker
     connection: {kind: ssh, identity: worker.example}
-glass: {adapter: omnigent}
+    capabilities: [control-plane]
 "#,
     );
     fixture.write(
@@ -1052,23 +1032,27 @@ glass: {adapter: omnigent}
             r#"
 schema_version: "2"
 components:
-  omnigent:
+  console:
     track: fork
     version: "0.26.0.dev0"
     commit: "{TARGET_SHA}"
     upstream: "{UPSTREAM_URL}"
     fork: "{FORK_URL}"
-    binary_name: "omnigent"
+    binary_name: "console"
     optional: false
     applies_to:
       profiles: ["station", "linux_worker"]
-      adapter: "glass=omnigent"
+      capabilities: [control-plane]
     probe:
-      command: ["omnigent", "--version"]
+      command: ["console", "--version"]
       timeout_s: 3
     owners:
-      station: agent-kit
+      station: method_kit
       linux_worker: wrapper
+    upgrade:
+      station:
+        apply: [kit-manager, component, "{{component}}", install, "{{ref}}"]
+        rollback: [kit-manager, component, "{{component}}", restore, "{{old_ref}}"]
 "#
         ),
     );
@@ -1164,5 +1148,5 @@ components:
         .iter()
         .find(|item| item["source"] == "keel_component")
         .expect("expected keel_component item in decisions");
-    assert!(comp_item["title"].as_str().unwrap().contains("omnigent"));
+    assert!(comp_item["title"].as_str().unwrap().contains("console"));
 }

@@ -22,7 +22,7 @@ fragility across the fleet:
    persists across hosts without an explicit role boundary.
 4. **Pending Fleet Hygiene:** Tracking server runs MLflow `3.15.2` (latest
    `3.18.0` adds session-grouped Trace Explorer, daily analytics summaries, and
-   Automatic Issue Detection), and the custom PAK `ship` skill clashes with
+   Automatic Issue Detection), and the method kit's `ship` skill clashes with
    Anthropic's built-in `/ship` command.
 
 This specification consolidates those surfaces onto Keel's single Rust spine
@@ -58,10 +58,10 @@ the existing HTTPS client with zero Node.js dependency:
   reports `stale` and keeps the last good snapshot when available. Run the
   provider CLI to refresh the token. Unset optional Kiro or Gemini state
   reports `not_configured`.
-- **Optional `quota-axi` Fallback:** Configurable via
-  `quota.probe_mode: native | fallback_cli | cli_only` (default `native`), so
-  adopters can still delegate to `quota-axi` if desired while fleets default to
-  zero-Node native Rust probes. `KEEL_QUOTA_PROBE_MODE` overrides the fleet
+- **Optional quota adapter fallback:** Configurable via
+  `quota.probe_mode: native | fallback_cli | cli_only` (default `native`).
+  `KEEL_QUOTA_CMD` names the adapter executable. Without it, the CLI lane
+  reports `not_configured`, and fleets use zero-Node native Rust probes. `KEEL_QUOTA_PROBE_MODE` overrides the fleet
   setting. Fallback replaces unavailable native rows with quota evidence
   from the CLI and preserves native auth and setup states.
 
@@ -96,7 +96,9 @@ worktree managers (`Worktrunk`, `Clash`, `gwq`, `gtr`) directly into
 
 - Add `keel doctor --check-retirements` detecting leftover `treehouse` binaries,
   shell hooks, or orphaned worktree metadata.
-- Provide a dry-run-first migration command (`keel worktree migrate-treehouse --dry-run | --apply`) that imports active clean worktree registrations into Keel leases and leaves dirty trees untouched.
+- Provide a dry-run-first command (`keel worktree import --repo PATH [--apply]`)
+  that leases clean, idle worktrees from `git worktree list`. It leaves dirty,
+  locked and active trees untouched.
 
 ---
 
@@ -122,7 +124,7 @@ Executed as bounded, separately verified pull requests in their owning repos:
      `keel tracing hook` ingestion across all harnesses (Claude, Codex,
      Antigravity), and verify rollback path.
    - Enable session grouping and daily trace analytics summaries.
-2. **PAK `ship` → `publish-pr` Disambiguation (Personal Agent Kit Repo):**
+2. **Method Kit `ship` → `publish-pr` Disambiguation (Method Kit Repo):**
    - Rename `skills/ship/` → `skills/publish-pr/` (updating slash command and
      documentation) to eliminate collision with Anthropic's built-in `/ship`.
    - Update all internal script/test imports referencing
@@ -162,7 +164,7 @@ Executed as bounded, separately verified pull requests in their owning repos:
      preservation during `migrate-treehouse`.
 3. **Companion Maintenance Verification:**
    - Live smoke test of MLflow `3.18.0` trace round-trip across all 3 harnesses.
-   - Full PAK test suite green after `ship` → `publish-pr` rename with zero
+   - Full method kit test suite green after `ship` → `publish-pr` rename with zero
      dangling references to `skills/ship/`.
 
 ---
@@ -176,5 +178,5 @@ Executed as bounded, separately verified pull requests in their owning repos:
    `keel worktree status`, and dry-run `migrate-treehouse`.
 3. **Slice 4C — `omnigent` Version Pinning:** Wire `optional_surfaces.mobile_glass`
    into `keel fleet sync` drift checks.
-4. **Slice 4D — MLflow `3.18.0` & PAK `publish-pr`:** Execute the two companion
+4. **Slice 4D — MLflow `3.18.0` & Method Kit `publish-pr`:** Execute the two companion
    maintenance PRs/upgrades with rollback evidence.

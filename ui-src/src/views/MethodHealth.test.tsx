@@ -37,9 +37,36 @@ describe("Method health", () => {
     });
   });
 
-  it("shows nothing without a report", () => {
-    const { container } = render(<MethodHealth slo={null} />);
-    expect(container.childElementCount).toBe(0);
+  it("shows explicit unconfigured, loading, and unavailable states instead of hiding", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(<MethodHealth slo={null} />);
+    const unconfiguredBtn = screen.getByRole("button", {
+      name: "Health · Unconfigured",
+    });
+    await user.click(unconfiguredBtn);
+    expect(
+      screen.getByText(/No local SLO receipts or milestones are configured/),
+    ).toBeTruthy();
+
+    rerender(
+      <MethodHealth slo={null} state={{ status: "loading" }} multiHost />,
+    );
+    expect(
+      screen.getByRole("button", { name: "Health · Loading…" }),
+    ).toBeTruthy();
+    expect(screen.getByText("Local host")).toBeTruthy();
+
+    rerender(
+      <MethodHealth
+        slo={null}
+        state={{ status: "error", error: "HTTP 502 from /api/slo" }}
+        multiHost
+      />,
+    );
+    expect(
+      screen.getByRole("button", { name: "Health · Unavailable" }),
+    ).toBeTruthy();
+    expect(screen.getByText("HTTP 502 from /api/slo")).toBeTruthy();
   });
 
   it("leads with the worst reading and keeps raw codes in tooltips", async () => {

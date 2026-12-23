@@ -1047,7 +1047,7 @@ fn root() -> Result<PathBuf> {
         .context("HOME is not set")?;
     let home = managed_fs::absolute(Path::new(&home))?;
     managed_fs::check_directory(&home)?;
-    Ok(home.join(".keel/milestones"))
+    Ok(keel::state_dir::for_home(&home)?.join("milestones"))
 }
 
 fn milestone_dir(id: &str) -> Result<PathBuf> {
@@ -1421,8 +1421,7 @@ fn frozen_finding(
     commit: &str,
     summary: &str,
 ) -> Result<()> {
-    let home = crate::sessions::home()?;
-    let dir = home.join(".keel/evals");
+    let dir = keel::state_dir::for_home(&crate::sessions::home()?)?.join("evals");
     let _lock = managed_fs::lock_directory(&dir, true)?;
     let path = dir.join("frozen-findings.jsonl");
     let existing = if managed_fs::regular_file(&path)?.is_some() {

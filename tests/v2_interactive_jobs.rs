@@ -334,6 +334,53 @@ fn project_evaluation_caches_redacted_report_and_resume_id() {
 }
 
 #[test]
+fn configured_workspace_roots_bound_project_jobs() {
+    let fixture = Fixture::new();
+    fixture.stub_codex();
+    let project = fixture.root.join("checkouts/sample");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("gate"), "").unwrap();
+    let mut command = fixture.command();
+    command.env("KEEL_WORKSPACE_ROOTS", "~/checkouts");
+    let (mut child, addr) = Fixture::start_ui(command, &[]);
+    let secret = token(addr);
+    let submit = |project: &str| {
+        let plan = local_post(
+            addr,
+            "/api/actions/plan",
+            &secret,
+            &json!({"action_id":"project.evaluate","params":{"project":project,"agent":"codex"}}),
+        );
+        if plan.code != 200 {
+            return plan;
+        }
+        local_post(
+            addr,
+            "/api/actions/confirm",
+            &secret,
+            &json!({"plan_id":plan.body["plan_id"]}),
+        )
+    };
+    let accepted = submit("sample");
+    assert_eq!(accepted.code, 200, "{}", accepted.body);
+    // The default folder is no longer a root once the roots are configured.
+    assert_ne!(submit("demo").code, 200);
+    let id = accepted.body["job_id"].as_str().unwrap();
+    let receipt = fixture
+        .root
+        .join(".keel/jobs")
+        .join(id)
+        .join("receipt.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !receipt.is_file() {
+        assert!(Instant::now() < deadline, "project job did not finish");
+        std::thread::yield_now();
+    }
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
 fn stale_running_job_is_reconciled_to_failed() {
     let fixture = Fixture::new();
     let id = "abcdef0123456789";
@@ -364,9 +411,95 @@ fn stale_running_job_is_reconciled_to_failed() {
     );
     let listed: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(listed["jobs"][0]["job"]["status"], "failed");
+    assert_eq!(listed["coverage"], "complete");
+    assert_eq!(listed["complete"], true);
+    assert_eq!(listed["truncated"], false);
+    assert_eq!(listed["scanned"], 1);
+    assert_eq!(listed["scan_limit"], 1024);
     let receipt: Value =
         serde_json::from_slice(&fs::read(dir.join("receipt.json")).unwrap()).unwrap();
     assert_eq!(receipt["status"], "failed");
+}
+
+#[test]
+fn jobs_list_cli_text_and_api_expose_coverage_and_unknown_status() {
+    let fixture = Fixture::new();
+    let id = "deadbeef01234567";
+    let dir = fixture.root.join(".keel/jobs").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("output.log"), "").unwrap();
+    fs::write(
+        dir.join("job.json"),
+        serde_json::to_vec(&json!({
+            "job_id": id,
+            "kind": "worker_dispatch",
+            "status": "unknown_future_status",
+            "pid": 99999999,
+            "pgid": 99999999,
+            "command_preview": "synthetic",
+            "cwd": null,
+            "worktree": null,
+            "started_utc": "2026-01-01T00:00:00Z",
+            "finished_utc": null,
+            "exit_code": null,
+            "session_id": null,
+            "resume_command": null,
+            "log_path": dir.join("output.log")
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let json_out = fixture
+        .command()
+        .args(["jobs", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let listed: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(listed["coverage"], "complete");
+    assert_eq!(listed["complete"], true);
+    assert_eq!(listed["truncated"], false);
+    assert_eq!(listed["scanned"], 1);
+    assert_eq!(listed["scan_limit"], 1024);
+    assert_eq!(listed["jobs"][0]["job"]["status"], "unknown_future_status");
+    assert!(listed["jobs"][0]["receipt"].is_null());
+    assert!(!dir.join("receipt.json").exists());
+
+    let text_out = fixture.command().args(["jobs", "list"]).output().unwrap();
+    assert!(
+        text_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let text = String::from_utf8(text_out.stdout).unwrap();
+    assert!(text.starts_with("jobs: complete (showing 1 of 1 observed, 1 scanned)"));
+    assert!(text.contains(id));
+    assert!(text.contains("unknown_future_status"));
+
+    let (mut ui, addr) = fixture.ui(&[], None);
+    let secret = token(addr);
+    let api_list = request(addr, "GET", "/api/jobs", &local(addr), &[], None);
+    assert_eq!(api_list.code, 200);
+    assert_eq!(api_list.body["coverage"], "complete");
+    assert_eq!(api_list.body["complete"], true);
+    assert_eq!(api_list.body["truncated"], false);
+    assert_eq!(api_list.body["scanned"], 1);
+    assert_eq!(api_list.body["scan_limit"], 1024);
+    assert_eq!(
+        api_list.body["jobs"][0]["job"]["status"],
+        "unknown_future_status"
+    );
+
+    let cancel_reply = local_post(addr, &format!("/api/jobs/{id}/cancel"), &secret, &json!({}));
+    assert_eq!(cancel_reply.code, 400);
+    assert!(!dir.join("receipt.json").exists());
+    let _ = ui.kill();
+    let _ = ui.wait();
 }
 
 #[test]

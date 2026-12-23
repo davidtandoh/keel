@@ -13,6 +13,9 @@ use serde_json::{Value, json};
 use crate::input::{open_regular, read_bounded};
 use crate::process::Target;
 use crate::schema::{self, Connection, Fleet, Tracing};
+use crate::traces::verify_canary;
+use keel::canary::Attempt;
+use keel::otlp::{canary_payload, field, fixed64_field, otlp_kv, otlp_span_kv, varint_field};
 use keel::trace_backends;
 
 const PROBE_SECONDS: u64 = 8;
@@ -784,7 +787,9 @@ pub fn status(options: Options, out: &mut impl Write) -> Result<ExitCode> {
     {
         warnings.push("Tailscale Serve services are not both advertised".into());
     }
-    let report = json!({"topology": {"primary_host": tracing.primary_host, "engine": tracing.backend, "port": tracing.port, "redactor_port": tracing.redactor_port, "experiment_id": tracing.experiment_id.as_deref().unwrap_or("1"), "ingest_url": tracing.ingest_url, "ui_url": tracing.ui_url, "export_from": tracing.export_from}, "harnesses": harnesses, "collector": collector, "ui_host_check": ui, "tailscale_serve": serve, "storage_diagnostics": storage, "healthy": warnings.is_empty(), "warnings": warnings});
+    let attempt = latest_canary(&fleet);
+    let proof = verify_canary(&fleet, attempt.as_ref());
+    let report = json!({"canary":proof,"topology": {"primary_host": tracing.primary_host, "engine": tracing.backend, "port": tracing.port, "redactor_port": tracing.redactor_port, "experiment_id": tracing.experiment_id.as_deref().unwrap_or("1"), "ingest_url": tracing.ingest_url, "ui_url": tracing.ui_url, "export_from": tracing.export_from}, "harnesses": harnesses, "collector": collector, "ui_host_check": ui, "tailscale_serve": serve, "storage_diagnostics": storage, "healthy": warnings.is_empty(), "warnings": warnings});
     if options.json {
         crate::json(out, &report)?;
     } else {
@@ -807,6 +812,7 @@ pub fn status(options: Options, out: &mut impl Write) -> Result<ExitCode> {
             "Collector health {:>3}",
             collector["health"]["http_status"]
         )?;
+        print_canary(out, &proof)?;
         writeln!(out, "Claude aligned   {}", harnesses["claude"]["aligned"])?;
         writeln!(out, "Codex aligned    {}", harnesses["codex"]["aligned"])?;
         writeln!(
@@ -821,47 +827,48 @@ pub fn status(options: Options, out: &mut impl Write) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn varint(mut value: usize, out: &mut Vec<u8>) {
-    while value >= 128 {
-        out.push((value as u8 & 0x7f) | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
+fn spoke(fleet: &Fleet) -> String {
+    fleet
+        .hosts
+        .iter()
+        .find(|(_, host)| matches!(host.connection, Connection::Local {}))
+        .map(|(id, _)| id.to_string())
+        .unwrap_or_else(|| {
+            format!(
+                "spoke-{}",
+                &keel::dispatch::sha256(local_machine_name().as_bytes())[..12]
+            )
+        })
 }
 
-fn field(number: u8, bytes: &[u8], out: &mut Vec<u8>) {
-    out.push((number << 3) | 2);
-    varint(bytes.len(), out);
-    out.extend_from_slice(bytes);
+fn canary_path(fleet: &Fleet) -> Result<PathBuf> {
+    let scope = serde_json::to_vec(&(spoke(fleet), &fleet.topology.tracing))?;
+    Ok(crate::sessions::home()?
+        .join(".keel")
+        .join(format!("canary-{}.json", keel::dispatch::sha256(&scope))))
 }
 
-fn fixed64_field(number: u8, value: u64, out: &mut Vec<u8>) {
-    out.push((number << 3) | 1);
-    out.extend_from_slice(&value.to_le_bytes());
+pub(crate) fn latest_canary(fleet: &Fleet) -> Option<Attempt> {
+    let bytes = crate::managed_fs::read_prefix(&canary_path(fleet).ok()?, 4097).ok()?;
+    let attempt: Attempt = serde_json::from_slice(&bytes).ok()?;
+    (bytes.len() <= 4096
+        && attempt.host == spoke(fleet)
+        && attempt.valid_id()
+        && attempt.sent_at_ms > 0)
+        .then_some(attempt)
 }
 
-fn payload() -> Vec<u8> {
-    let mut value = Vec::new();
-    field(1, b"keel-canary", &mut value);
-    let mut attr = Vec::new();
-    field(1, b"service.name", &mut attr);
-    field(2, &value, &mut attr);
-    let mut resource = Vec::new();
-    field(1, &attr, &mut resource);
-    let mut span = Vec::new();
-    field(1, &[1; 16], &mut span);
-    field(2, &[2; 8], &mut span);
-    field(5, b"keel.tracing.canary", &mut span);
-    fixed64_field(7, 1_700_000_000_000_000_000, &mut span);
-    fixed64_field(8, 1_700_000_000_001_000_000, &mut span);
-    let mut scope = Vec::new();
-    field(2, &span, &mut scope);
-    let mut resource_spans = Vec::new();
-    field(1, &resource, &mut resource_spans);
-    field(2, &scope, &mut resource_spans);
-    let mut request = Vec::new();
-    field(1, &resource_spans, &mut request);
-    request
+fn print_canary(out: &mut impl Write, proof: &Value) -> Result<()> {
+    let note = proof["reason"]
+        .as_str()
+        .map(|reason| format!(" (delivery unconfirmed) {reason}"))
+        .unwrap_or_default();
+    writeln!(
+        out,
+        "Canary: {}{note}",
+        proof["state"].as_str().context("missing canary state")?
+    )?;
+    Ok(())
 }
 
 fn send_loopback(port: u16, id: Option<&str>, body: &[u8]) -> Result<u16> {
@@ -951,40 +958,73 @@ fn canary(options: CanaryOptions, out: &mut impl Write) -> Result<ExitCode> {
         .then(|| tracing.experiment_id.as_deref().unwrap_or("1"));
     let base = target_url(tracing, &endpoint);
     let url = format!("{base}/v1/traces");
-    let body = payload();
-    let preview = json!({"target_url": url, "header": id.map(|id|format!("x-mlflow-experiment-id: {id}")), "payload_bytes": body.len(), "payload_hex": body.iter().map(|byte| format!("{byte:02x}")).collect::<String>(), "span_name": "keel.tracing.canary", "service_name": "keel-canary"});
-    let report = if options.apply {
-        let host = &fleet.hosts[&tracing.primary_host];
-        let target = match &host.connection {
-            Connection::Local {} => Target::local(),
-            Connection::Ssh { identity } => Target::ssh(identity),
-        };
-        let port = tracing.redactor_port.unwrap_or(tracing.port);
-        let before = collector(target, port)["health"]["delivered_batches"].as_u64();
+    let host = &fleet.hosts[&tracing.primary_host];
+    let target = match &host.connection {
+        Connection::Local {} => Target::local(),
+        Connection::Ssh { identity } => Target::ssh(identity),
+    };
+    let port = tracing.redactor_port.unwrap_or(tracing.port);
+    let before = options
+        .apply
+        .then(|| collector(target, port)["health"]["delivered_batches"].as_u64())
+        .flatten();
+    let mut attempt = Attempt::new(
+        &spoke(&fleet),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)?
+            .as_millis()
+            .try_into()?,
+        false,
+    )?;
+    let body = canary_payload(&attempt)?;
+    let preview = json!({"trace_id":attempt.trace_id, "host":attempt.host,"target_url": url, "header": id.map(|id|format!("x-mlflow-experiment-id: {id}")), "payload_bytes": body.len(), "payload_hex": body.iter().map(|byte| format!("{byte:02x}")).collect::<String>(), "span_name": "keel.tracing.canary", "service_name": "keel-canary"});
+    let mut report = if options.apply {
         let status = if let Some(port) = tracing.redactor_port {
-            send_loopback(port, id, &body)?
+            send_loopback(port, id, &body)
         } else if let Some(port) = base
             .strip_prefix("http://127.0.0.1:")
             .and_then(|value| value.parse::<u16>().ok())
         {
-            send_loopback(port, id, &body)?
+            send_loopback(port, id, &body)
         } else {
             ensure!(
                 base.starts_with("https://"),
                 "canary requires HTTPS or local loopback"
             );
-            send_https(&url, id, &body)?
+            send_https(&url, id, &body)
         };
+        let status = if id.is_some() {
+            status.ok()
+        } else {
+            Some(status?)
+        };
+        attempt.accepted = status.is_some_and(|code| (200..300).contains(&code));
+        if id.is_some() {
+            crate::managed_fs::atomic_write(
+                &canary_path(&fleet)?,
+                &serde_json::to_vec(&attempt)?,
+                None,
+            )?;
+        }
         let after = collector(target, port)["health"]["delivered_batches"].as_u64();
         json!({"applied": true, "preview": preview, "http_status": status, "delivered_batches_before": before, "delivered_batches_after": after, "delivered_batches_delta": before.zip(after).map(|(before, after)| after.saturating_sub(before))})
     } else {
         json!({"applied": false, "preview": preview})
     };
+    if id.is_some() {
+        report["canary"] = verify_canary(&fleet, options.apply.then_some(&attempt));
+    }
     if options.options.json {
         crate::json(out, &report)?;
     } else {
         writeln!(out, "Canary target: {url}")?;
+        writeln!(
+            out,
+            "Trace ID: {} (host {})",
+            attempt.trace_id, attempt.host
+        )?;
         if let Some(id) = id {
+            print_canary(out, &report["canary"])?;
             writeln!(out, "Header: x-mlflow-experiment-id: {id}")?;
         }
         writeln!(
@@ -1000,6 +1040,9 @@ fn canary(options: CanaryOptions, out: &mut impl Write) -> Result<ExitCode> {
                 report["delivered_batches_delta"]
             )?;
         }
+    }
+    if options.apply && !attempt.accepted {
+        return Ok(ExitCode::FAILURE);
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -1069,29 +1112,6 @@ fn trace_id_bytes(conv: &str, turn: &str) -> [u8; 16] {
 
 fn span_id_bytes(parts: &[&str]) -> [u8; 8] {
     fnv1a64(0xcbf29ce484222325, parts).to_be_bytes()
-}
-
-fn otlp_kv(key: &str, val: &str, out: &mut Vec<u8>) {
-    let mut any = Vec::new();
-    field(1, val.as_bytes(), &mut any);
-    let mut kv = Vec::new();
-    field(1, key.as_bytes(), &mut kv);
-    field(2, &any, &mut kv);
-    field(1, &kv, out);
-}
-
-fn otlp_span_kv(key: &str, val: &str, out: &mut Vec<u8>) {
-    let mut any = Vec::new();
-    field(1, val.as_bytes(), &mut any);
-    let mut kv = Vec::new();
-    field(1, key.as_bytes(), &mut kv);
-    field(2, &any, &mut kv);
-    field(9, &kv, out);
-}
-
-fn varint_field(number: u8, value: usize, out: &mut Vec<u8>) {
-    out.push(number << 3);
-    varint(value, out);
 }
 
 fn sanitize_label(raw: &str, max_chars: usize) -> String {

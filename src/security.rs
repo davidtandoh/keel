@@ -351,6 +351,16 @@ pub struct Report {
     sensors: Vec<SecuritySensorRecipe>,
 }
 
+impl Report {
+    pub fn critical_finding_titles(&self) -> Vec<String> {
+        self.findings
+            .iter()
+            .filter(|f| f.severity.eq_ignore_ascii_case("critical"))
+            .map(|f| f.title.to_owned())
+            .collect()
+    }
+}
+
 #[derive(Default)]
 struct Audit<'a> {
     findings: Vec<Finding>,
@@ -821,7 +831,10 @@ fn home() -> Result<PathBuf> {
 }
 
 pub fn scan(config: Option<&Path>) -> Result<Report> {
-    scan_with(config, None)
+    let report = scan_with(config, None)?;
+    // Failure-isolated critical finding alert hook (Spec 46).
+    crate::notify_cli::notify_security_scan(config, &report);
+    Ok(report)
 }
 
 fn scan_with(config: Option<&Path>, bindings: Option<&mut Vec<String>>) -> Result<Report> {
@@ -874,6 +887,11 @@ fn scan_with(config: Option<&Path>, bindings: Option<&mut Vec<String>>) -> Resul
             &home,
             config.as_deref(),
         );
+    }
+    if let Ok(state) = keel::state_dir::for_home(&home)
+        && state != keel::state_dir::default_in(&home)
+    {
+        audit.state(&state, "$KEEL_STATE_DIR", &home, config.as_deref());
     }
     if let Ok(Some(root)) = keel::ssh::user_config_root()
         && root != home.join(".config")

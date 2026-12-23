@@ -74,7 +74,7 @@ impl Fixture {
         put(
             &root,
             "fleet.yaml",
-            "schema_version: '2'\nrung: 3\nhosts:\n  station: {profile: station, connection: {kind: local}}\n  worker: {profile: linux-worker, connection: {kind: ssh, identity: peer@example.test}}\ntopology:\n  control_plane: {omnigent_host: station, exposure: localhost}\n",
+            "schema_version: '2'\nrung: 3\nhosts:\n  station: {profile: station, connection: {kind: local}}\n  worker: {profile: linux-worker, connection: {kind: ssh, identity: peer@example.test}}\ntopology:\n  control_plane: {host: station, exposure: localhost}\n",
         );
         // Inspect the actual wire data, without writing even a capture file.
         put(
@@ -426,10 +426,12 @@ fn mcp_plan_is_read_only_and_redacted_even_with_profiles_enabled() {
         .map(|s| serde_json::from_str(s).unwrap())
         .collect();
     let tools = rows[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 23);
-    assert_eq!(tools[12]["name"], "keel_fleet_sync_plan");
+    let fleet_sync = tools
+        .iter()
+        .find(|tool| tool["name"] == "keel_fleet_sync_plan")
+        .unwrap();
     assert_eq!(
-        tools[12]["inputSchema"]["properties"]["include_profiles"]["default"],
+        fleet_sync["inputSchema"]["properties"]["include_profiles"]["default"],
         true
     );
     assert!(tools.iter().all(|t| {

@@ -20,8 +20,8 @@ pub struct Options {
     #[arg(long)]
     tracing_host: Option<String>,
     /// Link Studio to this local control host's private HTTPS service.
-    #[arg(long)]
-    omnigent_url: Option<String>,
+    #[arg(long, alias = "omnigent-url")]
+    control_url: Option<String>,
     #[arg(long)]
     output: Option<PathBuf>,
     #[arg(long)]
@@ -65,7 +65,7 @@ fn printable(path: &Path) -> Result<&str> {
 fn manifest(
     profile: Profile,
     tracing_host: &str,
-    omnigent_url: Option<&str>,
+    control_url: Option<&str>,
     kb: &Path,
     hardware: &crate::probe::System,
 ) -> Result<String> {
@@ -102,9 +102,9 @@ fn manifest(
         }},
         "knowledge": {"adapter": "git-markdown-fts", "source_path": printable(kb)?},
     });
-    if let Some(url) = omnigent_url {
+    if let Some(url) = control_url {
         document["topology"]["control_plane"] = json!({
-            "omnigent_host":"local","exposure":"tailscale-serve","omnigent_url":url
+            "host":"local","exposure":"tailscale-serve","url":url
         });
     }
     let yaml = serde_yaml_ng::to_string(&document)?;
@@ -175,8 +175,8 @@ pub fn run(options: Options, out: &mut impl Write) -> Result<ExitCode> {
     let kb = match options.kb_dir {
         Some(path) => path,
         None => {
-            PathBuf::from(std::env::var_os("HOME").context("HOME is required without --kb-dir")?)
-                .join(".keel/kb")
+            let home = std::env::var_os("HOME").context("HOME is required without --kb-dir")?;
+            keel::state_dir::for_home(Path::new(&home))?.join("kb")
         }
     };
     let kb = managed_fs::absolute(&kb)?;
@@ -190,7 +190,7 @@ pub fn run(options: Options, out: &mut impl Write) -> Result<ExitCode> {
     let yaml = manifest(
         profile,
         tracing_host,
-        options.omnigent_url.as_deref(),
+        options.control_url.as_deref(),
         &kb,
         &system,
     )?;
@@ -369,12 +369,7 @@ fn run_init(options: InitOptions, out: &mut impl Write) -> Result<ExitCode> {
         std::env::var_os("HOME").context("HOME is required")?,
     ))?;
     managed_fs::check_directory(&home)?;
-    let workspace = managed_fs::absolute(
-        options
-            .workspace
-            .as_deref()
-            .unwrap_or(&home.join("workspace")),
-    )?;
+    let roots = crate::workspace_roots::resolve_with(options.workspace.as_deref(), &home)?;
     let output = managed_fs::absolute(
         options
             .output
@@ -392,8 +387,8 @@ fn run_init(options: InitOptions, out: &mut impl Write) -> Result<ExitCode> {
         _ => "laptop",
     };
     let resources = init::planned_resources(&init::budgets(&system));
-    let projects = if managed_fs::directory(&workspace)?.is_some() {
-        Some(crate::projects::discover(Some(&workspace))?)
+    let projects = if crate::workspace_roots::any_exists(&roots)? {
+        Some(crate::projects::discover_in(&roots)?)
     } else {
         None
     };
@@ -412,27 +407,19 @@ fn run_init(options: InitOptions, out: &mut impl Write) -> Result<ExitCode> {
             }
         })
         .collect::<Vec<_>>();
-    let tools = [
-        "claude",
-        "codex",
-        "agy",
-        "kiro-cli",
-        "gh",
-        "git",
-        "tailscale",
-    ]
-    .into_iter()
-    .map(|name| {
-        (
-            name,
-            system
-                .tools
-                .as_ref()
-                .and_then(|tools| tools.get(name))
-                .is_some_and(|tool| tool.present),
-        )
-    })
-    .collect::<std::collections::BTreeMap<_, _>>();
+    let tools = keel::harnesses::cli_names()
+        .chain(["gh", "git", "tailscale"])
+        .map(|name| {
+            (
+                name,
+                system
+                    .tools
+                    .as_ref()
+                    .and_then(|tools| tools.get(name))
+                    .is_some_and(|tool| tool.present),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
     let mut yaml = serde_yaml_ng::to_string(&json!({
         "schema_version": "2", "rung": rung,
         "hosts": {"local": {"profile": profile, "connection": {"kind": "local"},
@@ -442,7 +429,7 @@ fn run_init(options: InitOptions, out: &mut impl Write) -> Result<ExitCode> {
         .as_ref()
         .is_some_and(|value| value["total_projects"].as_u64().is_some_and(|n| n > 0))
     {
-        yaml.push_str("\n# Starter factories: review discovered repositories before enabling.\n# factories:\n#   - id: example\n#     repos: [./workspace/example]\n");
+        yaml.push_str("\n# Starter factories: review discovered repositories before enabling.\n# factories:\n#   - id: example\n#     repos: [./path/to/example]\n");
     }
     schema::parse(&yaml)?;
     if options.apply {

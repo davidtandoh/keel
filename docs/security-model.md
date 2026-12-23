@@ -31,7 +31,7 @@ remote accounts that run the probes.
   console receives install metadata, headings, aggregate counters, and
   structured review flags. History prompt text, receipt notes, and hook
   command arguments stay outside the responses.
-- **Provider quota.** Keel runs the operator's `quota-axi` with a four-second
+- **Provider quota.** Keel runs the operator's quota adapter, named by `KEEL_QUOTA_CMD`, with a four-second
   deadline. It disables credential refresh and blocks writes to the quota
   cache and temporary helper paths. Output contains known provider
   identifiers, structured status, and Keel's own recovery hints. Raw probe text and account fields stay

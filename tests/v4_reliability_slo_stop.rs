@@ -153,11 +153,11 @@ fn router_rejects_red_governor_and_worker_cap_and_control_stop() {
     fs::create_dir(f.0.join(".codex-main")).unwrap();
     f.script("bin/quota-axi", "#!/bin/sh\nprintf '{\"providers\":[{\"provider\":\"codex\",\"state\":{\"status\":\"fresh\"},\"windows\":[{\"percentRemaining\":80}]}]}\\n'\n");
     f.script("bin/sh", "#!/bin/sh\ncase \"$2\" in *active_workers*) cat \"$HOME/metrics\" ;; *) exec /bin/sh \"$@\" ;; esac\n");
-    let metrics = |workers, swap| {
-        f.write("metrics", &format!("hostname\tfixture\nos\tLinux\narch\tx86_64\nram_total_bytes\t17179869184\nram_used_bytes\t8589934592\nfree_disk_bytes\t1073741824000\nload_1m\t0.1\ncpu_cores\t8\nactive_workers\t{workers}\nswap_used_bytes\t{swap}\n"));
+    let metrics = |workers, psi| {
+        f.write("metrics", &format!("hostname\tfixture\nos\tLinux\narch\tx86_64\nram_total_bytes\t17179869184\nram_used_bytes\t8589934592\nfree_disk_bytes\t1073741824000\nload_1m\t0.1\ncpu_cores\t8\nactive_workers\t{workers}\npsi_some_avg10\t{psi}\nswap_used_bytes\t0\n"));
     };
     let args = ["route", "--config", "fleet.yaml", "--json"];
-    metrics(0, 1_u64 << 40);
+    metrics(0, 25);
     let red = f.run(&args, false);
     assert_eq!(red["host"], Value::Null);
     assert_eq!(

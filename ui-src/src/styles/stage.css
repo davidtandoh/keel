@@ -76,19 +76,19 @@
 }
 .dia text {
   fill: var(--ink);
-  font: 12px var(--mono);
+  font: var(--text-xs) var(--mono);
 }
 .dia .node-title {
-  font: 600 13px var(--sans);
+  font: 600 var(--text-sm) var(--sans);
   letter-spacing: -0.01em;
 }
 .dia .node-caption {
   fill: var(--ink-muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 .dia .node-status {
   fill: currentColor;
-  font-size: 12px;
+  font-size: var(--text-xs);
   font-weight: 600;
 }
 .dia .end {
@@ -366,7 +366,7 @@
 }
 .dia .stamp {
   fill: var(--flow-trace);
-  font: 600 12px var(--mono);
+  font: 600 var(--text-xs) var(--mono);
   letter-spacing: 0.08em;
 }
 .tier .face-top {
@@ -388,16 +388,21 @@
   fill: var(--bad-tint);
 }
 .dia .tier-name {
-  font: 600 12px var(--mono);
+  font: 600 var(--text-xs) var(--mono);
 }
 .dia .tier-note {
   fill: var(--ink-muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
-/* Factory stack. */
+/* Factory stack. Labels keep the 12px floor at any column width; the
+   Stack view sets --stack-text from the diagram's on-screen scale. */
 .stack-dia {
   max-height: 100%;
+}
+.stack-dia .plate-label,
+.stack-dia .plate-detail {
+  font-size: var(--stack-text, var(--text-xs));
 }
 .p-0 {
   --i: 0;
@@ -648,5 +653,5 @@ path.tap {
 }
 .dia .wheel-count {
   fill: var(--ink);
-  font: 600 13px var(--mono);
+  font: 600 var(--text-sm) var(--mono);
 }

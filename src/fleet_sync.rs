@@ -109,7 +109,7 @@ fn sync_host(spec: HostSpec<'_>) -> Result<Value> {
         .method
         .as_deref()
         .filter(|_| {
-            spec.profiles.is_empty() || spec.profiles.iter().any(|profile| profile.sync_pak)
+            spec.profiles.is_empty() || spec.profiles.iter().any(|profile| profile.sync_method)
         })
         .map(|raw| {
             raw.strip_prefix("~/")
@@ -138,7 +138,8 @@ fn sync_host(spec: HostSpec<'_>) -> Result<Value> {
             &profile.id,
             &path,
             harness,
-            profile.sync_pak,
+            // A configured kit still reaches undeclared default profiles.
+            profile.sync_method || (spec.profiles.is_empty() && source.is_some()),
             spec.apply,
         )?);
         profiles.push(path);
@@ -174,18 +175,9 @@ fn sync_host(spec: HostSpec<'_>) -> Result<Value> {
     }
     let mut markers = Vec::new();
     if spec.spotlight && cfg!(target_os = "macos") {
-        for relative in [
-            ".npm",
-            ".cache/uv",
-            ".no-mistakes/worktrees",
-            ".agents/state/observation",
-        ] {
-            let path = home.join(relative);
-            if managed_fs::directory(&path)?.is_none() {
-                continue;
-            }
+        let settings = crate::workspace_settings::load(None)?;
+        for (path, missing) in crate::inspect::local_markers(&settings)? {
             let marker = path.join(".metadata_never_index");
-            let missing = managed_fs::regular_file(&marker)?.is_none();
             rows.push(json!({"kind":"spotlight","path":marker,"action": if missing {"create"} else {"present"},"missing":missing}));
             if missing {
                 markers.push(marker);
@@ -328,21 +320,6 @@ fn target(connection: &schema::Connection) -> Target<'_> {
         schema::Connection::Local {} => Target::local(),
         schema::Connection::Ssh { identity } => Target::ssh(identity),
     }
-}
-
-fn method_path(fleet: &schema::Fleet, config: &Path) -> Option<String> {
-    fleet.method.as_ref()?.path.as_deref().map(|raw| {
-        if raw.starts_with("~/") || Path::new(raw).is_absolute() {
-            raw.to_string()
-        } else {
-            config
-                .parent()
-                .unwrap_or(Path::new("."))
-                .join(raw)
-                .to_string_lossy()
-                .into_owned()
-        }
-    })
 }
 
 // Keep the original positional protocol for ordinary sync. Profile bytes
@@ -493,7 +470,7 @@ fn build(
     agent: bool,
 ) -> Result<Value> {
     ensure!(!agent || !apply, "agent previews are read-only");
-    let method = method_path(fleet, config);
+    let method = method_sync::kit_root(fleet, config);
     let mut hosts = BTreeMap::new();
     let passive_inventory = agent || bundle.is_some();
     let sync = |host: &schema::Host, write, profile_bundle: Option<&Bundle>| {
@@ -731,16 +708,12 @@ pub fn run(options: Options, out: &mut impl Write) -> Result<ExitCode> {
     let config = managed_fs::absolute(&crate::resolve_existing_config(options.config.as_deref())?)?;
     let fleet = schema::load(&config)?;
     if options.include_profiles && options.apply {
-        managed_fs::check_directory(&jobs::state_dir()?.join("receipts"))?;
+        managed_fs::check_directory(&keel::state_dir::resolve(None)?.join("receipts"))?;
     }
     let bundle = options.include_profiles.then(snapshot).transpose()?;
     let mut report = build(&fleet, &config, options.apply, bundle.as_ref(), false)?;
     if options.apply {
-        let dir = if options.include_profiles {
-            jobs::state_dir()?.join("receipts")
-        } else {
-            sessions::home()?.join(".keel/receipts")
-        };
+        let dir = keel::state_dir::resolve(None)?.join("receipts");
         let _lock = managed_fs::lock_directory(&dir, true)?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         let id = jobs::new_id()?;

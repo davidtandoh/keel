@@ -5,7 +5,7 @@ hosts:
   station:
     profile: station
     connection: {kind: local}
-    capabilities: [core, hygiene, firstmate, omnigent, tailnet-serve, trace-store, mlflow-gateway]
+    capabilities: [core, hygiene, coordinator, control-plane, tailnet-serve, trace-store, mlflow-gateway]
     resources:
       max_concurrent_workers: 2
       worker_idle_timeout_s: 1800
@@ -16,7 +16,7 @@ hosts:
       red_swap_mb: 3072
       spotlight_exclude_managed_dirs: true
 topology:
-  control_plane: {omnigent_host: station, exposure: tailscale-serve}
+  control_plane: {host: station, exposure: tailscale-serve}
   tracing: {primary_host: station, retention_max_gb: 10}
 schedules:
   - id: watch-pressure

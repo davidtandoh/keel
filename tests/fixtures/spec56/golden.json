@@ -1,0 +1,7 @@
+{
+  "contractVersion": 1,
+  "queryId": "4d3febe4101ae8be1ae903a84b1e646fb99d6d91fe0a0677b69e0d7fed54b438",
+  "slice": "keel.context.slice.v1 contract=1 snapshot=ff846c7cab0eea61e2d4d1fb00183800875b7ef1b4c871295ed662b551b40c50 query=4d3febe4101ae8be1ae903a84b1e646fb99d6d91fe0a0677b69e0d7fed54b438\ntrust=untrusted_content chunks=4 omitted=0\n--- path=\"adr/0007-queue.md\" range=0-37 bytes=37 sha256=0b29d4222851a2f70a34f04cd2975f7a7925b31e481885a1018b19e7e0fc855e\n# Queue v2\n\nCURRENT_QUEUE_V2_MARKER\n\n\n--- path=\"adr/0007-queue.md\" range=37-72 bytes=35 sha256=d0d218b572a564782423ccc8297b1a0d819f9dfa7c021b3f60a22e92df644c6c\n## Retry\n\nUse exponential backoff.\n\n--- path=\"docs/specs/messaging/retry.md\" range=0-37 bytes=37 sha256=fe8581f4ca709254ce7ce23c1e905f99e5093f15b5304e8f08cc1a1701b754a0\n# Retry Spec\n\nRetry budget details.\n\n\n--- path=\"docs/specs/messaging/retry.md\" range=37-88 bytes=51 sha256=8933bd1ddacf9b64e28d1176ad2705bb14b960516d7ffa4afd7fa7f422a16dfb\n## Links\n\nBack to [overview](../../../context.md).\n\n",
+  "sliceId": "14e584dfffda0995a4e2f23512ae56c532e36d6a6d50541012cb4711c13f97ed",
+  "snapshotId": "ff846c7cab0eea61e2d4d1fb00183800875b7ef1b4c871295ed662b551b40c50"
+}

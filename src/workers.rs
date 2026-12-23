@@ -5,6 +5,7 @@ use std::thread;
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::schema::{Connection, Fleet, SessionBackendKind};
 use crate::session_backend::{RexDiscovery, discover_rex, discover_rex_sessions};
@@ -20,9 +21,17 @@ const SECRET_MARKERS: &str = concat!(
 
 /// Bound the SSH connection and the command together.
 pub const PROBE_SECONDS: u64 = 4;
-pub const PROBE_SHELL: &str = "exec python3 -IBS -c \"$1\" \"$2\"";
+// Only a failed lookup emits this marker. A remote shell can itself exit 127.
+pub const PROBE_SHELL: &str = r#"if command -v python3 >/dev/null
+then
+    exec python3 -IBS -c "$1" "$2"
+else
+    echo keel:missing_python3
+fi"#;
 const PROBE_SCRIPT: &str = concat!(
     include_str!("worker_activity_probe.py"),
+    "\n",
+    include_str!("session_adapters.py"),
     "\n",
     include_str!("workers_probe.py")
 );
@@ -215,9 +224,14 @@ fn contains_secret_marker(value: &str) -> bool {
 }
 
 fn clean_glass_kind(value: Option<String>) -> Option<String> {
-    value.and_then(|kind| match kind.as_str() {
-        "rex" | "omnigent" | "herdr" | "tmux" | "cli" => Some(kind),
-        _ => None,
+    // Accept any short adapter slug so an unknown session manager still shows up.
+    value.filter(|kind| {
+        (1..=32).contains(&kind.len())
+            && kind.starts_with(|c: char| c.is_ascii_lowercase())
+            && kind
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !contains_secret_marker(kind)
     })
 }
 
@@ -329,9 +343,9 @@ pub fn enrich_worker_glass(
     let configured_rex_url = host_cfg
         .and_then(|c| c.rex_url.as_deref())
         .or_else(|| fleet_cfg.and_then(|c| c.rex_url.as_deref()));
-    let omnigent_url = fleet
+    let control_url = fleet
         .and_then(|f| f.topology.control_plane.as_ref())
-        .and_then(|cp| cp.omnigent_url.as_deref());
+        .and_then(|cp| cp.url.as_deref());
 
     if worker.glass_kind.is_none()
         && configured_backend == SessionBackendKind::Rex
@@ -360,7 +374,7 @@ pub fn enrich_worker_glass(
             }
         }
         Some("omnigent") if worker.glass_url.is_none() => {
-            worker.glass_url = clean_glass_url(omnigent_url.map(str::to_owned));
+            worker.glass_url = clean_glass_url(control_url.map(str::to_owned));
         }
         _ => {}
     }
@@ -400,16 +414,88 @@ pub fn parse_host_workers(host_id: &str, raw_json: &str) -> Vec<LiveWorker> {
     decode(host_id, raw_json.as_bytes()).unwrap_or_default()
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeFailure {
+    Unreachable,
+    MissingPython3,
+    Timeout,
+    DecodeError,
+}
+
+fn probe_sample(id: &str, result: Result<Vec<u8>>) -> Result<Vec<LiveWorker>, ProbeFailure> {
+    let output = result.map_err(|error| {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+        {
+            ProbeFailure::Timeout
+        } else {
+            ProbeFailure::Unreachable
+        }
+    })?;
+    if output == b"keel:missing_python3\n" {
+        return Err(ProbeFailure::MissingPython3);
+    }
+    decode(id, &output).map_err(|_| ProbeFailure::DecodeError)
+}
+
 #[derive(Default, Serialize)]
 pub struct Roster {
+    pub as_of: u64,
+    pub stale: bool,
+    pub partial: bool,
+    pub last_seen: BTreeMap<String, u64>,
+    pub host_failures: BTreeMap<String, ProbeFailure>,
     #[serde(default)]
     pub lifecycle_counts: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_hosts: Vec<String>,
     pub total_workers: usize,
     pub working: usize,
     pub idle: usize,
     pub hosts_probed: usize,
     pub hosts_unavailable: Vec<String>,
     pub workers: Vec<LiveWorker>,
+}
+
+/// The caller scopes the previous observation to the same manifest.
+pub fn studio_roster(refresh: Result<Roster>, previous: Option<&Value>) -> Value {
+    let previous = previous.filter(|value| {
+        value["last_seen"]
+            .as_object()
+            .is_some_and(|hosts| !hosts.is_empty())
+    });
+    let mut value = match (refresh, previous) {
+        (Ok(roster), Some(previous)) if roster.last_seen.is_empty() => {
+            let mut carried = previous.clone();
+            carried["hosts_unavailable"] = json!(roster.hosts_unavailable);
+            carried["host_failures"] = json!(roster.host_failures);
+            carried
+        }
+        (Ok(mut roster), previous) => {
+            if let Some(previous) = previous {
+                for id in &roster.hosts_unavailable {
+                    if let Some(seen) = previous["last_seen"][id].as_u64() {
+                        roster.last_seen.insert(id.clone(), seen);
+                    }
+                }
+            }
+            return json!(roster);
+        }
+        (Err(_), Some(value)) => value.clone(),
+        (Err(_), None) => return json!({"status":"unavailable"}),
+    };
+    value["stale"] = json!(true);
+    value["partial"] = json!(true);
+    value
+}
+
+fn observation_seconds(now: std::time::SystemTime) -> u64 {
+    // Clamp pre-1970 clocks to zero so a clock error preserves probe results.
+    now.duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 pub fn collect(
@@ -433,29 +519,45 @@ pub fn collect(
     };
     ensure!(!hosts.is_empty(), "unknown worker host");
 
+    let declared_hosts: Vec<String> = match fleet {
+        None => vec!["local".to_owned()],
+        Some(fleet) => fleet.hosts.keys().cloned().collect(),
+    };
     let mut roster = thread::scope(|scope| {
         let probe = &probe;
         let tasks: Vec<_> = hosts
             .iter()
             .copied()
             .map(|(id, connection)| {
-                let task = thread::Builder::new().spawn_scoped(scope, move || {
-                    let output = probe(connection)?;
-                    decode(id, &output)
-                });
+                let task = thread::Builder::new()
+                    .spawn_scoped(scope, move || probe_sample(id, probe(connection)));
                 (id, connection, task)
             })
             .collect();
         let mut per_host: Vec<(&str, &Connection, Vec<LiveWorker>)> = Vec::new();
         let mut roster = Roster {
+            declared_hosts,
             hosts_probed: tasks.len(),
             ..Roster::default()
         };
         for (id, connection, task) in tasks {
-            match task.ok().and_then(|task| task.join().ok()) {
-                Some(Ok(workers)) => per_host.push((id, connection, workers)),
-                _ => roster.hosts_unavailable.push(id.to_owned()),
+            match task
+                .ok()
+                .and_then(|task| task.join().ok())
+                .unwrap_or(Err(ProbeFailure::Unreachable))
+            {
+                Ok(workers) => per_host.push((id, connection, workers)),
+                Err(reason) => {
+                    roster.hosts_unavailable.push(id.to_owned());
+                    roster.host_failures.insert(id.to_owned(), reason);
+                }
             }
+        }
+        // One collector clock for the scan, before optional glass discovery.
+        roster.as_of = observation_seconds(std::time::SystemTime::now());
+        roster.partial = !roster.hosts_unavailable.is_empty();
+        for (id, _, _) in &per_host {
+            roster.last_seen.insert((*id).to_owned(), roster.as_of);
         }
         let rex_tasks: Vec<_> = per_host
             .iter()
@@ -813,6 +915,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn probe_failures_require_specific_evidence() {
+        let reason = |result| json!(probe_sample("local", result).err());
+        assert_eq!(reason(Ok(b"bad json".to_vec())), "decode_error");
+        assert_eq!(
+            reason(Ok(b"keel:missing_python3\n".to_vec())),
+            "missing_python3"
+        );
+        assert_eq!(reason(Err(anyhow::anyhow!("exit 127"))), "unreachable");
+        assert_eq!(
+            reason(Err(
+                std::io::Error::from(std::io::ErrorKind::TimedOut).into()
+            )),
+            "timeout"
+        );
+    }
+
+    #[test]
+    fn pre_epoch_observation_uses_zero() {
+        let before = std::time::UNIX_EPOCH - std::time::Duration::from_secs(1);
+        assert_eq!(observation_seconds(before), 0);
+    }
+
+    #[test]
+    fn failed_refresh_preserves_the_last_observation_until_recovery() -> Result<()> {
+        let previous =
+            json!({"workers":[{"pid":42}], "as_of":12,"last_seen":{"local":11},"working":1});
+        let failed = collect(None, None, |_| anyhow::bail!("offline"))?;
+        assert_eq!(
+            studio_roster(collect(None, None, |_| anyhow::bail!("offline")), None)["stale"],
+            false
+        );
+        let error = studio_roster(Err(anyhow::anyhow!("failed")), Some(&previous));
+        assert_eq!(error["stale"], true);
+        assert_eq!(error["partial"], true);
+        assert_eq!(error["workers"], previous["workers"]);
+        let stale = studio_roster(Ok(failed), Some(&previous));
+        assert_eq!(stale["partial"], true);
+        assert_eq!(stale["stale"], true);
+        assert_eq!(stale["as_of"], 12);
+        assert_eq!(stale["last_seen"]["local"], 11);
+        assert_eq!(stale["workers"], previous["workers"]);
+        assert_eq!(stale["working"], 1);
+        assert_eq!(stale["host_failures"]["local"], "unreachable");
+        let recovered = collect(None, None, |_| Ok(b"[]".to_vec()))?;
+        let fresh = studio_roster(Ok(recovered), Some(&stale));
+        assert_eq!(fresh["stale"], false);
+        assert_eq!(fresh["workers"], json!([]));
+        Ok(())
+    }
+
+    #[test]
     fn transcript_probe_uses_bounded_correlated_files() -> Result<()> {
         let fixture = r#"
 import tempfile
@@ -837,6 +990,19 @@ with tempfile.TemporaryDirectory() as directory:
     assert all(row['label'] == 'shell_command' for row in events)
     assert all('sk-fixture' not in row['preview'] for row in events)
     assert current_activity(events)[0].startswith('Running cargo check'), events
+    default = home / '.keel'
+    for env, expected in [
+        ({}, [default]),
+        ({'KEEL_HOME': '/srv/home'}, [Path('/srv/home'), default]),
+        ({'KEEL_STATE_DIR': '/srv/state', 'KEEL_HOME': '/srv/home'}, [Path('/srv/state'), default]),
+        ({'KEEL_STATE_DIR': 'relative'}, [default]),
+    ]:
+        for name in ('KEEL_STATE_DIR', 'KEEL_HOME'):
+            os.environ.pop(name, None)
+        os.environ.update(env)
+        assert keel_state_dirs(home) == expected, env
+    for name in ('KEEL_STATE_DIR', 'KEEL_HOME'):
+        os.environ.pop(name, None)
     assert not find_activity('codex', home / 'missing', 16384, [8])
     assert not find_activity('codex', cwd, 16384, [0])
     encoded = str(cwd).replace(os.sep, '-')

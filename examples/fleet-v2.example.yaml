@@ -10,7 +10,7 @@ hosts:
     # Set up direct SSH access and verify the host key before probing.
     connection: {kind: ssh, identity: station.example}
     tracing_endpoint: https://collector.example:4318
-    capabilities: [core, hygiene, firstmate, omnigent, tailnet-serve, trace-store]
+    capabilities: [core, hygiene, coordinator, control-plane, tailnet-serve, trace-store]
     resources:
       max_concurrent_workers: 2
       worker_idle_timeout_s: 1800
@@ -20,10 +20,10 @@ hosts:
   worker:
     profile: linux-worker
     connection: {kind: ssh, identity: worker.example}
-    capabilities: [core, hygiene, second-mate]
+    capabilities: [core, hygiene, coordinator-helper]
 topology:
   control_plane:
-    omnigent_host: station
+    host: station
     exposure: tailscale-serve
   tracing:
     primary_host: station
@@ -41,24 +41,10 @@ schedules:
     kind: inspect-clean
     cron: "0 4 * * 0"
     dry_run: true
-  - id: retain-traces
-    host: station
-    kind: trace-retention
-    cron: "30 3 * * *"
   - id: review-skills
     host: station
-    kind: backpass
+    kind: retro
     cron: "0 2 * * *"
-    target_repos: [example-repository]
-    emit_skill_proposals: true
-  - id: review-forks
-    host: station
-    kind: fork-sync
-    cron: "0 9 * * 1"
-  - id: review-ci
-    host: station
-    kind: ci-health
-    cron: "0 9 * * 2"
   - id: review-tools
     host: station
     kind: tool-update
@@ -69,7 +55,7 @@ knowledge:
   insertion_policy: proposal-first
   retrieval_policy: explicit-tool
   max_preload_tokens: 1500
-glass: {adapter: omnigent}
+glass: {adapter: terminal}
 front_door: {adapter: external-relay, enabled: false}
 voice:
   enabled: false

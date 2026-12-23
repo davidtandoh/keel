@@ -1,3 +1,4 @@
+import { isTyping } from "./keyboard";
 // The console shell: sidebar rail, whisper top bar, eight workspaces, the
 // inspector drawer, the search palette and the operator dock.
 import {
@@ -26,6 +27,7 @@ import {
   readCliLeases,
   readPins,
   sanitizeMilestoneKey,
+  serverMode,
   stored,
   workerKey,
   workerState,
@@ -35,19 +37,29 @@ import {
   type Worker,
 } from "./model";
 import { harnessName } from "./vocab";
-import { Palette, type PaletteItem } from "./components/Palette";
+import {
+  Palette,
+  workspaceItems,
+  type PaletteItem,
+} from "./components/Palette";
 import { SetupHubModal } from "./components/SetupHubModal";
 import { SidebarRail, StopBanner, TopBar } from "./components/Strip";
+import {
+  NotificationToasts,
+  useNotificationsFeed,
+} from "./components/Notifications";
 import { SyncDrawer } from "./components/SyncDrawer";
 import { WorkerDock } from "./components/WorkerDock";
+import type { WorkerPaneControls } from "./components/WorkerPane";
 import { Pill } from "./components/kit";
-import { inFactory, type Api } from "./console/model";
+import { inFactory, isEmergencyStopped, type Api } from "./console/model";
 import {
   actionableDecisionGroups,
   decisionTitle,
   jobLive,
   openHost,
   openPlan,
+  type LaunchSummary,
   openSession,
   openWaiting,
 } from "./console/inspectors";
@@ -65,6 +77,13 @@ import {
   type ViewId,
 } from "./console/store";
 import type { FloorStage } from "./stage/stageEngine";
+import {
+  readThemeMode,
+  resolveTheme,
+  saveThemeMode,
+  useSystemTheme,
+  type ThemeMode,
+} from "./lib/theme";
 import { DecisionsView } from "./views/Decisions";
 import { FloorView } from "./views/Floor";
 import { FlowsView } from "./views/Flows";
@@ -74,7 +93,8 @@ import { NetworkView } from "./views/Network";
 import { SecurityView } from "./views/Security";
 import { OverviewView } from "./views/Overview";
 import { openProject, ProjectsView, scopedProjects } from "./views/Projects";
-import { inspectMilestone, scopedWorkers, WorkersView } from "./views/Workers";
+import { inspectMilestone } from "./components/StagePipeline";
+import { scopedWorkers, WorkersView } from "./views/Workers";
 
 /** Evidence reload cadence while a guarded job is still running. */
 const JOB_POLL_MS = 15000;
@@ -87,9 +107,18 @@ function parseView(name: string): ViewId | null {
 const hashView = () => parseView(location.hash.replace(/^#\/?/, ""));
 const routeName = (view: ViewId) => (view === "flows" ? "tracing" : view);
 
-function replaceViewHash(view: ViewId) {
+/**
+ * Moving between workspace routes adds a history entry, so browser Back and
+ * Forward step through workspaces. A bare or legacy link is rewritten in place.
+ */
+function syncViewHash(view: ViewId) {
   const hash = `#/${routeName(view)}`;
-  if (location.hash !== hash) history.replaceState(history.state, "", hash);
+  if (location.hash === hash) return;
+  const current = location.hash.replace(/^#\/?/, "");
+  const linked = parseView(current);
+  if (linked && routeName(linked) === current)
+    history.pushState(null, "", hash);
+  else history.replaceState(history.state, "", hash);
 }
 
 /** One broken panel must not blank the whole console. */
@@ -113,9 +142,12 @@ class Guard extends Component<
 }
 
 function LiveSummary({ c }: { c: Console }) {
-  const loops = c.e.loops
-    .filter((entry) => inFactory(c.e, c.factory, entry))
-    .filter((entry) => entry.phase?.kind !== "complete");
+  const loops =
+    c.view === "workers"
+      ? []
+      : c.e.loops
+          .filter((entry) => inFactory(c.e, c.factory, entry))
+          .filter((entry) => entry.phase?.kind !== "complete");
   const door = c.e.frontDoor;
   if (!loops.length && !door?.enabled) return null;
   return (
@@ -156,13 +188,37 @@ function DrawerContent({
 }
 
 function Drawer({ c }: { c: Console }) {
+  const panel = useRef<HTMLElement>(null);
   const close = useRef<HTMLButtonElement>(null);
+  // The control that opened the drawer; a replacement drawer keeps it.
+  const opener = useRef<HTMLElement | null>(null);
   const seq = c.drawer?.seq;
   useEffect(() => {
-    if (seq !== undefined) close.current?.focus({ preventScroll: true });
+    if (seq !== undefined) {
+      const active = document.activeElement;
+      if (
+        !opener.current &&
+        active instanceof HTMLElement &&
+        active !== document.body &&
+        !panel.current?.contains(active)
+      )
+        opener.current = active;
+      close.current?.focus({ preventScroll: true });
+      return;
+    }
+    // Closing returns focus to the opener, unless focus already moved on.
+    const back = opener.current;
+    opener.current = null;
+    const active = document.activeElement;
+    const stranded =
+      !active ||
+      active === document.body ||
+      Boolean(panel.current?.contains(active));
+    if (back?.isConnected && stranded) back.focus({ preventScroll: true });
   }, [seq]);
   return (
     <aside
+      ref={panel}
       id="drawer"
       className={`drawer ${c.drawer ? "is-open" : ""}`}
       aria-labelledby="drawer-title"
@@ -205,12 +261,7 @@ function SearchPalette({
     const { e, floor } = c;
     const sessions: Api[] = e.sessions?.recent ?? e.sessions?.sessions ?? [];
     return [
-      ...VIEWS.map(([id, label], index) => ({
-        id: `view-${id}`,
-        label,
-        detail: index < 9 ? `Workspace · key ${index + 1}` : "Workspace",
-        run: () => c.show(id),
-      })),
+      ...workspaceItems(c.show),
       {
         id: "method-memory",
         label: "Memory and sessions",
@@ -316,6 +367,7 @@ export default function App() {
     networkLoading,
     networkError,
     decisionsChecking,
+    decisionsStale,
   } = useEvidence(
     revision,
     forcedAt === revision,
@@ -357,9 +409,12 @@ export default function App() {
   const [setupHubTab, setSetupHubTab] = useState<SetupHubTab>("tracing");
   const [dockWakeSeq, setDockWakeSeq] = useState(0);
   const [host, setHost] = useState("");
-  const [theme, setTheme] = useState<"dark" | "light">(
-    stored("keel.theme", "dark") === "light" ? "light" : "dark",
-  );
+  const [hostJump, setHostJump] = useState(0);
+  // P3-3: System follows prefers-color-scheme (dark fallback); a saved Dark
+  // or Light wins. theme-init.js set the same theme before first paint.
+  const [themeMode, setThemeMode] = useState<ThemeMode>(readThemeMode);
+  const systemTheme = useSystemTheme();
+  const theme = resolveTheme(themeMode, systemTheme);
   // `--demo` advertises `meta.demo`; its pins live in memory only so demo
   // workers never leak into, or clobber, live Studio preferences.
   const demo = e.shell?.meta?.demo === true;
@@ -431,13 +486,37 @@ export default function App() {
       .split(",", MAX_PINNED_WORKERS);
     const roster = [...liveWorkersByKey.values()];
     return ids
-      .map((id) => roster.find((w) => String(w.pid) === id))
+      .map((raw) => {
+        let decoded = raw;
+        try {
+          decoded = decodeURIComponent(raw);
+        } catch {
+          return undefined;
+        }
+        return (
+          roster.find((w) => workerKey(w) === decoded) ??
+          (!decoded.includes(":")
+            ? roster.find((w) => String(w.pid) === decoded)
+            : undefined)
+        );
+      })
       .filter(isWorker);
   }, [demo, demoPins, livePins, liveWorkersByKey, popout]);
   const resolvedPins = useMemo(
     () => pins.map((entry) => liveWorkersByKey.get(workerKey(entry)) ?? entry),
     [pins, liveWorkersByKey],
   );
+  // The worker open in the Workers detail pane, kept current with the scan.
+  const [detailPick, setDetailPick] = useState<Worker | null>(null);
+  const detail = useMemo(
+    () =>
+      detailPick
+        ? (liveWorkersByKey.get(workerKey(detailPick)) ?? detailPick)
+        : null,
+    [detailPick, liveWorkersByKey],
+  );
+  // On Workers the detail pane replaces the dock, so no worker shows twice.
+  const detailOpen = !popout && view === "workers" && detail !== null;
   const watching = useMemo(() => {
     const next: Record<string, boolean> = {};
     for (const w of resolvedPins) next[workerKey(w)] = true;
@@ -460,7 +539,7 @@ export default function App() {
   const seq = useRef(0);
   const themeTimer = useRef<number | null>(null);
 
-  const toggleTheme = useCallback(() => {
+  const chooseTheme = useCallback((mode: ThemeMode) => {
     const root = document.documentElement;
     const reduce =
       typeof window.matchMedia === "function" &&
@@ -473,7 +552,8 @@ export default function App() {
         themeTimer.current = null;
       }, 220);
     }
-    setTheme((value) => (value === "dark" ? "light" : "dark"));
+    saveThemeMode(mode);
+    setThemeMode(mode);
   }, []);
 
   useEffect(
@@ -487,20 +567,19 @@ export default function App() {
   // A layout effect, so the floor engine reads the right palette on mount.
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
-    persist("keel.theme", theme);
   }, [theme]);
   useEffect(() => persist("keel.pins", JSON.stringify(livePins)), [livePins]);
   useEffect(() => {
     if (popout) return;
     persist("keel.view", routeName(view));
-    replaceViewHash(view);
+    syncViewHash(view);
   }, [view, popout]);
   useEffect(() => {
     const follow = () => {
       const linked = hashView();
       if (!linked) return;
       // A legacy link to the current workspace won't trigger the view effect.
-      if (linked === view) replaceViewHash(linked);
+      if (linked === view) syncViewHash(linked);
       else setView(linked);
     };
     window.addEventListener("hashchange", follow);
@@ -722,6 +801,10 @@ export default function App() {
     },
     [tryPin],
   );
+  const select = useCallback((worker: Worker | null) => {
+    setDetailPick(worker);
+    if (worker) setDrawer(null);
+  }, []);
   const unpin = useCallback(
     (worker: Worker) => {
       const key = workerKey(worker);
@@ -741,6 +824,47 @@ export default function App() {
       setPins(next);
     },
     [setPins],
+  );
+  const [pendingNudges, setPendingNudges] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const onNudgePending = useCallback((key: string, pending: boolean) => {
+    setPendingNudges((prev) => {
+      const next = new Set(prev);
+      if (pending) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  }, []);
+  const paneControls = useMemo<WorkerPaneControls>(
+    () => ({
+      takeover,
+      handback: handbackReq,
+      onTakeoverConsumed: consumeTakeover,
+      onHandbackConsumed: consumeHandback,
+      onControlChange: handleControlChange,
+      onNudgePending,
+      onWorkerControl: runWorkerControl,
+      busyWorkers,
+      leases,
+      handedBack,
+      handbackCompleted,
+      session: e.session,
+    }),
+    [
+      takeover,
+      handbackReq,
+      consumeTakeover,
+      consumeHandback,
+      handleControlChange,
+      onNudgePending,
+      runWorkerControl,
+      busyWorkers,
+      leases,
+      handedBack,
+      handbackCompleted,
+      e.session,
+    ],
   );
   const c = useMemo<Console>(() => {
     const value: Console = {
@@ -769,18 +893,29 @@ export default function App() {
       networkError,
       revision,
       connected: events.connected,
-      plan: (actionId: string, params?: Row) =>
+      plan: (actionId: string, params?: Row, launch?: LaunchSummary) =>
         actionId === "fleet.sync" && !params
           ? setSync(true)
-          : openPlan(value, actionId, params),
+          : openPlan(value, actionId, params, launch),
       pin,
       unpin,
       watching,
+      pinned: resolvedPins,
+      detail,
+      select,
+      paneControls,
       takeover: (worker) => {
         const key = workerKey(worker);
         if (busyWorkersRef.current[key]) return;
+        if (
+          serverMode(e.session).interactive === false ||
+          isEmergencyStopped(e)
+        )
+          return;
         setWorkerError((prev) => (prev?.key === key ? null : prev));
         if (!tryPin(worker)) return;
+        // While the detail pane stands in for the dock, it hosts the confirm.
+        if (detailOpen) select(worker);
         takeoverSeq.current += 1;
         setTakeover({
           key,
@@ -790,8 +925,13 @@ export default function App() {
       handback: (worker) => {
         const key = workerKey(worker);
         if (busyWorkersRef.current[key]) return;
+        if (serverMode(e.session).interactive === false) return;
         setWorkerError((prev) => (prev?.key === key ? null : prev));
-        if (pinsRef.current.some((entry) => workerKey(entry) === key)) {
+        // Ask the mounted pane, which may hold browser input, to hand back.
+        const paneMounted =
+          (detailOpen && workerKey(detail!) === key) ||
+          pinsRef.current.some((entry) => workerKey(entry) === key);
+        if (paneMounted) {
           handbackSeq.current += 1;
           setHandbackReq({
             key,
@@ -824,10 +964,17 @@ export default function App() {
       workerError,
       dismissWorkerLease,
       decisionsChecking,
+      decisionsStale,
       openPalette: () => setPalette(true),
       openSetupHub: (tab: SetupHubTab = "tracing") => {
         setSetupHubTab(tab);
         setSetupHubOpen(true);
+      },
+      showWorkersOn: (id: string) => {
+        setHost(id);
+        setHostJump((n) => n + 1);
+        setDrawer(null);
+        setView("workers");
       },
       openTrace: (traceId: string) => {
         setTraceFocus((prev) => ({ id: traceId, seq: (prev?.seq ?? 0) + 1 }));
@@ -861,12 +1008,18 @@ export default function App() {
     networkLoading,
     networkError,
     decisionsChecking,
+    decisionsStale,
     revision,
     events.connected,
     pin,
     unpin,
     tryPin,
     watching,
+    resolvedPins,
+    detail,
+    detailOpen,
+    select,
+    paneControls,
     controlled,
     leases,
     busyWorkers,
@@ -890,11 +1043,20 @@ export default function App() {
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
       const target = event.target instanceof Element ? event.target : null;
-      const typing = Boolean(target?.closest("input, textarea, select"));
+      if (event.defaultPrevented || event.isComposing) return;
+      const typing = isTyping(target);
       const terminal = Boolean(target?.closest(".terminal, .xterm"));
       if (
-        ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") ||
-        (event.key === "/" && !typing && !terminal)
+        (!typing &&
+          (event.metaKey || event.ctrlKey) &&
+          event.key.toLowerCase() === "k") ||
+        (event.key === "/" &&
+          !typing &&
+          !event.altKey &&
+          !event.metaKey &&
+          !event.ctrlKey &&
+          latest.current.view !== "workers" &&
+          !target?.closest("[role=dialog]"))
       ) {
         event.preventDefault();
         setPalette(true);
@@ -918,11 +1080,23 @@ export default function App() {
       if (typing) return;
       const next = VIEWS[Number(event.key) - 1];
       if (next && /^[1-9]$/.test(event.key)) setView(next[0]);
-      else if (event.key === "r" || event.key === "R") now.refresh(true);
+      else if (
+        !target?.closest(".worker-detail") &&
+        (event.key === "r" || event.key === "R")
+      )
+        now.refresh(true);
     };
     document.addEventListener("keydown", handler);
     return () => document.removeEventListener("keydown", handler);
   }, []);
+
+  const notifications = useNotificationsFeed(
+    c.e.shell?.meta?.notifications_studio_enabled === true,
+    revision,
+  );
+  const notificationEvents = Array.isArray(notifications?.events)
+    ? notifications.events
+    : [];
 
   return (
     <ConsoleProvider value={c}>
@@ -935,7 +1109,9 @@ export default function App() {
               busy={e.probing}
               railOpen={rail}
               onToggleRail={() => setRail((value) => !value)}
-              onTheme={toggleTheme}
+              themeMode={themeMode}
+              onThemeMode={chooseTheme}
+              notifications={notifications}
             />
             <LiveSummary c={c} />
             <main className="workspace">
@@ -952,7 +1128,7 @@ export default function App() {
                 <NetworkView />
               </Guard>
               <Guard name="Workers">
-                <WorkersView host={host} onHost={setHost} />
+                <WorkersView host={host} onHost={setHost} jump={hostJump} />
               </Guard>
               <Guard name="Tracing">
                 <FlowsView />
@@ -972,20 +1148,21 @@ export default function App() {
               <Drawer c={c} />
             </main>
             <WorkerDock
+              {...paneControls}
+              hidden={detailOpen}
+              exclude={detail && !popout ? workerKey(detail) : undefined}
+              pendingNudges={pendingNudges}
+              openWorker={
+                !popout && view !== "workers"
+                  ? (worker) => {
+                      select(worker);
+                      setView("workers");
+                    }
+                  : undefined
+              }
               demo={demo}
               wakeSeq={dockWakeSeq}
-              takeover={takeover}
-              handback={handbackReq}
-              onTakeoverConsumed={consumeTakeover}
-              onHandbackConsumed={consumeHandback}
-              onWorkerControl={runWorkerControl}
-              busyWorkers={busyWorkers}
-              leases={leases}
-              handedBack={handedBack}
-              handbackCompleted={handbackCompleted}
               pinNotice={pinNotice}
-              session={e.session}
-              onControlChange={handleControlChange}
               workers={resolvedPins}
               onWorkers={updatePins}
               revision={revision}
@@ -1002,6 +1179,10 @@ export default function App() {
           onOpenChange={setSetupHubOpen}
           interactive={e.session?.interactive === true}
           onApplied={() => refresh(true)}
+        />
+        <NotificationToasts
+          events={notificationEvents}
+          onNavigate={(target) => setView(target)}
         />
       </div>
     </ConsoleProvider>

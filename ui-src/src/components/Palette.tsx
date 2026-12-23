@@ -1,12 +1,31 @@
 // The ⌘K search palette. Local commands filter as you type; an optional
 // remote search adds bounded, redacted session hits after a short pause.
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { VIEWS, type ViewId } from "../console/store";
 import { fuzzyMatch } from "../model";
 export interface PaletteItem {
   id: string;
   label: string;
   detail: string;
   run: () => void;
+}
+
+/** Keep the first item for each id, so no entry is listed twice. */
+export function uniqueById<T extends { id: string }>(items: T[]): T[] {
+  const seen = new Set<string>();
+  return items.filter((item) => !seen.has(item.id) && seen.add(item.id));
+}
+
+/** One palette entry per workspace, keyed by view id. */
+export function workspaceItems(show: (view: ViewId) => void): PaletteItem[] {
+  return uniqueById(
+    VIEWS.map(([id, label], index) => ({
+      id: `view-${id}`,
+      label,
+      detail: index < 9 ? `Workspace · key ${index + 1}` : "Workspace",
+      run: () => show(id),
+    })),
+  );
 }
 /** Pause after the last keystroke before the remote search runs. */
 const SEARCH_DEBOUNCE_MS = 220;
@@ -32,10 +51,10 @@ export function Palette({
   const [selected, setSelected] = useState(0);
   const [remote, setRemote] = useState<PaletteItem[]>([]);
   const [note, setNote] = useState("");
-  const local = items
+  const local = uniqueById(items)
     .filter((item) => fuzzyMatch(`${item.label} ${item.detail}`, query))
     .slice(0, 30);
-  const matches = [...local, ...remote];
+  const matches = uniqueById([...local, ...remote]);
   useEffect(() => {
     setQuery("");
     setSelected(0);
@@ -177,7 +196,7 @@ export function Palette({
         ))}
         {!matches.length && <p className="empty">No matching commands.</p>}
       </div>
-      <p className="hint mono palette-foot" role="status">
+      <p className="hint palette-foot" role="status">
         {note || "↑ ↓ to move · Enter to open · previews are redacted"}
       </p>
     </dialog>

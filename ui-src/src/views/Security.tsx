@@ -1,10 +1,13 @@
 // Security workspace (Spec 35): Tier 1 posture and findings, the Tier 2
 // opt-in box watchdog and the Tier 3 open-source sensor catalog. Every
 // change goes through a guarded Plan → Confirm action.
-import { useEffect, useState } from "react";
-import { getJson } from "../api";
 import { BrandMark, hasBrandMark } from "../components/BrandMark";
 import { DomainIcon } from "../components/icons";
+import {
+  ACTION_UNSUPPORTED_HINT,
+  advertisedActions,
+  useActionCatalog,
+} from "../console/actions";
 import {
   CommandDisclosure,
   InfoTip,
@@ -13,6 +16,8 @@ import {
 } from "../components/kit";
 import type { Api } from "../console/model";
 import { useConsole } from "../console/store";
+
+export { advertisedActions };
 
 /** The interval the watchdog toggle proposes; the server owns the bounds. */
 export const WATCHDOG_INTERVAL_S = 900;
@@ -61,40 +66,7 @@ const count = (value: unknown) =>
 const text = (value: unknown) =>
   value == null || value === "" ? "—" : String(value);
 
-/**
- * Action IDs the server advertises at `/api/actions`, or null when the
- * catalog is unavailable or empty (older servers): then only the console's
- * interactive mode gates the buttons.
- */
-export function advertisedActions(raw: unknown): Set<string> | null {
-  const entries = Array.isArray(raw)
-    ? raw
-    : Array.isArray((raw as Api)?.actions)
-      ? (raw as Api).actions
-      : [];
-  const ids = entries
-    .map((entry: Api) => (typeof entry === "string" ? entry : entry?.action_id))
-    .filter((id: unknown): id is string => typeof id === "string");
-  return ids.length ? new Set(ids) : null;
-}
-
-function useActionCatalog(active: boolean): Set<string> | null {
-  const [catalog, setCatalog] = useState<Set<string> | null>(null);
-  useEffect(() => {
-    // Read the catalog whenever the workspace is shown; it is small.
-    if (!active) return;
-    let live = true;
-    getJson("/api/actions")
-      .then((raw) => live && setCatalog(advertisedActions(raw)))
-      .catch(() => live && setCatalog(null));
-    return () => {
-      live = false;
-    };
-  }, [active]);
-  return catalog;
-}
-
-const UNSUPPORTED = "This server does not offer this action.";
+const UNSUPPORTED = ACTION_UNSUPPORTED_HINT;
 
 function PostureStrip({ posture }: { posture: Api }) {
   const grade = String(posture?.grade ?? "unknown");
@@ -124,7 +96,7 @@ function PostureStrip({ posture }: { posture: Api }) {
             <dd>{count(posture?.open_findings)}</dd>
           </div>
         </dl>
-        <span className="hint mono">
+        <span className="hint">
           {posture?.scanned_utc
             ? `Scanned ${posture.scanned_utc}`
             : "Not scanned yet"}
@@ -134,13 +106,18 @@ function PostureStrip({ posture }: { posture: Api }) {
   );
 }
 
-function Findings({ findings }: { findings: Api[] }) {
+function Findings({ findings, graded }: { findings: Api[]; graded: boolean }) {
+  // An empty list is only "clean" once a scan has graded the posture.
   if (!findings.length)
     return (
       <article className="sheet sec-clean" aria-label="Findings">
         <div className="sec-clean-body">
-          <StatusIcon tone="good" />
-          <p>All local hygiene checks clean.</p>
+          <StatusIcon tone={graded ? "good" : ""} />
+          <p>
+            {graded
+              ? "All local hygiene checks clean."
+              : "No findings yet. Run a security scan to check."}
+          </p>
         </div>
       </article>
     );
@@ -239,7 +216,7 @@ function Watchdog({
           </div>
           <div>
             <dt>Interval</dt>
-            <dd className="mono">{formatInterval(interval)}</dd>
+            <dd>{formatInterval(interval)}</dd>
           </div>
           <div>
             <dt>Unit path</dt>
@@ -247,7 +224,7 @@ function Watchdog({
           </div>
           <div>
             <dt>Last run (UTC)</dt>
-            <dd className="mono">{text(watchdog?.last_run_utc)}</dd>
+            <dd>{text(watchdog?.last_run_utc)}</dd>
           </div>
         </dl>
         <div className="sec-actions">
@@ -416,7 +393,10 @@ export function SecurityView() {
       {data ? (
         <>
           <PostureStrip posture={data.posture ?? {}} />
-          <Findings findings={list(data.findings)} />
+          <Findings
+            findings={list(data.findings)}
+            graded={String(data.posture?.grade ?? "") in GRADE_META}
+          />
           <Watchdog
             watchdog={data.watchdog ?? {}}
             onPlan={onPlan}

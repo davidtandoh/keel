@@ -198,6 +198,8 @@ fn evaluate(options: &Options, out: &mut impl Write) -> Result<()> {
         }
     }
     out.flush()?;
+    // Failure-isolated headless notification evaluation (Spec 46).
+    let _ = crate::notify_cli::evaluate_headless_tick(fleet.as_ref(), Some(&snapshot.governor));
     Ok(())
 }
 

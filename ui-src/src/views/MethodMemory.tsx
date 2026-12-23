@@ -4,7 +4,15 @@ import { useState } from "react";
 import { fuzzyMatch } from "../model";
 import { mib, plural, stamp } from "../format";
 import { harnessName, projectionLabels } from "../vocab";
-import { L0_BUDGET_LINES, type Api } from "../console/model";
+import { actionGateState, advertisedActions } from "../console/actions";
+import {
+  isMultiHostFleet,
+  isPartialTelemetryCoverage,
+  L0_BUDGET_BYTES,
+  L0_BUDGET_LINES,
+  resolveSkillCoverageStatus,
+  type Api,
+} from "../console/model";
 import { openSession } from "../console/inspectors";
 import { useConsole, type Console } from "../console/store";
 import { BrandMark } from "../components/BrandMark";
@@ -115,12 +123,29 @@ function instructionRows(method: Api | null) {
   return rows;
 }
 
-function sessionCoverage(sessions: Api | null) {
-  return ["claude", "codex", "antigravity"].map((name) => ({
+const DEFAULT_SESSION_HARNESSES = ["claude", "codex", "antigravity"];
+
+export function sessionCoverage(sessions: Api | null) {
+  const byHarness =
+    sessions?.by_harness && typeof sessions.by_harness === "object"
+      ? (sessions.by_harness as Record<string, Api>)
+      : null;
+  const dynamicKeys = byHarness ? Object.keys(byHarness) : [];
+  const ordered: string[] = dynamicKeys.length
+    ? [
+        ...DEFAULT_SESSION_HARNESSES.filter((name) =>
+          dynamicKeys.includes(name),
+        ),
+        ...dynamicKeys
+          .filter((name) => !DEFAULT_SESSION_HARNESSES.includes(name))
+          .sort(),
+      ]
+    : DEFAULT_SESSION_HARNESSES;
+  return ordered.map((name) => ({
     name,
     label: harnessName(name),
-    count: (sessions?.by_harness?.[name]?.count ?? null) as number | null,
-    newest: (sessions?.by_harness?.[name]?.newest_utc ?? null) as string | null,
+    count: (byHarness?.[name]?.count ?? null) as number | null,
+    newest: (byHarness?.[name]?.newest_utc ?? null) as string | null,
   }));
 }
 
@@ -146,14 +171,19 @@ function openInstruction(c: Console, name: string, key: string) {
 
 function InstructionDetails({ row }: { row?: Api }) {
   if (!row) return <p className="hint">Instruction file unavailable.</p>;
-  const over = row.lines > L0_BUDGET_LINES;
+  const overLines = row.lines > L0_BUDGET_LINES;
+  const overBytes =
+    typeof row.bytes === "number" && row.bytes > L0_BUDGET_BYTES;
+  const over = overLines || overBytes;
   return (
     <>
       <Tags>
         <Pill tone={over ? "warn" : "good"}>
-          {over
+          {overLines
             ? `${row.lines - L0_BUDGET_LINES} lines over budget`
-            : "Within budget"}
+            : overBytes
+              ? "Over 12 KiB budget"
+              : "Within budget"}
         </Pill>
         {row.sync_status && (
           <Pill tone={row.sync_status === "drifted" ? "warn" : ""}>
@@ -165,7 +195,12 @@ function InstructionDetails({ row }: { row?: Api }) {
         rows={[
           ["Path", row.path],
           ["Lines", `${row.lines} of ${L0_BUDGET_LINES} budget`],
-          ["Bytes", row.bytes?.toLocaleString()],
+          [
+            "Bytes",
+            row.bytes != null
+              ? `${row.bytes.toLocaleString()} of ${L0_BUDGET_BYTES.toLocaleString()} B`
+              : null,
+          ],
           [
             "Managed markers",
             row.has_managed_markers == null
@@ -268,12 +303,31 @@ function VaultSessions({ recent }: { recent: Api[] }) {
   );
 }
 
-function openTier(c: Console, tier: string) {
-  if (tier === "l2") return openVault(c, "claude");
+function openTier(
+  c: Console,
+  tier: string,
+  actionCatalog?: Set<string> | null,
+) {
+  if (tier === "l2") {
+    const first = sessionCoverage(c.e.sessions)[0]?.name ?? "claude";
+    return openVault(c, first);
+  }
   const title = tier === "l0" ? "L0 hot instructions" : "L1 skills and retro";
-  c.open("Memory funnel", title, (c) => {
-    const hygiene = c.e.advise?.backpass_hygiene;
-    const method = c.e.advise?.method_and_skills;
+  c.open("Memory funnel", title, (current) => {
+    const hygiene = current.e.advise?.backpass_hygiene;
+    const method = current.e.advise?.method_and_skills;
+    const isPartial = isPartialTelemetryCoverage(
+      current.e.method?.telemetry_coverage,
+    );
+    const interactive = current.e.session?.interactive !== false;
+    const catalog =
+      actionCatalog !== undefined
+        ? actionCatalog
+        : advertisedActions(current.e.actions);
+    const retroGate = actionGateState(interactive, catalog, [
+      "retro.run",
+      "backpass.run",
+    ]);
     const check = (
       <RunAction
         {...instructionCheck}
@@ -287,11 +341,11 @@ function openTier(c: Console, tier: string) {
             <h3>Hot instruction files</h3>
             <InfoTip
               label="L0 budget"
-              text={`Instruction files load into every session (${L0_BUDGET_LINES}-line budget).`}
+              text={`Instruction files load into every session (${L0_BUDGET_LINES}-line / 12 KiB budget).`}
             />
           </div>
           <Values
-            rows={instructionRows(c.e.method).map(({ name, lines }) => [
+            rows={instructionRows(current.e.method).map(({ name, lines }) => [
               name,
               `${lines} lines`,
             ])}
@@ -313,7 +367,7 @@ function openTier(c: Console, tier: string) {
           <h3>Skill telemetry</h3>
           <InfoTip
             label="L1 skills"
-            text="Skills load on demand. Retro telemetry flags high-friction or unused skills."
+            text="Skills load on demand. Retro telemetry flags high-friction or unobserved skills."
           />
         </div>
         {(method || hygiene) && (
@@ -333,7 +387,14 @@ function openTier(c: Console, tier: string) {
                 "Not seen in sample",
                 method?.not_seen_in_sample_count ?? hygiene?.not_seen_in_sample,
               ],
-              ["Unused", method?.unused_skill_count ?? hygiene?.unused_skills],
+              ...(isPartial
+                ? []
+                : [
+                    [
+                      "Unused",
+                      method?.unused_skill_count ?? hygiene?.unused_skills,
+                    ] as [string, Api],
+                  ]),
               [
                 "Instruction files over budget",
                 hygiene?.oversized_instructions,
@@ -359,7 +420,11 @@ function openTier(c: Console, tier: string) {
                 ["L1 skills needing review", hygiene.high_friction_skills],
                 ["Dormant skills", hygiene.dormant_skills],
                 ["Not seen in sample", hygiene.not_seen_in_sample],
-                ["Unused skills", hygiene.unused_skills],
+                ...(isPartial
+                  ? []
+                  : [
+                      ["Unused skills", hygiene.unused_skills] as [string, Api],
+                    ]),
               ]}
             />
           </details>
@@ -368,11 +433,13 @@ function openTier(c: Console, tier: string) {
         <Tags>
           <button
             type="button"
-            onClick={() => c.plan("backpass.run", { dry_run: false })}
+            disabled={!retroGate.allowed}
+            title={retroGate.reason}
+            onClick={() => current.plan("retro.run", { dry_run: true })}
           >
             Run Retro analysis
           </button>
-          <button type="button" onClick={() => c.showPane("skills")}>
+          <button type="button" onClick={() => current.showPane("skills")}>
             Open the skill heatmap
           </button>
         </Tags>
@@ -381,26 +448,38 @@ function openTier(c: Console, tier: string) {
   });
 }
 
-function skillCoverageKey(skill: Api, isPartial: boolean): string {
-  if (typeof skill.coverage_status === "string" && skill.coverage_status) {
-    return skill.coverage_status;
-  }
-  if (skill.health_status === "dormant" && skill.invocations_total === 0) {
-    return isPartial ? "not_seen_in_sample" : "unused";
-  }
-  return String(skill.health_status ?? "unobserved");
-}
-
-function MemoryFunnel({ c }: { c: Console }) {
+function MemoryFunnel({
+  c,
+  actionCatalog,
+}: {
+  c: Console;
+  actionCatalog?: Set<string> | null;
+}) {
   const method = c.e.method;
   const hygiene = c.e.advise?.backpass_hygiene;
+  const multiHost = isMultiHostFleet(c.e.shell);
+  const interactive = c.e.session?.interactive !== false;
+  const catalog =
+    actionCatalog !== undefined
+      ? actionCatalog
+      : advertisedActions(c.e.actions);
+  const retroGate = actionGateState(interactive, catalog, [
+    "retro.run",
+    "backpass.run",
+  ]);
   const rows = instructionRows(method);
-  const over = rows.filter(({ lines }) => lines > L0_BUDGET_LINES).length;
+  const over = rows.filter(
+    ({ lines, row }) =>
+      lines > L0_BUDGET_LINES ||
+      (typeof row.bytes === "number" && row.bytes > L0_BUDGET_BYTES),
+  ).length;
   const skills: Api[] = method?.skills ?? [];
-  const isPartial = Boolean(method?.telemetry_coverage?.is_partial);
+  const rawCoverage = method?.telemetry_coverage;
+  const isPartial = isPartialTelemetryCoverage(rawCoverage);
   const tally = (state: string) =>
-    skills.filter((skill) => skillCoverageKey(skill, isPartial) === state)
-      .length;
+    skills.filter(
+      (skill) => resolveSkillCoverageStatus(skill, isPartial) === state,
+    ).length;
   const coverage = sessionCoverage(c.e.sessions);
   const total: number | undefined = c.e.sessions?.total_sessions;
   const scale = L0_BUDGET_LINES * 2;
@@ -422,12 +501,22 @@ function MemoryFunnel({ c }: { c: Console }) {
     }))
     .filter(
       (part) =>
-        part.weight > 0 ||
-        ["active", "dormant", "review_needed"].includes(part.state),
+        !(isPartial && part.state === "unused") &&
+        (part.weight > 0 ||
+          ["active", "dormant", "review_needed"].includes(part.state)),
     );
   const friction = skills.reduce((sum, s) => sum + s.friction_count, 0);
   const calls = skills.reduce((sum, s) => sum + s.invocations_total, 0);
   const most = Math.max(1, ...coverage.map(({ count }) => count ?? 0));
+  const l1ScopeLabel =
+    typeof rawCoverage?.hosts_sampled === "number" &&
+    typeof rawCoverage?.hosts_total === "number"
+      ? `${rawCoverage.hosts_sampled}/${rawCoverage.hosts_total} hosts sampled`
+      : "Coverage unknown";
+  const l1CoveragePill =
+    rawCoverage?.summary && String(rawCoverage.summary).trim()
+      ? String(rawCoverage.summary)
+      : "Coverage unknown · partial sample";
   const tiers = [
     {
       id: "l0",
@@ -456,17 +545,19 @@ function MemoryFunnel({ c }: { c: Console }) {
           <h2 id="memory-title">What agents remember</h2>
           <InfoTip
             label="What agents remember"
-            text={`L0 instructions load into every session (${L0_BUDGET_LINES}-line budget). L1 skills load on demand. L2 is the redacted session vault. Previously called the memory and retro funnel.`}
+            text={`L0 instructions load into every session (${L0_BUDGET_LINES}-line / 12 KiB budget). L1 skills load on demand. L2 is the redacted session vault. Previously called the memory and retro funnel.`}
           />
         </span>
         <button
           type="button"
-          onClick={() => c.plan("backpass.run", { dry_run: false })}
+          disabled={!retroGate.allowed}
+          title={retroGate.reason}
+          onClick={() => c.plan("retro.run", { dry_run: true })}
         >
           <DomainIcon name="eval" />
           Run Retro analysis
         </button>
-        <span className="hint mono" role="status">
+        <span className="hint" role="status">
           {!method
             ? "Collecting evidence…"
             : `${plural(rows.length, "instruction file")} · ${plural(skills.length, "skill")} · ${total != null ? plural(total, "session") : "vault unreported"}`}
@@ -474,13 +565,23 @@ function MemoryFunnel({ c }: { c: Console }) {
       </header>
       <div className="memory">
         <Mount
-          build={() => pyramidDiagram(tiers, (id) => openTier(c, id))}
-          deps={[JSON.stringify(tiers)]}
+          build={() =>
+            pyramidDiagram(tiers, (id) => openTier(c, id, actionCatalog))
+          }
+          deps={[
+            JSON.stringify(tiers),
+            catalog === null ? "null" : [...catalog].sort().join(","),
+          ]}
         />
         <section className="tier-col" aria-labelledby="l0-title">
           <h3 id="l0-title">
             <DomainIcon name="l0" className="inline-icon" />
             <span className="tier-tag">L0</span> Hot instructions
+            {multiHost && (
+              <Pill title="Reads instruction files on the Studio host only">
+                Local host
+              </Pill>
+            )}
           </h3>
           <div className="tier-body">
             {rows.map(({ key, name, lines, row }) => (
@@ -504,7 +605,9 @@ function MemoryFunnel({ c }: { c: Console }) {
                   tone:
                     lines >= scale
                       ? "bad"
-                      : lines > L0_BUDGET_LINES
+                      : lines > L0_BUDGET_LINES ||
+                          (typeof row.bytes === "number" &&
+                            row.bytes > L0_BUDGET_BYTES)
                         ? "warn"
                         : "",
                   mark: 0.5,
@@ -513,7 +616,7 @@ function MemoryFunnel({ c }: { c: Console }) {
               />
             ))}
             {rows.length > 0 && hygiene && (
-              <span className="hint mono">
+              <span className="hint">
                 {plural(hygiene.oversized_instructions, "oversized file")}
               </span>
             )}
@@ -530,8 +633,16 @@ function MemoryFunnel({ c }: { c: Console }) {
           <h3 id="l1-title">
             <DomainIcon name="l1" className="inline-icon" />
             <span className="tier-tag">L1</span> Skills and retro
+            {multiHost && (
+              <Pill tone={isPartial ? "warn" : "good"}>{l1ScopeLabel}</Pill>
+            )}
           </h3>
           <div className="tier-body">
+            {method && (
+              <Tags>
+                <Pill tone={isPartial ? "warn" : "good"}>{l1CoveragePill}</Pill>
+              </Tags>
+            )}
             {skills.length ? (
               <>
                 <SegBar
@@ -559,19 +670,21 @@ function MemoryFunnel({ c }: { c: Console }) {
                     ratio: calls ? friction / calls : 0,
                     tone: friction ? "warn" : "",
                   }}
-                  onClick={() => openTier(c, "l1")}
+                  onClick={() => openTier(c, "l1", actionCatalog)}
                 />
                 {hygiene && (
-                  <span className="hint mono">
+                  <span className="hint">
                     Retro · {hygiene.high_friction_skills} L1{" "}
                     {hygiene.high_friction_skills === 1 ? "skill" : "skills"}{" "}
                     needing review ·{" "}
                     {plural(hygiene.dormant_skills, "dormant skill")}
                     {hygiene.not_seen_in_sample > 0
                       ? ` · ${hygiene.not_seen_in_sample} not seen in sample`
-                      : hygiene.unused_skills > 0
-                        ? ` · ${hygiene.unused_skills} unused`
-                        : ""}
+                      : isPartial && hygiene.unused_skills > 0
+                        ? ` · ${hygiene.unused_skills} not seen in sample`
+                        : !isPartial && hygiene.unused_skills > 0
+                          ? ` · ${hygiene.unused_skills} unused`
+                          : ""}
                   </span>
                 )}
               </>
@@ -588,6 +701,11 @@ function MemoryFunnel({ c }: { c: Console }) {
           <h3 id="l2-title">
             <DomainIcon name="l2" className="inline-icon" />
             <span className="tier-tag">L2</span> Verbatim session vault
+            {multiHost && (
+              <Pill title="Reads local harness transcripts on the Studio host only">
+                Local host
+              </Pill>
+            )}
           </h3>
           <div className="tier-body">
             {coverage.map(({ name, label, count, newest }) => (
@@ -621,14 +739,34 @@ function MemoryFunnel({ c }: { c: Console }) {
 }
 
 function Sessions({ c }: { c: Console }) {
+  const multiHost = isMultiHostFleet(c.e.shell);
   const recent: Api[] = c.e.sessions?.recent ?? [];
-  const bloated: [Api, string][] = (c.e.mates?.hosts ?? [])
+  const mateHosts: Api[] = Array.isArray(c.e.mates?.hosts)
+    ? c.e.mates.hosts
+    : [];
+  const unreachableHosts = mateHosts
+    .filter((mate) => mate.reachable === false)
+    .map((mate) => String(mate.host));
+  const reachableCount = mateHosts.length - unreachableHosts.length;
+  const matesState = c.e.resourceState?.mates;
+  const bloated: [Api, string][] = mateHosts
     .flatMap((mate: Api) =>
       (mate.bloated_sessions ?? []).map((session: Api) => [session, mate.host]),
     )
     .sort(
       (a: [Api, string], b: [Api, string]) => b[0].size_bytes - a[0].size_bytes,
     );
+  const emptyLargeTitle = !c.e.mates
+    ? matesState?.status === "error"
+      ? "Coordinator probe failed."
+      : matesState?.status === "unconfigured"
+        ? "Coordinator probe not configured."
+        : "Waiting for the coordinator probe…"
+    : unreachableHosts.length > 0 && reachableCount === 0
+      ? `Not probed — host unreachable (${unreachableHosts.join(", ")})`
+      : unreachableHosts.length > 0
+        ? `No bloated sessions on reachable hosts (not probed: ${unreachableHosts.join(", ")})`
+        : "No session is over 1 MiB.";
   return (
     <article className="sheet sess-sheet" aria-labelledby="sess-title">
       <header className="sheet-head">
@@ -643,7 +781,14 @@ function Sessions({ c }: { c: Console }) {
       </header>
       <div className="sess scroll">
         <div>
-          <h3>Recent</h3>
+          <h3>
+            Recent{" "}
+            {multiHost && (
+              <Pill title="Reads local harness transcripts on the Studio host only">
+                Local host
+              </Pill>
+            )}
+          </h3>
           {recent.map((session) => (
             <ListRow
               key={session.session_id}
@@ -663,7 +808,19 @@ function Sessions({ c }: { c: Console }) {
           {!c.e.sessions && <ListRow title={c.sessionsNote} />}
         </div>
         <div>
-          <h3>Large · {bloated.length}</h3>
+          <h3>
+            Large · {bloated.length}{" "}
+            {multiHost && mateHosts.length > 0 && (
+              <Pill tone={unreachableHosts.length > 0 ? "warn" : "good"}>
+                {reachableCount}/{mateHosts.length} hosts sampled
+              </Pill>
+            )}
+          </h3>
+          {bloated.length > 0 && unreachableHosts.length > 0 && (
+            <Tags>
+              <Pill tone="warn">Not probed: {unreachableHosts.join(", ")}</Pill>
+            </Tags>
+          )}
           {bloated.slice(0, 12).map(([session, host], index) => (
             <BloatRow
               key={index}
@@ -672,25 +829,23 @@ function Sessions({ c }: { c: Console }) {
               onGuidance={() => openBloatGuidance(c, session, host)}
             />
           ))}
-          {!bloated.length && (
-            <ListRow
-              title={
-                c.e.mates
-                  ? "No session is over 1 MiB."
-                  : "Waiting for the coordinator probe…"
-              }
-            />
-          )}
+          {!bloated.length && <ListRow title={emptyLargeTitle} />}
         </div>
       </div>
     </article>
   );
 }
 
-export function MethodMemory({ c }: { c: Console }) {
+export function MethodMemory({
+  c,
+  actionCatalog,
+}: {
+  c: Console;
+  actionCatalog?: Set<string> | null;
+}) {
   return (
     <div className="memory-pane" hidden={c.pane !== "memory"}>
-      <MemoryFunnel c={c} />
+      <MemoryFunnel c={c} actionCatalog={actionCatalog} />
       <Sessions c={c} />
     </div>
   );

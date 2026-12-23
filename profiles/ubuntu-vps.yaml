@@ -5,7 +5,7 @@ hosts:
   station:
     profile: station
     connection: {kind: local}
-    capabilities: [core, hygiene, firstmate, omnigent, tailnet-serve]
+    capabilities: [core, hygiene, coordinator, control-plane, tailnet-serve]
     resources:
       max_concurrent_workers: 1
       worker_idle_timeout_s: 900
@@ -16,7 +16,7 @@ hosts:
       red_swap_mb: 1024
       spotlight_exclude_managed_dirs: false
 topology:
-  control_plane: {omnigent_host: station, exposure: tailscale-serve}
+  control_plane: {host: station, exposure: tailscale-serve}
 schedules:
   - id: watch-pressure
     host: station

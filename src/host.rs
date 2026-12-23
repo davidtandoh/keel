@@ -549,7 +549,7 @@ fn list(options: HostConfigOptions, out: &mut impl Write) -> Result<()> {
             .topology
             .control_plane
             .as_ref()
-            .is_some_and(|control| control.omnigent_host == *id)
+            .is_some_and(|control| control.host == *id)
         {
             roles.push("control_plane");
         }
@@ -708,6 +708,7 @@ fn write_added_yaml(
     config: &std::path::Path,
     yaml: &str,
     id: &str,
+    expected: managed_fs::ExpectedState<'_>,
     apply: bool,
     json_out: bool,
     out: &mut impl Write,
@@ -719,7 +720,21 @@ fn write_added_yaml(
             .context("fleet config has no parent directory")?;
         managed_fs::create_private_directory(parent)?;
         let _lock = managed_fs::lock_directory(parent, false)?;
-        managed_fs::write_with_backup(&config, yaml.as_bytes(), schema::MAX_CONFIG_BYTES)?
+        let stale_error = match expected {
+            managed_fs::ExpectedState::Absent => {
+                "fleet config was created since preview; re-run preview and retry"
+            }
+            managed_fs::ExpectedState::Sha256(_) => {
+                "fleet config changed since preview; re-run preview and retry"
+            }
+        };
+        managed_fs::write_with_backup_if_matches(
+            &config,
+            yaml.as_bytes(),
+            schema::MAX_CONFIG_BYTES,
+            expected,
+            stale_error,
+        )?
     } else {
         None
     };
@@ -818,9 +833,22 @@ fn add(args: AddOptions, out: &mut impl Write) -> Result<()> {
         };
 
         let existing_yaml = existing_source.as_ref().map(|(_, src)| src.as_str());
+        let expected_sha = existing_yaml.map(|src| keel::dispatch::sha256(src.as_bytes()));
+        let expected = expected_sha.as_deref().map_or(
+            managed_fs::ExpectedState::Absent,
+            managed_fs::ExpectedState::Sha256,
+        );
         let yaml =
             discover::render_fleet_addition(existing_yaml, &id, profile, &identity, &capabilities)?;
-        return write_added_yaml(&config, &yaml, &id, args.apply, args.options.json, out);
+        return write_added_yaml(
+            &config,
+            &yaml,
+            &id,
+            expected,
+            args.apply,
+            args.options.json,
+            out,
+        );
     }
 
     let id = args.id.context(
@@ -840,6 +868,7 @@ fn add(args: AddOptions, out: &mut impl Write) -> Result<()> {
     };
 
     if let Some(original) = existing_yaml {
+        let expected_sha = keel::dispatch::sha256(original.as_bytes());
         let (fleet, mut document) = schema::parse_document(&original)?;
         ensure!(!fleet.hosts.contains_key(&id), "host {id} already exists");
 
@@ -866,14 +895,30 @@ fn add(args: AddOptions, out: &mut impl Write) -> Result<()> {
         hosts.insert(Value::String(id.clone()), serde_yaml_ng::to_value(host)?);
         let yaml = serde_yaml_ng::to_string(&document)?;
         schema::parse(&yaml).context("updated fleet config is invalid")?;
-        return write_added_yaml(&config, &yaml, &id, args.apply, args.options.json, out);
+        return write_added_yaml(
+            &config,
+            &yaml,
+            &id,
+            managed_fs::ExpectedState::Sha256(&expected_sha),
+            args.apply,
+            args.options.json,
+            out,
+        );
     }
 
     let identity = args
         .ssh
         .context("initializing a new config requires --ssh <user@host>")?;
     let yaml = discover::render_fleet_addition(None, &id, profile, &identity, &capabilities)?;
-    write_added_yaml(&config, &yaml, &id, args.apply, args.options.json, out)
+    write_added_yaml(
+        &config,
+        &yaml,
+        &id,
+        managed_fs::ExpectedState::Absent,
+        args.apply,
+        args.options.json,
+        out,
+    )
 }
 
 fn onboard(args: OnboardOptions, out: &mut impl Write) -> Result<()> {
@@ -1092,7 +1137,7 @@ fn bootstrap(profile: RemoteProfile, user: &str) -> String {
         }
     };
     let privilege = if profile == RemoteProfile::LinuxWorker {
-        "# D7: an admin may separately install the SHA-pinned /usr/local/sbin/fleet-upgrade-omnigent wrapper and its narrow sudoers rule.\n"
+        "# D7: an admin may separately install the SHA-pinned upgrade wrapper declared in the component lock and its narrow sudoers rule.\n"
     } else {
         ""
     };
@@ -1119,4 +1164,285 @@ grep -Fqx -- "$key" "$HOME/.ssh/authorized_keys" ||
         "(\nset -eu\n# Choose a dedicated worker account. Review any existing account before continuing.\nif ! id {user} >/dev/null 2>&1; then\n    {create}\nfi\nsudo -H -u {user} sh -c {}\n{privilege}sudo ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub\n)",
         crate::process::shell_word(as_worker)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    const BASE_FLEET: &str = "schema_version: '2'\nrung: 3\nhosts:\n  relay:\n    profile: station\n    connection: {kind: local}\n";
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "keel-host-unit-{name}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn write_added_yaml_rejects_concurrent_peer_update_behind_directory_lock() {
+        let dir = temp_dir("concurrent-peer");
+        let cfg = dir.join("fleet.yaml");
+        let backup = dir.join("fleet.yaml.bak");
+        fs::write(&cfg, BASE_FLEET).unwrap();
+        let sha0 = keel::dispatch::sha256(BASE_FLEET.as_bytes());
+        let yaml_alpha = discover::render_fleet_addition(
+            Some(BASE_FLEET),
+            "alpha",
+            Profile::LinuxWorker,
+            "probe@alpha.example",
+            &[],
+        )
+        .unwrap();
+        let yaml_beta = discover::render_fleet_addition(
+            Some(BASE_FLEET),
+            "beta",
+            Profile::LinuxWorker,
+            "probe@beta.example",
+            &[],
+        )
+        .unwrap();
+
+        let lock = managed_fs::lock_directory(&dir, false).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let cfg_worker = cfg.clone();
+        let sha_worker = sha0.clone();
+        let worker = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            tx.send(()).unwrap();
+            write_added_yaml(
+                &cfg_worker,
+                &yaml_alpha,
+                "alpha",
+                managed_fs::ExpectedState::Sha256(&sha_worker),
+                true,
+                true,
+                &mut buf,
+            )
+        });
+
+        rx.recv().unwrap();
+        managed_fs::write_with_backup_if_matches(
+            &cfg,
+            yaml_beta.as_bytes(),
+            schema::MAX_CONFIG_BYTES,
+            managed_fs::ExpectedState::Sha256(&sha0),
+            "stale",
+        )
+        .unwrap();
+        drop(lock);
+
+        let err = worker.join().unwrap().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("fleet config changed since preview")
+        );
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), yaml_beta);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), BASE_FLEET);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_added_yaml_rejects_concurrent_initial_creation() {
+        let dir = temp_dir("concurrent-create");
+        let cfg = dir.join("fleet.yaml");
+        let backup = dir.join("fleet.yaml.bak");
+        let yaml_alpha = discover::render_fleet_addition(
+            None,
+            "alpha",
+            Profile::LinuxWorker,
+            "probe@alpha.example",
+            &[],
+        )
+        .unwrap();
+        let yaml_beta = discover::render_fleet_addition(
+            None,
+            "beta",
+            Profile::LinuxWorker,
+            "probe@beta.example",
+            &[],
+        )
+        .unwrap();
+
+        let lock = managed_fs::lock_directory(&dir, false).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let cfg_worker = cfg.clone();
+        let worker = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            tx.send(()).unwrap();
+            write_added_yaml(
+                &cfg_worker,
+                &yaml_alpha,
+                "alpha",
+                managed_fs::ExpectedState::Absent,
+                true,
+                true,
+                &mut buf,
+            )
+        });
+
+        rx.recv().unwrap();
+        managed_fs::write_with_backup_if_matches(
+            &cfg,
+            yaml_beta.as_bytes(),
+            schema::MAX_CONFIG_BYTES,
+            managed_fs::ExpectedState::Absent,
+            "stale",
+        )
+        .unwrap();
+        drop(lock);
+
+        let err = worker.join().unwrap().unwrap_err();
+        assert!(err.to_string().contains("created since preview"));
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), yaml_beta);
+        assert!(!backup.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_added_yaml_rejects_conflicting_same_host_id_race() {
+        let dir = temp_dir("same-id");
+        let cfg = dir.join("fleet.yaml");
+        let backup = dir.join("fleet.yaml.bak");
+        fs::write(&cfg, BASE_FLEET).unwrap();
+        let sha0 = keel::dispatch::sha256(BASE_FLEET.as_bytes());
+        let yaml_alpha = discover::render_fleet_addition(
+            Some(BASE_FLEET),
+            "peer-one",
+            Profile::LinuxWorker,
+            "probe@alpha.example",
+            &[],
+        )
+        .unwrap();
+        let yaml_beta = discover::render_fleet_addition(
+            Some(BASE_FLEET),
+            "peer-one",
+            Profile::LinuxWorker,
+            "probe@beta.example",
+            &[],
+        )
+        .unwrap();
+
+        let mut buf = Vec::new();
+        write_added_yaml(
+            &cfg,
+            &yaml_beta,
+            "peer-one",
+            managed_fs::ExpectedState::Sha256(&sha0),
+            true,
+            true,
+            &mut buf,
+        )
+        .unwrap();
+        let err = write_added_yaml(
+            &cfg,
+            &yaml_alpha,
+            "peer-one",
+            managed_fs::ExpectedState::Sha256(&sha0),
+            true,
+            true,
+            &mut buf,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("fleet config changed since preview")
+        );
+        let current = fs::read_to_string(&cfg).unwrap();
+        assert!(current.contains("probe@beta.example"));
+        assert!(!current.contains("probe@alpha.example"));
+        assert_eq!(fs::read_to_string(&backup).unwrap(), BASE_FLEET);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_added_yaml_handles_unchanged_replay_stale_replay_and_exact_backup() {
+        let dir = temp_dir("replay");
+        let cfg = dir.join("fleet.yaml");
+        let backup = dir.join("fleet.yaml.bak");
+        fs::write(&cfg, BASE_FLEET).unwrap();
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o640)).unwrap();
+        let sha0 = keel::dispatch::sha256(BASE_FLEET.as_bytes());
+
+        // Unchanged replay with matching digest succeeds with no backup created.
+        let mut buf = Vec::new();
+        write_added_yaml(
+            &cfg,
+            BASE_FLEET,
+            "relay",
+            managed_fs::ExpectedState::Sha256(&sha0),
+            true,
+            true,
+            &mut buf,
+        )
+        .unwrap();
+        let replay: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        assert!(replay["backup"].is_null());
+        assert!(!backup.exists());
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), BASE_FLEET);
+
+        // Valid write updates config and writes exact backup preserving mode.
+        let yaml_alpha = discover::render_fleet_addition(
+            Some(BASE_FLEET),
+            "alpha",
+            Profile::LinuxWorker,
+            "probe@alpha.example",
+            &[],
+        )
+        .unwrap();
+        buf.clear();
+        write_added_yaml(
+            &cfg,
+            &yaml_alpha,
+            "alpha",
+            managed_fs::ExpectedState::Sha256(&sha0),
+            true,
+            true,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), yaml_alpha);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), BASE_FLEET);
+        assert_eq!(
+            fs::metadata(&cfg).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(
+            fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        // Stale replay with prior digest is rejected cleanly without touching config or backup.
+        buf.clear();
+        let err = write_added_yaml(
+            &cfg,
+            &yaml_alpha,
+            "alpha",
+            managed_fs::ExpectedState::Sha256(&sha0),
+            true,
+            true,
+            &mut buf,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("fleet config changed since preview")
+        );
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), yaml_alpha);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), BASE_FLEET);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

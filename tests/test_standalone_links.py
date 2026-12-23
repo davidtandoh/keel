@@ -22,8 +22,13 @@ class StandaloneLinks(unittest.TestCase):
         self.index.parent.mkdir(parents=True)
 
     def check(self, *args):
+        extra = (
+            []
+            if any(a in ("--standalone", "--prepare-export") for a in args)
+            else ["--root", str(self.root)]
+        )
         return subprocess.run(
-            [sys.executable, str(CHECK), *args],
+            [sys.executable, str(CHECK), *extra, *args],
             cwd=self.root,
             capture_output=True,
             text=True,

@@ -11,10 +11,10 @@ daemons** required by Keel.
 
 ## Quickstart
 
-Try Studio with synthetic workers, traces and quotas.
+After installing Keel with one of the options below, try Studio with your local machine, or run `keel ui --demo` for synthetic preview data.
 
 ```sh
-brew install davidtandoh/tap/keel && keel ui --demo
+keel ui
 ```
 
 ![Studio Overview shows worker alerts, host pressure and quotas across five coding tools](docs/assets/overview-tour.gif)
@@ -22,8 +22,7 @@ brew install davidtandoh/tap/keel && keel ui --demo
 Run `keel ui` to inspect your own machine at [localhost](http://127.0.0.1:7420).
 No fleet configuration is required. Run `keel doctor` to check readiness.
 
-This guide describes `main`. If your release lacks `--demo` or a newer
-command, [build from source](#build-from-source).
+This guide describes `v0.2.0` and `main`. The synthetic `keel ui --demo` preview ships in `v0.2.0` and source builds; see [build from source](#build-from-source) if you are running an earlier release.
 
 <details>
 <summary>Install with the verified shell installer or a coding agent</summary>
@@ -32,7 +31,7 @@ The [installer](packaging/install.sh) checks the release archive against its
 published SHA-256 checksum before installing the binary.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/davidtandoh/keel/main/packaging/install.sh | sh -s -- --repo davidtandoh/keel --version v0.1.1
+curl -fsSL https://raw.githubusercontent.com/davidtandoh/keel/main/packaging/install.sh | sh -s -- --repo davidtandoh/keel --version v0.2.0
 export PATH="$HOME/.local/bin:$PATH"
 keel ui
 ```
@@ -63,8 +62,8 @@ to a live terminal takeover.
 | **Tracing** and **Method** | Find repeated tool calls, inspect skill health and review experiments. |
 | **Security** | Inspect findings, watchdog status and sensor prerequisites. |
 
-In **Workers**, open the Watch Dock. On a supported session backend, select
-**Take control** to request an operator lease. The lease gives you the
+In **Workers**, select a worker to open its detail pane. On a supported
+session backend, select **Take control** to request an operator lease. The lease gives you the
 terminal until you hand control back or the lease expires.
 
 ![Filter workers by host, inspect activity and diffs, then preview terminal takeover](docs/assets/workers-takeover.gif)
@@ -116,15 +115,20 @@ keel fleet sync --include-profiles --dry-run --json
 
 ## Give agents guarded access
 
-Run `keel mcp` to expose **23 Model Context Protocol (MCP) tools** over
+Run `keel mcp` to expose **25 Model Context Protocol (MCP) tools** over
 standard input and output. The [agent interface](docs/specs/40-agent-os-oversight.md)
 uses the [Spec 39 action tiers](docs/specs/39-human-action-tiers-and-studio-actions.md).
 
 | Access | Tools | Boundary |
 | --- | ---: | --- |
-| **Read** | 18 | Inspect workers, projects, traces and health, or preview fleet sync without exposing setting values. |
+| **Read** | 20 | Inspect workers, projects, traces, swap workloads and health, or preview fleet sync without exposing setting values. |
 | **Propose** | 2 | Submit a decision or method update for human review. Proposals never apply automatically. |
 | **Act** | 3 | List actions, plan a dry run and apply an approved plan with readiness checks and a single-use grant. |
+
+See the [capability matrix](docs/cli-reference.md#model-context-protocol-mcp)
+for the exact CLI vs MCP vs Studio comparison. Network/route inspection,
+credentials, deploys, host onboarding and setup mutations remain Studio-only or
+CLI-only.
 
 ## Governor and fleet security posture
 

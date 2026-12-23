@@ -2,7 +2,6 @@
 use std::fmt::Write;
 
 use clap::{Command, CommandFactory, ValueEnum};
-use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum ShellKind {
@@ -162,54 +161,4 @@ fi
 {candidates}  esac
 {finish}"#
     )
-}
-
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Doctor wiring is owned by the follow-up CLI slice"
-    )
-)]
-pub const HOST_TOOLS: [&str; 8] = [
-    "herdr", "just", "bat", "eza", "tv", "glow", "spf", "posting",
-];
-
-#[derive(Debug, Serialize)]
-pub struct HostTools<'a> {
-    pub present: Vec<&'a str>,
-    pub missing: Vec<&'a str>,
-}
-
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Doctor wiring is owned by the follow-up CLI slice"
-    )
-)]
-pub fn check_host_tools<'a>(
-    required_tools: &[&'a str],
-    mut available_lookup: impl FnMut(&str) -> bool,
-) -> HostTools<'a> {
-    let (present, missing) = required_tools
-        .iter()
-        .copied()
-        .partition(|tool| available_lookup(tool));
-    HostTools { present, missing }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reports_missing_and_present_tools_in_policy_order() {
-        let report = check_host_tools(&HOST_TOOLS, |tool| matches!(tool, "herdr" | "tv"));
-        assert_eq!(report.present, ["herdr", "tv"]);
-        assert_eq!(
-            report.missing,
-            ["just", "bat", "eza", "glow", "spf", "posting"]
-        );
-    }
 }

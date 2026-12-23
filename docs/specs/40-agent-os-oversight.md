@@ -4,7 +4,7 @@
 - **Status:** Implemented
 - **Approved:** 2026-12-17
 
-Re-homed and updated from the earlier Dec 14 draft (PR #169) to build cleanly
+Re-homed and updated from an earlier draft to build cleanly
 on Specs 23–39 and Studio Waves 0–4. Approved by the owner on 2026-12-17
 including Read, Propose, and Act MCP bands.
 

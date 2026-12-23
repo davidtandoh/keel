@@ -92,6 +92,12 @@ describe("milestone sanitization, session leases, and attach disclaimer", () => 
     expect(readCliLeases()).toEqual({});
   });
 
+  it("offers guidance without a command for an unsupported harness", () => {
+    const preview = attachPreview({ ...a, harness: "custom" });
+    expect(preview.command).toBe("");
+    expect(preview.note).toContain("no resume command");
+  });
+
   it("labels generated resume commands as session-reopening previews without process guarantee", () => {
     const preview = attachPreview(a);
     expect(preview.source).toBe("generated");

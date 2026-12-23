@@ -5,7 +5,7 @@ description: Review Keel fleet, skill, instruction, and knowledge evidence. Use 
 
 # Advise with Keel
 
-Use this workflow from Claude, Codex, Antigravity, Kiro, or a Firstmate
+Use this workflow from Claude, Codex, Antigravity, Kiro, or a coordinator
 `nightly-backpass` or weekly run.
 
 1. Call `keel_advise` and `keel_decisions` using the configured Keel MCP

@@ -1,3 +1,5 @@
+#[path = "mcp_swap.rs"]
+mod swap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -38,9 +40,16 @@ enum Handler {
     SessionsSearch,
     SessionsRead,
     FleetSyncPlan,
+    SwapWorkloads,
+    PatchLoops,
 }
 
 const TOOLS: &[(&str, &str, Handler)] = &[
+    (
+        "keel_swap_workloads",
+        "Inspect local Linux cgroup v2 swap charges and memory pressure; optionally select an existing configured host ID. No cleanup; nested rows cannot be added to parents.",
+        Handler::SwapWorkloads,
+    ),
     (
         "keel_status",
         "Report hardware and tools on configured hosts.",
@@ -85,6 +94,11 @@ const TOOLS: &[(&str, &str, Handler)] = &[
         "keel_proposals",
         "Summarize local Spec 19 benchmark proposals and experiment counts without exposing paths or private labels.",
         Handler::Diagnostic(crate::run_proposals_mcp),
+    ),
+    (
+        "keel_patch_loops",
+        "Report redacted Spec 52 patch-loop classifications and 7-day churn hotspots without exposing raw paths, prompts, or failure text.",
+        Handler::PatchLoops,
     ),
     (
         "keel_sessions_list",
@@ -170,6 +184,7 @@ fn diagnostic_projection(tool: &str, report: &Value) -> Value {
     let health = |value: &Value| {
         json!({
             "state": label(&value["state"], &["GREEN", "YELLOW", "RED"]),
+            "stopped": value["stopped"].as_bool(),
             "allow_background_spawns": value["allow_background_spawns"].as_bool(),
             "recommended_worker_idle_timeout_s": value["recommended_worker_idle_timeout_s"].as_u64()
         })
@@ -201,6 +216,15 @@ fn diagnostic_projection(tool: &str, report: &Value) -> Value {
                             "lease_store_unavailable",
                             "budget_incomplete",
                             "reclaim_failed",
+                            "active_process",
+                            "activity_unknown",
+                            "protected_path",
+                            "container_with_nested_repos",
+                            "container_with_state_files",
+                            "container_not_understood",
+                            "lease_status_unknown",
+                            "unusable_worktree_root",
+                            "nested_scan_incomplete",
                         ],
                     )
                 })
@@ -219,6 +243,15 @@ fn diagnostic_projection(tool: &str, report: &Value) -> Value {
                             "uncertain_git_status",
                             "process_holder",
                             "stateful_db_compaction",
+                            "idle_build_outputs",
+                            "merged_worktrees",
+                            "unmerged_worktrees",
+                            "docker_volumes",
+                            "declared_caches",
+                            "tagged_caches",
+                            "superseded_docker_images",
+                            "container_worktree",
+                            "scratch_folder",
                         ],
                     )
                 })
@@ -229,6 +262,16 @@ fn diagnostic_projection(tool: &str, report: &Value) -> Value {
                 "mode": label(&report["mode"], &["dry_run", "apply"]),
                 "tier": label(&report["tier"], &["observe", "safe"]),
                 "coverage": label(&report["coverage"], &["complete", "truncated", "timed_out", "unknown"]),
+                "truncated": report["truncated"].as_bool(),
+                "approval_reclaimable_bytes": report["approval_reclaimable_bytes"].as_u64(),
+                "build_output_count": report["build_outputs"].as_array().map(Vec::len),
+                "build_outputs_by_status": report["build_outputs"].as_array().map(|outputs| build_outputs_by_status(outputs)),
+                "worktree_bucket_counts": json!({
+                    "merged_clean": report["worktree_buckets"]["merged_clean"].as_array().map(Vec::len),
+                    "unmerged_clean": report["worktree_buckets"]["unmerged_clean"].as_array().map(Vec::len),
+                    "dirty_or_active": report["worktree_buckets"]["dirty_or_active"].as_array().map(Vec::len),
+                    "prunable": report["worktree_buckets"]["prunable"].as_array().map(Vec::len),
+                }),
                 "pressure_cause": cause(&report["pressure_cause"]),
                 "elapsed_ms": report["elapsed_ms"].as_u64(),
                 "estimated_reclaimable_bytes": report["estimated_reclaimable_bytes"].as_u64(),
@@ -237,7 +280,7 @@ fn diagnostic_projection(tool: &str, report: &Value) -> Value {
                 "refusal_count": report["refusals"].as_array().map(Vec::len),
                 "tier2_proposal_count": report["tier2_proposals"].as_array().map(Vec::len),
                 "categories": rows(&report["categories"], |cat| json!({
-                    "category": label(&cat["category"], &["regenerable_caches", "unowned_worktrees", "scratch_clones", "expired_leases", "cold_swap_holders", "tracing_stores"]),
+                    "category": label(&cat["category"], &["regenerable_caches", "unowned_worktrees", "scratch_clones", "expired_leases", "cold_swap_holders", "tracing_stores", "orphan_temp", "container_caches", "build_outputs", "live_worktrees"]),
                     "coverage": label(&cat["coverage"], &["complete", "truncated", "timed_out", "unknown"]),
                     "candidate_count": cat["candidate_count"].as_u64(),
                     "estimated_reclaimable_bytes": cat["estimated_reclaimable_bytes"].as_u64(),
@@ -309,12 +352,18 @@ fn diagnostic_projection(tool: &str, report: &Value) -> Value {
         }),
         "keel_doctor" => json!({
             "outcome": label(&report["outcome"], &["pass", "warn", "fail"]),
-            "checks": rows(&report["checks"], |check| json!({
-                "id": label(&check["id"], &["host_probe", "fleet_config", "git", "ssh", "gh",
-                    "firstmate", "omnigent", "agent_cli", "tailscale", "free_disk", "swap", "memory_pressure",
-                    "governor", "spotlight", "component_pins"]),
+            "checks": rows(&report["checks"], |check| {
+                let mut projected = json!({
+                "id": label(&check["id"], &["host_probe", "fleet_config", "coordinator", "control_plane",
+                    "agent_cli", "free_disk", "swap", "memory_pressure", "governor", "spotlight", "component_pins"])
+                    .or_else(|| label(&check["id"], crate::probe::TOOLS)),
                 "outcome": label(&check["outcome"], &["pass", "warn", "fail"])
-            }))
+                });
+                if let Some(stopped) = check["governor"]["stopped"].as_bool() {
+                    projected["stopped"] = json!(stopped);
+                }
+                projected
+            })
         }),
         "keel_advise" => json!({
             "fleet_health": {
@@ -346,11 +395,29 @@ fn diagnostic_projection(tool: &str, report: &Value) -> Value {
             "pressure_coverage": rows(&report["pressure_coverage"], |row| json!({"status": coverage_status(&row["status"])})),
             "items": rows(&report["items"], |item| json!({
                 "source": label(&item["source"], &["keel_account", "keel_coordinator", "keel_job",
-                    "coordinator_hold", "keel_host_pressure", "keel_loop", "keel_mcp_proposal"]),
+                    "coordinator_hold", "keel_host_pressure", "keel_loop", "keel_mcp_proposal",
+                    "keel_worker"]),
                 "severity": label(&item["severity"], &["urgent", "warning", "info"]),
                 "pressure_cause": cause(&item["pressure_cause"]),
                 "category": label(&item["category"], &["credentials", "quota_spend", "merge_infra",
-                    "irreversible", "product_ambiguity", "circuit_breaker"])
+                    "irreversible", "product_ambiguity", "circuit_breaker"]),
+                // Structured decision fields, as typed observations only.
+                "priority": label(&item["priority"], &["p0", "p1", "p2", "p3"]),
+                "asked_utc": item["asked_utc"].as_str()
+                    .and_then(crate::utc::timestamp)
+                    .and_then(crate::utc::format_timestamp),
+                "option_kinds": item["options"].as_array().into_iter().flatten()
+                    .map(|option| label(&option["kind"], &["action", "reply"]))
+                    .collect::<Vec<_>>(),
+                "has_recommendation": item["recommendation"].is_object(),
+                "allow_free_text": item["allow_free_text"].as_bool().unwrap_or(false),
+                "evidence": item["evidence"].is_object().then(|| json!({
+                    "derived_from": item["evidence"]["derived_from"].as_array().into_iter().flatten()
+                        .map(|source| label(source,
+                            &["lifecycle", "structured_activity", "pending_proposal", "approval_request"]))
+                        .collect::<Vec<_>>(),
+                    "complete": item["evidence"]["complete"].as_bool().unwrap_or(false)
+                }))
             }))
         }),
         _ => Value::Null,
@@ -362,6 +429,26 @@ fn label<'a>(value: &Value, allowed: &[&'a str]) -> Option<&'a str> {
         .iter()
         .copied()
         .find(|candidate| value.as_str() == Some(candidate))
+}
+
+/// Path-free review totals. `size_complete` is false when any size is a lower bound.
+fn build_outputs_by_status(outputs: &[Value]) -> Value {
+    ["idle", "recent", "active", "unknown"]
+        .into_iter()
+        .map(|status| {
+            let rows = || outputs.iter().filter(move |row| row["status"] == status);
+            let bytes = rows()
+                .filter_map(|row| row["bytes"].as_u64())
+                .fold(0_u64, u64::saturating_add);
+            let totals = json!({
+                "count": rows().count(),
+                "bytes": bytes,
+                "size_complete": rows().all(|row| row["size_coverage"] == "complete"),
+            });
+            (status.to_owned(), totals)
+        })
+        .collect::<Map<_, _>>()
+        .into()
 }
 
 fn coverage_status(value: &Value) -> Option<&'static str> {
@@ -440,7 +527,21 @@ fn validate_against_schema(schema: &Value, args: &Map<String, Value>) -> Result<
         match prop.get("type").and_then(Value::as_str) {
             Some("string") if !value.is_string() => return Err(INVALID_PARAMS),
             Some("boolean") if !value.is_boolean() => return Err(INVALID_PARAMS),
-            Some("integer") if value.as_u64().is_none() => return Err(INVALID_PARAMS),
+            Some("integer") => {
+                let Some(num) = value.as_u64() else {
+                    return Err(INVALID_PARAMS);
+                };
+                if let Some(min) = prop.get("minimum").and_then(Value::as_u64)
+                    && num < min
+                {
+                    return Err(INVALID_PARAMS);
+                }
+                if let Some(max) = prop.get("maximum").and_then(Value::as_u64)
+                    && num > max
+                {
+                    return Err(INVALID_PARAMS);
+                }
+            }
             Some("object") if !value.is_object() => return Err(INVALID_PARAMS),
             Some("array") => {
                 let Some(items) = value.as_array() else {
@@ -681,6 +782,7 @@ fn project_oversight_health(
     Ok(json!({
         "status": overall,
         "governor": {
+            "stopped": gov.stopped,
             "state": gov.state.to_string(),
             "allow_background_spawns": gov.allow_background_spawns,
             "reasons": gov.reasons,
@@ -696,7 +798,7 @@ fn project_oversight_health(
             "total": dec.total,
             "urgent": dec.urgent,
             "warnings": dec.warnings,
-            "mcp_pending": crate::decisions::mcp_proposals(&state_dir).len(),
+            "mcp_pending": dec.mcp_pending,
         },
         "security_posture": sec.map(|report| json!({
             "grade": report["posture"]["grade"],
@@ -730,6 +832,7 @@ fn tools_list_entries() -> Vec<Value> {
                 });
             }
             match handler {
+                Handler::SwapWorkloads => schema["properties"] = json!({"host_id":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_-]+$"}}),
                 Handler::FleetSyncPlan => schema["properties"] = json!({"include_profiles": {"type": "boolean", "default": true}}),
                 Handler::SessionsList => schema["properties"] = json!({"harness": {"type": "string", "enum": ["claude", "codex", "antigravity"]}, "since": {"type": "string"}, "limit": {"type": "integer", "minimum": 0, "maximum": 100}}),
                 Handler::SessionsSearch => {
@@ -828,24 +931,13 @@ fn tool_result(call: Call<'_>, config: Option<&Path>) -> Result<Value, RpcError>
             }));
         };
         let state_for_ready = state_dir.clone();
+        let config_for_ready = config.map(Path::to_path_buf);
         let state_for_plan = state_dir.clone();
         let state_for_confirm = state_dir.clone();
         let ctx = crate::mcp_write::WriteContext {
             state_dir,
             read_readiness: Box::new(move || {
-                let ctrl = crate::control::read(&state_for_ready)?;
-                let fleet = config.and_then(|path| keel::schema::load(path).ok());
-                let system = crate::probe::local_snapshot(true);
-                let fallback = crate::probe::Metrics::default();
-                let gov = crate::local_governor(&system, &fallback, fleet.as_ref());
-                Ok(crate::mcp_write::ReadinessSnapshot {
-                    governor_state: gov.state.to_string(),
-                    allow_background_spawns: gov.allow_background_spawns,
-                    control_paused: ctrl.paused,
-                    control_block_new: ctrl.block_new,
-                    control_revoke_l3: ctrl.revoke_l3,
-                    reasons: gov.reasons,
-                })
+                crate::read_admission_readiness(&state_for_ready, config_for_ready.as_deref())
             }),
             list_actions: Box::new(action_catalog),
             plan_action: Box::new(move |action_id, params| {
@@ -883,6 +975,12 @@ fn tool_result(call: Call<'_>, config: Option<&Path>) -> Result<Value, RpcError>
         handler,
         Handler::SessionsList | Handler::SessionsSearch | Handler::SessionsRead
     ) {
+        if let Some(def) = tools_list_entries()
+            .iter()
+            .find(|item| item["name"] == call.name)
+        {
+            validate_against_schema(&def["inputSchema"], &arguments)?;
+        }
         let value = Value::Object(arguments);
         let home = crate::sessions::home().map_err(|_| INVALID_PARAMS)?;
         let result = match handler {
@@ -930,6 +1028,31 @@ fn tool_result(call: Call<'_>, config: Option<&Path>) -> Result<Value, RpcError>
         });
     }
     let result = match handler {
+        Handler::SwapWorkloads => {
+            let host = match arguments.remove("host_id") {
+                None => None,
+                Some(Value::String(id))
+                    if !id.is_empty()
+                        && id.len() <= 128
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) =>
+                {
+                    Some(id)
+                }
+                _ => return Err(INVALID_PARAMS),
+            };
+            if !arguments.is_empty() {
+                return Err(INVALID_PARAMS);
+            }
+            let result = match host {
+                None => swap::report(),
+                Some(id) => swap::configured_report(config.ok_or(INVALID_PARAMS)?, &id),
+            };
+            return Ok(
+                json!({"content":[{"type":"text","text":result.to_string()}],"isError":false}),
+            );
+        }
         Handler::Diagnostic(run) if arguments.is_empty() => run(options, &mut buffer),
         Handler::Advisor => {
             let local_only = match arguments.remove("local_only") {
@@ -961,6 +1084,28 @@ fn tool_result(call: Call<'_>, config: Option<&Path>) -> Result<Value, RpcError>
                 ),
             };
             return Ok(json!({"content":[{"type":"text","text":text}],"isError":failed}));
+        }
+        Handler::PatchLoops => {
+            if !arguments.is_empty() {
+                return Err(INVALID_PARAMS);
+            }
+            let as_of_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| {
+                    i64::try_from(d.as_secs())
+                        .unwrap_or(0)
+                        .saturating_mul(1_000)
+                })
+                .unwrap_or(0);
+            let report = keel::patch_loop::collect_report(
+                None,
+                as_of_ms,
+                &keel::patch_loop::PatchLoopConfig::default(),
+            );
+            let redacted = keel::patch_loop::redact_for_mcp(&report, b"keel-mcp-redaction-key");
+            return Ok(
+                json!({"content":[{"type":"text","text":redacted.to_string()}],"isError":false}),
+            );
         }
         Handler::Diagnostic(_) | Handler::OversightWorkers => return Err(INVALID_PARAMS),
         Handler::SessionsList | Handler::SessionsSearch | Handler::SessionsRead => {
@@ -1077,6 +1222,92 @@ mod diagnostic_tests {
     use super::*;
 
     #[test]
+    fn housekeep_projection_groups_build_outputs_without_paths() {
+        let output = |status: &str, bytes: u64, size_coverage: &str| {
+            json!({"path": "/home/fixture-private/app/target", "project_root": "/home/fixture-private/app",
+                "status": status, "bytes": bytes, "size_coverage": size_coverage})
+        };
+        let report = json!({"build_outputs": [
+            output("idle", 10, "complete"),
+            output("idle", 5, "complete"),
+            output("active", 7, "timed_out"),
+            output("fixture-private-status", 1, "complete"),
+        ]});
+        let projected = diagnostic_projection("keel_housekeep", &report);
+        let groups = &projected["build_outputs_by_status"];
+        assert_eq!(
+            groups["idle"],
+            json!({"count": 2, "bytes": 15, "size_complete": true})
+        );
+        assert_eq!(
+            groups["active"],
+            json!({"count": 1, "bytes": 7, "size_complete": false})
+        );
+        assert_eq!(groups["recent"]["count"], 0);
+        assert!(!projected.to_string().contains("fixture-private"));
+        let missing = diagnostic_projection("keel_housekeep", &json!({}));
+        assert!(missing["build_outputs_by_status"].is_null());
+    }
+
+    #[test]
+    fn mcp_swap_workloads_accepts_reads_and_rejects_apply() {
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"keel_swap_workloads\",\"arguments\":{}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"keel_swap_workloads\",\"arguments\":{\"apply\":true}}}\n",
+        );
+        let mut output = Vec::new();
+        assert_eq!(
+            run(Options { config: None }, input.as_bytes(), &mut output).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let rows: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let tool = rows[0]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "keel_swap_workloads")
+            .unwrap();
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        let result: Value =
+            serde_json::from_str(rows[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(result["scope"], "local");
+        assert_eq!(result["source"], "linux_cgroup_v2");
+        assert_eq!(rows[2]["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn admission_projection_preserves_stopped_flags() {
+        for stopped in [false, true] {
+            let governor =
+                json!({"state": if stopped { "RED" } else { "GREEN" }, "stopped":stopped});
+            assert_eq!(
+                diagnostic_projection("keel_governor_status", &governor)["stopped"],
+                stopped
+            );
+            assert_eq!(
+                diagnostic_projection(
+                    "keel_advise",
+                    &json!({"fleet_health":{"governor":governor}})
+                )["fleet_health"]["governor"]["stopped"],
+                stopped
+            );
+            assert_eq!(
+                diagnostic_projection(
+                    "keel_doctor",
+                    &json!({"checks":[{"id":"governor", "governor":governor}]})
+                )["checks"][0]["stopped"],
+                stopped
+            );
+        }
+    }
+
+    #[test]
     fn doctor_projection_preserves_tailscale_failure_and_redacts_details() {
         let private = "fixture-private-host /fixture/private sk-fixture-token";
         let result = diagnostic_projection(
@@ -1105,6 +1336,42 @@ mod diagnostic_tests {
             let projected = diagnostic_projection("keel_advise", &report);
             assert_eq!(projected["drift"]["tools"]["status"], expected);
         }
+    }
+
+    #[test]
+    fn decision_projection_types_structured_fields_and_drops_their_text() {
+        let line = "fixture-private-name sk-fixture-token";
+        let projected = diagnostic_projection(
+            "keel_decisions",
+            &json!({"items": [
+                {"source": "keel_worker", "severity": "urgent", "priority": "p0",
+                 "context": line, "about": line, "allow_free_text": true,
+                 "asked_utc": "2026-12-20T10:00:00+02:00",
+                 "worker_ref": {"host": line, "worker_id": line},
+                 "recommendation": {"text": line},
+                 "options": [{"id": line, "label": line, "kind": "reply", "reply_text": line},
+                             {"id": "b", "label": line, "kind": line}],
+                 "evidence": {"derived_from": ["lifecycle", line], "complete": false}},
+                {"source": "keel_job", "severity": "info", "priority": line, "asked_utc": line}
+            ]}),
+        );
+        let first = &projected["items"][0];
+        assert_eq!(first["source"], "keel_worker");
+        assert_eq!(first["priority"], "p0");
+        assert_eq!(first["asked_utc"], "2026-12-20T08:00:00Z");
+        assert_eq!(first["option_kinds"], json!(["reply", null]));
+        assert_eq!(first["has_recommendation"], true);
+        assert_eq!(first["allow_free_text"], true);
+        assert_eq!(
+            first["evidence"],
+            json!({"derived_from": ["lifecycle", null], "complete": false})
+        );
+        // A legacy item keeps the old shape with empty structured fields.
+        let legacy = &projected["items"][1];
+        assert!(legacy["priority"].is_null() && legacy["asked_utc"].is_null());
+        assert!(legacy["evidence"].is_null());
+        assert_eq!(legacy["option_kinds"], json!([]));
+        assert!(!projected.to_string().contains("fixture-private"));
     }
 
     #[test]
@@ -1213,5 +1480,182 @@ mod diagnostic_tests {
         assert_eq!(proposals["by_status"]["applied"], 1);
         assert!(proposals["proposals"][1]["status"].is_null());
         assert!(!proposals.to_string().contains("fixture-private"));
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn k18_mcp_tool_counts_action_tiers_exclusions_and_docs_stay_aligned() {
+        let tools = tools_list_entries();
+        assert_eq!(
+            tools.len(),
+            25,
+            "MCP tool count must match approved specs (incl. Spec 52 keel_patch_loops)"
+        );
+        let read_only = tools
+            .iter()
+            .filter(|tool| tool["annotations"]["readOnlyHint"] == true)
+            .count();
+        let destructive: Vec<_> = tools
+            .iter()
+            .filter(|tool| tool["annotations"]["destructiveHint"] == true)
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(read_only, 21);
+        assert_eq!(destructive, ["keel_action_apply"]);
+
+        let propose_count = tools
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t["name"].as_str(),
+                    Some("keel_propose_decision" | "keel_propose_method_update")
+                )
+            })
+            .count();
+        let act_count = tools
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t["name"].as_str(),
+                    Some("keel_action_catalog" | "keel_action_plan" | "keel_action_apply")
+                )
+            })
+            .count();
+        let read_band = tools.len() - propose_count - act_count;
+        assert_eq!((read_band, propose_count, act_count), (20, 2, 3));
+
+        let catalog = crate::actions::catalog();
+        let all_actions = catalog.as_array().unwrap();
+        assert_eq!(all_actions.len(), 37);
+        for (id, tier) in [
+            ("notifications.configure", "confirm"),
+            ("notifications.test", "preview"),
+        ] {
+            let action = all_actions
+                .iter()
+                .find(|action| action["action_id"] == id)
+                .unwrap();
+            assert_eq!(action["tier"], tier, "{id}");
+            assert_eq!(crate::actions::action_meta(id).0, tier, "{id}");
+        }
+
+        let state_dir = std::env::temp_dir().join(format!(
+            "keel-k18-{}-{}",
+            std::process::id(),
+            crate::jobs::new_id().unwrap()
+        ));
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let ctx = crate::mcp_write::WriteContext {
+            state_dir: state_dir.clone(),
+            read_readiness: Box::new(|| {
+                Ok(crate::mcp_write::ReadinessSnapshot {
+                    governor_state: "GREEN".into(),
+                    allow_background_spawns: true,
+                    control_paused: false,
+                    control_block_new: false,
+                    control_revoke_l3: false,
+                    reasons: vec![],
+                })
+            }),
+            list_actions: Box::new(|| Ok(catalog.clone())),
+            plan_action: Box::new(|_, _| anyhow::bail!("must not plan")),
+            confirm_action: Box::new(|_| anyhow::bail!("must not confirm")),
+            redact: Box::new(|s| s.to_owned()),
+        };
+
+        let listed = crate::mcp_write::dispatch(&ctx, "keel_action_catalog", &json!({})).unwrap();
+        let mcp_actions = listed["actions"].as_array().unwrap();
+        assert_eq!(mcp_actions.len(), 16);
+        let mut immediate = 0usize;
+        let mut preview = 0usize;
+        let mut confirm = 0usize;
+        let mut mcp_ids = std::collections::BTreeSet::new();
+        for item in mcp_actions {
+            let id = item["action_id"].as_str().unwrap();
+            let (tier, _) = crate::actions::action_meta(id);
+            assert_eq!(item["tier"], tier, "{id}");
+            match tier {
+                "immediate" => immediate += 1,
+                "preview" => preview += 1,
+                "confirm" => confirm += 1,
+                other => panic!("unexpected tier {other} for {id}"),
+            }
+            mcp_ids.insert(id.to_owned());
+        }
+        assert_eq!((immediate, preview, confirm), (4, 8, 4));
+
+        let excluded = [
+            "tracing.auth_init",
+            "fleet.deploy_self",
+            "fleet.deploy_self_release",
+            "host.onboard",
+            "host.tune_resources",
+            "account.refresh_token",
+            "account.guided_auth",
+            "setup.tracing",
+            "setup.schedules",
+            "setup.method_root",
+            "retro.run",
+            "retro.dataset",
+            "backpass.run",
+            "security.bootstrap",
+            "backpass.dataset",
+            "project.evaluate",
+            "job.dispatch",
+            "notifications.configure",
+            "notifications.test",
+            "benchmark.prepare",
+            "benchmark.run",
+        ];
+        assert_eq!(excluded.len(), 21);
+        let all_ids: std::collections::BTreeSet<_> = all_actions
+            .iter()
+            .map(|action| action["action_id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(all_ids.len(), all_actions.len(), "duplicate action IDs");
+        let covered_ids = mcp_ids
+            .iter()
+            .cloned()
+            .chain(excluded.iter().map(|id| (*id).to_owned()))
+            .collect();
+        assert_eq!(all_ids, covered_ids, "MCP coverage must match the catalog");
+        for id in excluded.into_iter().chain(["network.sample"]) {
+            assert!(!mcp_ids.contains(id), "{id} must stay excluded from MCP");
+            let err = crate::mcp_write::dispatch(
+                &ctx,
+                "keel_action_plan",
+                &json!({"action_id": id, "params": {}}),
+            )
+            .unwrap_err();
+            assert_eq!(err.to_string(), "action_not_allowed", "{id}");
+        }
+        let _ = std::fs::remove_dir_all(&state_dir);
+
+        let cli_ref = include_str!("../docs/cli-reference.md");
+        let readme = include_str!("../README.md");
+        let skill = include_str!("../SKILL.md");
+        let context_doc = include_str!("../docs/context.md");
+        for snippet in [
+            "**25 tools**",
+            "**20 Read**",
+            "**21 tools read-only**",
+            "`keel_swap_workloads`",
+            "`keel_patch_loops`",
+            "Capability Matrix: MCP vs Studio vs CLI",
+            "16 of 37",
+            "Studio / Loopback-Only Actions (21)",
+            "`notifications.configure` | `confirm`",
+            "`notifications.test` | `preview`",
+        ] {
+            assert!(cli_ref.contains(snippet), "cli-reference missing {snippet}");
+        }
+        for id in excluded {
+            assert!(cli_ref.contains(id), "cli-reference missing {id}");
+        }
+        assert!(readme.contains("25 Model Context Protocol (MCP) tools"));
+        assert!(readme.contains("| **Read** | 20 |"));
+        assert!(skill.contains("has 25 tools"));
+        assert!(skill.contains("21 are read-only (20 Read tools and `keel_action_catalog`)"));
+        assert!(context_doc.contains("25 tools"));
     }
 }

@@ -93,6 +93,9 @@ impl Case {
             verifier_timeout_seconds: self.verifier_timeout_seconds,
             max_attempt_seconds: self.max_attempt_seconds,
             agent_command: self.agent_command.clone(),
+            challenger_command: None,
+            hidden_checks: None,
+            setup: None,
             components: self.components.clone(),
             l0_lines_saved: self.l0_lines_saved,
         }

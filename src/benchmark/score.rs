@@ -32,9 +32,17 @@ struct Attempt {
     observed_case_sha256: Option<String>,
     observed_config_sha256: Option<String>,
     outcome: Outcome,
+    #[serde(default)]
+    failure: Option<String>,
     elapsed_ms: u32,
     first_useful_ms: Option<u32>,
     cost_microdollars: Option<u64>,
+    #[serde(default)]
+    retries: Option<u32>,
+    #[serde(default)]
+    tool_calls: Option<u32>,
+    #[serde(default)]
+    tokens: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -73,6 +81,14 @@ struct Arm {
     unverified: usize,
     over_budget: usize,
     unpriced: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost_capped: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retries: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tokens: Option<u64>,
     #[serde(skip)]
     known_spend: u64,
     worst_elapsed_ms: Option<u32>,
@@ -90,6 +106,18 @@ impl Arm {
         self.worst_elapsed_ms = self.worst_elapsed_ms.max(Some(a.elapsed_ms));
         if !slot.matched {
             self.unverified += 1;
+        }
+        if a.failure.as_deref() == Some("cost_cap") {
+            self.cost_capped = Some(self.cost_capped.unwrap_or(0) + 1);
+        }
+        if let Some(retries) = a.retries {
+            self.retries = Some(self.retries.unwrap_or(0).saturating_add(retries));
+        }
+        if let Some(calls) = a.tool_calls {
+            self.tool_calls = Some(self.tool_calls.unwrap_or(0).saturating_add(calls));
+        }
+        if let Some(tokens) = a.tokens {
+            self.tokens = Some(self.tokens.unwrap_or(0).saturating_add(tokens));
         }
         // Keep reported incidents and spend visible even on an identity mismatch.
         match a.outcome {

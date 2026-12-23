@@ -58,7 +58,10 @@ pub fn now_days() -> Result<i64> {
 }
 
 pub fn current_date() -> Result<String> {
-    let mut days = now_days()?;
+    date_from_days(now_days()?)
+}
+
+pub fn date_from_days(mut days: i64) -> Result<String> {
     let mut year = 1970;
     while days >= month_days(year, 2).map_or(365, |february| 337 + february) {
         days -= month_days(year, 2).map_or(365, |february| 337 + february);

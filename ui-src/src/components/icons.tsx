@@ -142,6 +142,7 @@ const ACTION_ICONS: Record<string, DomainIconName> = {
   "project.evaluate": "eval",
   "retro.dataset": "eval",
   "retro.pin_trace": "pin",
+  "retro.run": "eval",
   "security.bootstrap": "sensor",
   "security.scan": "shield",
   "security.watchdog": "watchdog",

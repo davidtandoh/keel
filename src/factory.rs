@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    accounts, doctor, local_file, loop_engine, managed_fs, probe, projects, router,
+    accounts, doctor, local_file, loop_engine, managed_fs, projects, router,
     schema::{self, AiDlcMechanism, Fleet, ProjectFactory},
 };
 
@@ -82,7 +82,8 @@ fn repo_status<'a>(factory: &ProjectFactory, path: &'a str, deadline: Instant) -
 #[derive(Serialize)]
 struct AiDlcDescriptor<'a> {
     mechanism: AiDlcMechanism,
-    expected_tools: &'static [&'static str],
+    /// Typed gates in this preset that need an operator-configured adapter.
+    required_gates: &'static [&'static str],
     required_artifacts: Vec<&'a str>,
     verify_cmd: Option<&'a str>,
     require_human_phase_gates: bool,
@@ -91,8 +92,8 @@ struct AiDlcDescriptor<'a> {
 impl<'a> AiDlcDescriptor<'a> {
     fn resolve(factory: &'a ProjectFactory) -> Self {
         let mechanism = factory.ai_dlc_mechanism();
-        let (expected_tools, default_artifacts): (&[_], &[_]) = match mechanism {
-            AiDlcMechanism::KunchenAxi => (&["lavish", "no-mistakes"], &[]),
+        let (required_gates, default_artifacts): (&[_], &[_]) = match mechanism {
+            AiDlcMechanism::KunchenAxi => (&["artifact_review", "validation"], &[]),
             AiDlcMechanism::AnthropicHarness => (&[], &["FEATURES.md"]),
             _ => (&[], &[]),
         };
@@ -106,7 +107,7 @@ impl<'a> AiDlcDescriptor<'a> {
         }
         Self {
             mechanism,
-            expected_tools,
+            required_gates,
             required_artifacts,
             verify_cmd: factory.effective_verify_cmd(),
             require_human_phase_gates: factory
@@ -117,19 +118,6 @@ impl<'a> AiDlcDescriptor<'a> {
     }
 
     fn check(&self, factory: &ProjectFactory, config: &str, hints: &mut Vec<String>) -> Value {
-        let tools: Vec<_> = self
-            .expected_tools
-            .iter()
-            .map(|tool| {
-                let present = probe::local_executable(tool).is_some();
-                if !present {
-                    hints.push(format!(
-                        "Install {tool} on the local host and add it to PATH. Confirm with `command -v {tool}`."
-                    ));
-                }
-                json!({"tool": tool, "present": present})
-            })
-            .collect();
         let mut artifacts = Vec::new();
         if !self.required_artifacts.is_empty() {
             for repo in &factory.repos {
@@ -150,7 +138,7 @@ impl<'a> AiDlcDescriptor<'a> {
                 }
             }
         }
-        json!({"tools": tools, "artifacts": artifacts})
+        json!({"gates": self.required_gates, "artifacts": artifacts})
     }
 }
 

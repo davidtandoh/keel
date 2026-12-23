@@ -2,7 +2,7 @@
 #[path = "completions.rs"]
 pub mod completions;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -26,7 +26,6 @@ const MAX_METADATA: usize = 16 * 1024;
 const MAX_BOOTSTRAP_ENTRIES: usize = 4096;
 const MAX_BOOTSTRAP_DEPTH: usize = 32;
 const MAX_PARALLEL_LANES: usize = 6;
-const MAX_TREEHOUSE_STATE: usize = 1024 * 1024;
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -46,11 +45,10 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    MigrateTreehouse {
+    /// Record leases for this repository's existing linked worktrees.
+    Import {
         #[arg(long)]
         repo: PathBuf,
-        #[arg(long)]
-        legacy_root: Option<PathBuf>,
         #[command(flatten)]
         action: ActionOptions,
     },
@@ -138,7 +136,7 @@ fn safe_id(id: &str) -> bool {
 }
 fn pool() -> Result<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is required")?);
-    managed_fs::absolute(&home.join(".keel/worktrees"))
+    managed_fs::absolute(&keel::state_dir::for_home(&home)?.join("worktrees"))
 }
 fn private_dir(path: &Path) -> Result<()> {
     managed_fs::check_directory(path)?;
@@ -255,7 +253,7 @@ impl Command {
     pub fn json_requested(&self) -> bool {
         match self {
             Self::List { json } | Self::Status { json } | Self::Conflicts { json, .. } => *json,
-            Self::MigrateTreehouse { action, .. } => action.json,
+            Self::Import { action, .. } => action.json,
             Self::Completions { .. } => false,
             Self::Lease(o) => o.json,
             Self::Release(o) => o.json,
@@ -283,21 +281,11 @@ impl Command {
             Self::Completions { .. } | Self::Conflicts { .. } => {
                 anyhow::bail!("read-only command was already handled")
             }
-            Self::MigrateTreehouse {
-                repo,
-                legacy_root,
-                action,
-            } => {
-                let legacy_root = legacy_root
-                    .or_else(|| std::env::var_os("TREEHOUSE_ROOT").map(PathBuf::from))
-                    .map(Ok)
-                    .unwrap_or_else(|| {
-                        crate::sessions::home().map(|home| home.join(".treehouse"))
-                    })?;
+            Self::Import { repo, action } => {
                 let receipt = if action.apply {
-                    apply_migrate_treehouse(&root, &repo, &legacy_root)?
+                    apply_import(&root, &repo)?
                 } else {
-                    plan_migrate_treehouse(&root, &repo, &legacy_root)?
+                    plan_import(&root, &repo)?
                 };
                 output(out, &serde_json::to_value(receipt)?, action.json)?;
             }
@@ -685,147 +673,170 @@ pub fn predict_conflicts(repo_root: &Path, lanes: &[String]) -> Result<Vec<Confl
     Ok(matrix)
 }
 
-#[derive(Deserialize)]
-struct TreehouseState {
-    #[serde(default)]
-    version: u8,
-    worktrees: Option<Vec<TreehouseEntry>>,
-}
-
-#[derive(Deserialize)]
-struct TreehouseEntry {
-    path: PathBuf,
-    #[serde(default)]
-    destroying: bool,
-    #[serde(default)]
-    owner_pid: u32,
-    #[serde(default)]
-    leased: bool,
-}
-
 #[derive(Serialize)]
-pub struct MigrationReceipt {
+pub struct ImportReceipt {
     pub applied: bool,
     candidates: Vec<Lease>,
-    pub warnings: Vec<MigrationWarning>,
+    pub warnings: Vec<ImportWarning>,
 }
 
 #[derive(Serialize)]
-pub struct MigrationWarning {
+pub struct ImportWarning {
     pub path: PathBuf,
     pub reason: &'static str,
 }
 
-fn registered_branches(root: &Path) -> Result<BTreeMap<PathBuf, Option<String>>> {
+#[derive(Default)]
+struct Registration {
+    path: PathBuf,
+    branch: Option<String>,
+    locked: bool,
+}
+
+/// Parse `git worktree list`. Git always lists the main worktree first.
+fn registrations(repo: &Path) -> Result<Vec<Registration>> {
     let output = process::bounded_output(
-        process::git_command(root).args(["worktree", "list", "--porcelain", "-z"]),
+        process::git_command(repo).args(["worktree", "list", "--porcelain", "-z"]),
         GIT_QUERY_SECONDS,
     )?;
-    let mut registrations = BTreeMap::new();
-    let mut path = None;
-    let mut branch = None;
+    let mut entries: Vec<Registration> = Vec::new();
     for data in output.split(|byte| *byte == 0) {
         use std::os::unix::ffi::OsStrExt;
         if let Some(value) = data.strip_prefix(b"worktree ") {
-            path = Some(managed_fs::absolute(Path::new(
-                std::ffi::OsStr::from_bytes(value),
-            ))?);
-        } else if let Some(value) = data.strip_prefix(b"branch refs/heads/") {
-            branch = Some(std::str::from_utf8(value)?.to_owned());
-        } else if data.is_empty()
-            && let Some(path) = path.take()
-        {
-            registrations.insert(path, branch.take());
+            entries.push(Registration {
+                path: managed_fs::absolute(Path::new(std::ffi::OsStr::from_bytes(value)))?,
+                ..Registration::default()
+            });
+        } else if let Some(entry) = entries.last_mut() {
+            if let Some(value) = data.strip_prefix(b"branch refs/heads/") {
+                entry.branch = Some(std::str::from_utf8(value)?.to_owned());
+            } else if data == b"locked" || data.starts_with(b"locked ") {
+                entry.locked = true;
+            }
         }
     }
-    Ok(registrations)
+    Ok(entries)
 }
 
-pub fn plan_migrate_treehouse(
-    root: &Path,
-    repo_root: &Path,
-    legacy_root: &Path,
-) -> Result<MigrationReceipt> {
-    let mut receipt = MigrationReceipt {
+/// True when a Git operation is unfinished or a process works in the tree.
+fn active(path: &Path) -> Result<bool> {
+    let git_dir = PathBuf::from(git(path, &["rev-parse", "--absolute-git-dir"])?);
+    let unfinished = [
+        "index.lock",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+        "rebase-merge",
+        "rebase-apply",
+    ];
+    for name in unfinished {
+        match fs::symlink_metadata(git_dir.join(name)) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    process_inside(path)
+}
+
+#[cfg(target_os = "linux")]
+fn process_inside(path: &Path) -> Result<bool> {
+    let path = fs::canonicalize(path)?;
+    for entry in fs::read_dir("/proc")? {
+        let Ok(entry) = entry else { continue };
+        let numeric = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.bytes().all(|byte| byte.is_ascii_digit()));
+        // Another user's process, or one that just exited, has no readable cwd.
+        if numeric
+            && fs::read_link(entry.path().join("cwd")).is_ok_and(|cwd| cwd.starts_with(&path))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_inside(path: &Path) -> Result<bool> {
+    let path = fs::canonicalize(path)?;
+    // lsof exits 1 when it cannot read some processes, so parse what it printed.
+    let (_, output) = process::bounded_output_status(
+        std::process::Command::new("lsof").args(["-w", "-n", "-P", "-a", "-d", "cwd", "-F", "n"]),
+        GIT_QUERY_SECONDS,
+    )
+    .context("could not check for processes in the worktree")?;
+    ensure!(
+        !output.is_empty(),
+        "could not check for processes in the worktree"
+    );
+    Ok(output.split(|byte| *byte == b'\n').any(|line| {
+        use std::os::unix::ffi::OsStrExt;
+        line.strip_prefix(b"n")
+            .is_some_and(|cwd| Path::new(std::ffi::OsStr::from_bytes(cwd)).starts_with(&path))
+    }))
+}
+
+fn refusal(entry: &Registration) -> Result<Option<&'static str>> {
+    Ok(if managed_fs::directory(&entry.path)?.is_none() {
+        Some("missing_worktree")
+    } else if entry.locked {
+        Some("locked_worktree")
+    } else if active(&entry.path)? {
+        Some("active_worktree")
+    } else if dirty_count(&entry.path)? > 0 {
+        Some("dirty_worktree")
+    } else if entry.branch.is_none() {
+        Some("detached_worktree")
+    } else {
+        None
+    })
+}
+
+/// Plan leases for linked worktrees of `repo_root`. Import never moves,
+/// changes or deletes a worktree, and release leaves an imported one in place.
+fn plan_import(root: &Path, repo_root: &Path) -> Result<ImportReceipt> {
+    let mut receipt = ImportReceipt {
         applied: false,
         candidates: Vec::new(),
         warnings: Vec::new(),
     };
-    let pools = managed_fs::bounded_entries(legacy_root, MAX_LEASES + 1)?;
-    if pools.is_empty() {
-        return Ok(receipt);
-    }
     let repo = repo(repo_root)?;
-    let registered = registered_branches(&repo)?;
     let existing = leases(root)?;
-    let mut seen = BTreeSet::new();
+    let entries = registrations(&repo)?;
     ensure!(
-        pools.len() <= MAX_LEASES,
-        "treehouse pool inventory exceeds limit"
+        entries.len() <= MAX_LEASES,
+        "worktree inventory exceeds limit"
     );
-    for pool in pools {
-        if !pool.file_type()?.is_dir() {
+    for entry in entries.into_iter().skip(1) {
+        if entry.path == repo || existing.iter().any(|lease| lease.path == entry.path) {
             continue;
         }
-        let state_path = pool.path().join("treehouse-state.json");
-        if managed_fs::regular_file(&state_path)?.is_none() {
+        if let Some(reason) = refusal(&entry)? {
+            receipt.warnings.push(ImportWarning {
+                path: entry.path,
+                reason,
+            });
             continue;
         }
-        let data = managed_fs::read_prefix(&state_path, MAX_TREEHOUSE_STATE + 1)?;
-        ensure!(
-            data.len() <= MAX_TREEHOUSE_STATE,
-            "treehouse state exceeds limit"
-        );
-        let state: TreehouseState = serde_json::from_slice(&data)?;
-        ensure!(state.version <= 4, "unsupported treehouse state version");
-        for entry in state.worktrees.into_iter().flatten() {
-            let path = managed_fs::absolute(&pool.path().join(entry.path))?;
-            ensure!(
-                path.parent() == Some(pool.path().as_path()),
-                "treehouse registration escapes its pool"
-            );
-            if path == repo || !registered.contains_key(&path) || !seen.insert(path.clone()) {
-                continue;
-            }
-            ensure!(
-                seen.len() <= MAX_LEASES,
-                "treehouse worktree inventory exceeds limit"
-            );
-            let branch = registered.get(&path).and_then(Option::as_ref);
-            let warning = if managed_fs::directory(&path)?.is_none() {
-                Some("missing_worktree")
-            } else if dirty_count(&path)? > 0 {
-                Some("dirty_worktree")
-            } else if entry.destroying || entry.owner_pid != 0 || entry.leased {
-                Some("treehouse_worktree_in_use")
-            } else if branch.is_none() {
-                Some("detached_worktree")
-            } else {
-                None
-            };
-            if let Some(reason) = warning {
-                receipt.warnings.push(MigrationWarning { path, reason });
-            } else if let Some(branch) = branch
-                && !existing.iter().any(|lease| lease.path == path)
-            {
-                let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?;
-                receipt.candidates.push(Lease {
-                    id: format!(
-                        "treehouse-{}",
-                        keel::dispatch::sha256(path.as_os_str().as_encoded_bytes())
-                    ),
-                    repo: repo.clone(),
-                    branch: branch.clone(),
-                    path,
-                    created_utc: crate::utc::format_timestamp((
-                        i64::try_from(stamp.as_secs())?,
-                        stamp.subsec_nanos(),
-                    ))
-                    .context("invalid timestamp")?,
-                    imported: true,
-                });
-            }
-        }
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        receipt.candidates.push(Lease {
+            id: format!(
+                "import-{}",
+                keel::dispatch::sha256(entry.path.as_os_str().as_encoded_bytes())
+            ),
+            repo: repo.clone(),
+            branch: entry.branch.unwrap_or_default(),
+            path: entry.path,
+            created_utc: crate::utc::format_timestamp((
+                i64::try_from(stamp.as_secs())?,
+                stamp.subsec_nanos(),
+            ))
+            .context("invalid timestamp")?,
+            imported: true,
+        });
     }
     ensure!(
         existing.len() + receipt.candidates.len() <= MAX_LEASES,
@@ -834,23 +845,11 @@ pub fn plan_migrate_treehouse(
     Ok(receipt)
 }
 
-pub fn apply_migrate_treehouse(
-    root: &Path,
-    repo: &Path,
-    legacy_root: &Path,
-) -> Result<MigrationReceipt> {
+fn apply_import(root: &Path, repo: &Path) -> Result<ImportReceipt> {
     let _lock = lock_leases(root)?;
-    let mut receipt = plan_migrate_treehouse(root, repo, legacy_root)?;
-    for lease in std::mem::take(&mut receipt.candidates) {
-        if dirty_count(&lease.path)? > 0 {
-            receipt.warnings.push(MigrationWarning {
-                path: lease.path,
-                reason: "dirty_worktree",
-            });
-            continue;
-        }
-        write_lease(root, &lease)?;
-        receipt.candidates.push(lease);
+    let mut receipt = plan_import(root, repo)?;
+    for lease in &receipt.candidates {
+        write_lease(root, lease)?;
     }
     receipt.applied = true;
     Ok(receipt)

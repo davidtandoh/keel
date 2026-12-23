@@ -1,4 +1,10 @@
 //! Aggregate, read-only relay health on the configured control-plane host.
+//!
+//! Liveness comes from evidence the relay publishes, never from a process-name
+//! guess. The relay writes `status.json` (`{"pid": N}`) in its state directory,
+//! or serves a loopback health endpoint. Three variables override the defaults:
+//! `KEEL_FRONT_DOOR_STATE_DIR`, `KEEL_FRONT_DOOR_STATUS_FILE` and
+//! `KEEL_FRONT_DOOR_HEALTH_URL`. Paths resolve on the control-plane host.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -10,33 +16,47 @@ use serde_json::{Value, json};
 
 use crate::{process::Target, schema};
 
-// Existing installations and component lockfiles can still use this binary name.
-pub const LEGACY_PROGRAM: &str = "grok-bot";
+// `component.rs` and `adapters.rs` match this relay executable name.
+pub const LEGACY_PROGRAM: &str = "external-relay";
 const PROBE_SECONDS: u64 = 4;
 const PROBE: &str = r#"
-import datetime, itertools, json, os, pathlib, sqlite3, subprocess, sys
+import datetime, http.client, itertools, json, os, pathlib, re, sqlite3, stat, subprocess, sys, time, urllib.parse, urllib.request
 home = pathlib.Path(os.environ.get('KEEL_TEST_HOME') or os.environ['HOME'])
 def safe(path):
     for part in (path, *path.parents):
         if part.is_symlink(): raise ValueError('refusing symlink')
-root = home / '.local/state/external-relay'
-safe(root)
-if not root.exists():
-    root = home / '.local/state/firstmate-grokbot-relay'
-    safe(root)
-live = False
-try:
-    proc = subprocess.Popen(['ps','-axo','pid=,comm=,args='], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    data = proc.stdout.read(65537)
-    if proc.poll() is None: proc.kill()
-    proc.wait(timeout=1)
-    for line in data[:65536].splitlines():
-        parts = line.split(maxsplit=2)
-        if len(parts) < 3 or parts[0] == str(os.getpid()).encode(): continue
-        comm, args = parts[1], parts[2]
-        if comm.endswith(b'external-relay') or b'grokbot-relay' in comm or (b' -c ' not in args and any(token == b'relay.py' or token.endswith(b'/relay.py') for token in args.split())):
-            live = True; break
-except (OSError, subprocess.TimeoutExpired): pass
+def resolve(text):
+    path = home / text[2:] if text.startswith('~/') else pathlib.Path(text)
+    if not path.is_absolute() or '..' in path.parts: raise ValueError('path must be absolute or start with ~/')
+    safe(path)
+    return path
+root = resolve(sys.argv[1] or '~/.local/state/external-relay')
+status_file = resolve(sys.argv[2]) if sys.argv[2] else root / 'status.json'
+safe(status_file)
+def pid_live(path):
+    # The relay started before it wrote the file. A later start time means the
+    # PID now belongs to another process.
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid(): return False
+        with path.open('rb') as handle: pid = json.loads(handle.read(4096)).get('pid')
+        if type(pid) is not int or pid <= 1: return False
+        row = subprocess.run(['ps','-o','stat=,etime=','-p',str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=1, env={**os.environ,'LC_ALL':'C'}).stdout.decode('ascii','replace').split()
+        match = re.fullmatch(r'(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)', row[1]) if len(row) == 2 else None
+        if match is None or row[0].startswith(('Z','X')): return False
+        days, hours, minutes, seconds = (int(part or 0) for part in match.groups())
+        started = time.time() - (days * 86400 + hours * 3600 + minutes * 60 + seconds)
+        return started <= info.st_mtime + 2
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired): return False
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args): return None
+def health_live(url):
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != 'http' or parts.hostname not in ('127.0.0.1','::1','localhost') or parts.username: raise ValueError('health URL must be loopback HTTP')
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect).open(url, timeout=1) as reply: return reply.status == 200
+    except (OSError, ValueError, http.client.HTTPException): return False
+live = health_live(sys.argv[3]) if sys.argv[3] else pid_live(status_file)
 counts = {'pending':0,'delivered':0,'failed':0}; last = None; db_found = False
 if root.is_dir():
     for path in sorted(itertools.islice(root.iterdir(), 64)):
@@ -117,7 +137,7 @@ pub fn status(fleet: Option<&schema::Fleet>) -> Value {
             .topology
             .control_plane
             .as_ref()
-            .map(|plane| plane.omnigent_host.as_str())
+            .map(|plane| plane.host.as_str())
             .or_else(|| {
                 fleet
                     .hosts
@@ -139,8 +159,18 @@ pub fn status(fleet: Option<&schema::Fleet>) -> Value {
         schema::Connection::Local {} => Target::local(),
         schema::Connection::Ssh { identity } => Target::ssh(identity),
     };
+    let [state_dir, status_file, health_url] = [
+        "KEEL_FRONT_DOOR_STATE_DIR",
+        "KEEL_FRONT_DOOR_STATUS_FILE",
+        "KEEL_FRONT_DOOR_HEALTH_URL",
+    ]
+    .map(|name| std::env::var(name).unwrap_or_default());
     match target
-        .shell("exec python3 -c \"$1\"", &[PROBE], PROBE_SECONDS)
+        .shell(
+            "exec python3 -c \"$1\" \"$2\" \"$3\" \"$4\"",
+            &[PROBE, &state_dir, &status_file, &health_url],
+            PROBE_SECONDS,
+        )
         .and_then(|bytes| Ok(serde_json::from_slice::<Value>(&bytes)?))
     {
         Ok(probe) => {

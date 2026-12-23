@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::Args;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::governor::{self, State};
 use crate::schema::{Fleet, KnowledgeAdapter, Resources};
@@ -14,6 +14,40 @@ use crate::{HostReport, ProbeResult, backpass, component, kb, method, probe, quo
 
 const SAMPLE_LIMIT: usize = 15;
 const COMMAND_ARG_BYTES: usize = 256;
+
+pub fn refresh_control(packet: &mut serde_json::Value, control: &crate::control::ControlState) {
+    let Ok(resource_advice) =
+        serde_json::from_value::<ResourceAdvice>(packet["resource_advice"].clone())
+    else {
+        return;
+    };
+    let Some(admission) = packet
+        .get_mut("fleet_health")
+        .and_then(|health| health.get_mut("governor"))
+    else {
+        return;
+    };
+    governor::refresh_serialized_admission(admission, control);
+    let state = serde_json::from_value(admission["state"].clone()).unwrap_or(State::Red);
+    let stop_reason = control
+        .blocks_new_dispatch()
+        .then(|| admission["reasons"][0].as_str())
+        .flatten();
+    let recommendation = local_recommendation(state, stop_reason, &resource_advice);
+    let Some(rows) = packet["prioritized_recommendations"].as_array_mut() else {
+        return;
+    };
+    let title = "Review local resource pressure";
+    rows.retain(|row| row["title"] != title);
+    if let Some(row) = recommendation {
+        rows.insert(0, serde_json::json!(row));
+        rows.sort_by_key(|row| match row["priority"].as_str() {
+            Some("high") => 0,
+            Some("medium") => 1,
+            _ => 2,
+        });
+    }
+}
 
 #[derive(Args)]
 pub struct AdviseOptions {
@@ -29,6 +63,7 @@ pub struct AdviseOptions {
 
 #[derive(Serialize)]
 struct AdvisorPacket<'a> {
+    resource_advice: ResourceAdvice,
     fleet_health: FleetHealth<'a>,
     drift: Drift<'a>,
     method_and_skills: MethodAndSkills<'a>,
@@ -67,6 +102,8 @@ struct FleetHealth<'a> {
 struct Admission {
     state: State,
     reasons: Vec<String>,
+    stopped: bool,
+    resource_admission: Option<governor::ResourceAdmission>,
 }
 
 #[derive(Serialize)]
@@ -209,6 +246,63 @@ struct Recommendation {
     suggested_action: String,
 }
 
+/// Preserve the exact resource evidence and config-qualified action across stops.
+#[derive(Serialize, Deserialize)]
+struct ResourceAdvice {
+    evidence: String,
+    suggested_action: String,
+}
+
+fn resource_advice(fleet: &FleetHealth<'_>, config: Option<&str>) -> ResourceAdvice {
+    let reasons = &fleet.governor.reasons[usize::from(fleet.governor.stopped)..];
+    let mut evidence = reasons.join("; ");
+    if reasons.iter().any(|reason| reason.starts_with("swap "))
+        && let Some(attr) = fleet
+            .hosts
+            .iter()
+            .find(|host| host.connection == "local")
+            .and_then(|host| host.swap_attribution)
+        && !attr.summary.is_empty()
+    {
+        evidence = format!("{evidence}; {}", attr.summary);
+    }
+    ResourceAdvice {
+        evidence,
+        suggested_action: format!(
+            "keel inspect --clean --dry-run{}",
+            config
+                .map(|config| format!(" --config {}", crate::process::shell_word(config)))
+                .unwrap_or_default()
+        ),
+    }
+}
+
+fn local_recommendation(
+    state: State,
+    stop_reason: Option<&str>,
+    resource: &ResourceAdvice,
+) -> Option<Recommendation> {
+    (state != State::Green).then(|| Recommendation {
+        priority: if state == State::Red {
+            Priority::High
+        } else {
+            Priority::Medium
+        },
+        category: Category::FleetHealth,
+        title: "Review local resource pressure",
+        evidence: match stop_reason {
+            Some(reason) if resource.evidence.is_empty() => reason.to_owned(),
+            Some(reason) => format!("{reason}; {}", resource.evidence),
+            None => resource.evidence.clone(),
+        },
+        suggested_action: if stop_reason.is_some() {
+            crate::control::RESUME_HINT.into()
+        } else {
+            resource.suggested_action.clone()
+        },
+    })
+}
+
 fn fleet_health<'a>(
     fleet: Option<&Fleet>,
     reports: &'a [HostReport<probe::System>],
@@ -217,9 +311,13 @@ fn fleet_health<'a>(
 ) -> FleetHealth<'a> {
     let defaults = Resources::default();
     let fallback = probe::Metrics::default();
+    let control = crate::control::admission_state();
+    let initial = governor::effective_admission(&control, governor::evaluate(&fallback, &defaults));
     let mut admission = Admission {
-        state: State::Red,
-        reasons: vec!["local probe unavailable".into()],
+        state: initial.state,
+        reasons: initial.reasons,
+        stopped: initial.stopped,
+        resource_admission: initial.resource_admission,
     };
     let hosts = reports
         .iter()
@@ -235,35 +333,22 @@ fn fleet_health<'a>(
             };
             if report.connection == "local" {
                 let metrics = data.map_or(&fallback, |data| &data.metrics);
-                let governor = governor::evaluate(metrics, policy);
+                let governor =
+                    governor::effective_admission(&control, governor::evaluate(metrics, policy));
                 admission.state = governor.state;
                 admission.reasons = governor.reasons;
+                admission.stopped = governor.stopped;
+                admission.resource_admission = governor.resource_admission;
                 if data.is_none() {
                     admission.reasons.push("local probe unavailable".into());
                 }
             }
             let swap_attribution = data.and_then(|data| data.metrics.swap_attribution.as_ref());
-            let mut warnings: Vec<_> = data
+            let warnings = data
                 .iter()
                 .flat_map(|data| governor::storage_pressure(&data.metrics, policy))
-                .map(|(severity, reason)| {
-                    let reason = if reason.starts_with("swap ")
-                        && let Some(attr) = swap_attribution
-                        && !attr.summary.is_empty()
-                    {
-                        format!("{reason} ({})", attr.summary)
-                    } else {
-                        reason
-                    };
-                    Warning { severity, reason }
-                })
+                .map(|(severity, reason)| Warning { severity, reason })
                 .collect();
-            if let Some(attr) = swap_attribution.filter(|attr| attr.cause == "active_pressure") {
-                warnings.push(Warning {
-                    severity: State::Red,
-                    reason: attr.summary.clone(),
-                });
-            }
             HostHealth {
                 id: &report.id,
                 connection: report.connection,
@@ -443,35 +528,22 @@ fn recommendations(
     };
     let config_option =
         config.map(|config| format!(" --config {}", crate::process::shell_word(config)));
-    if fleet.governor.state != State::Green {
-        let mut evidence = fleet.governor.reasons.join("; ");
-        if fleet
-            .governor
-            .reasons
-            .iter()
-            .any(|reason| reason.starts_with("swap "))
-            && let Some(attr) = fleet
-                .hosts
-                .iter()
-                .find(|host| host.connection == "local")
-                .and_then(|host| host.swap_attribution)
-            && !attr.summary.is_empty()
-        {
-            evidence = format!("{evidence}; {}", attr.summary);
-        }
+    let stop_reason = fleet
+        .governor
+        .stopped
+        .then(|| fleet.governor.reasons.first().map(String::as_str))
+        .flatten();
+    if let Some(row) = local_recommendation(
+        fleet.governor.state,
+        stop_reason,
+        &resource_advice(fleet, config),
+    ) {
         add(
-            if fleet.governor.state == State::Red {
-                High
-            } else {
-                Medium
-            },
-            FleetHealth,
-            "Review local resource pressure",
-            evidence,
-            format!(
-                "keel inspect --clean --dry-run{}",
-                config_option.as_deref().unwrap_or_default()
-            ),
+            row.priority,
+            row.category,
+            row.title,
+            row.evidence,
+            row.suggested_action,
         );
     }
     let mut offline = 0;
@@ -842,6 +914,7 @@ fn run_with_reports_method(
     }
     prioritized_recommendations.sort_by_key(|row| row.priority);
     let packet = AdvisorPacket {
+        resource_advice: resource_advice(&fleet_health, config),
         fleet_health,
         drift,
         method_and_skills,
@@ -876,4 +949,120 @@ pub(crate) fn build_with_reports(
         &mut bytes,
     )?;
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_advice_matches_cli_evidence_and_actions_across_stop_changes() {
+        let metrics = probe::Metrics::default();
+        let quota = quota::Summary {
+            status: "unavailable",
+            providers: vec![],
+        };
+        let attribution = probe::SwapAttribution {
+            cause: "fixture",
+            summary: "swap attribution, kept verbatim".into(),
+            psi_some_avg10: None,
+            memory_free_percent: None,
+            shmem_bytes: None,
+            tmpfs_tmp_bytes: None,
+            process_swap_bytes: None,
+            compressor_stored_bytes: None,
+            top_processes: vec![],
+        };
+        let build = |pressure: bool, control: &crate::control::ControlState| {
+            let mut raw = governor::evaluate(&metrics, &Resources::default());
+            raw.state = if pressure { State::Red } else { State::Green };
+            raw.reasons = if pressure {
+                vec!["swap diagnostic".into(), "RAM pressure".into()]
+            } else {
+                vec![]
+            };
+            let gov = governor::effective_admission(control, raw);
+            let mut reasons = gov.reasons;
+            if pressure {
+                reasons.push("local probe unavailable".into());
+            }
+            let fleet = FleetHealth {
+                governor: Admission {
+                    state: gov.state,
+                    reasons,
+                    stopped: gov.stopped,
+                    resource_admission: gov.resource_admission,
+                },
+                hosts: vec![HostHealth {
+                    id: "fixture",
+                    connection: "local",
+                    reachability: "unavailable",
+                    warnings: vec![],
+                    swap_attribution: Some(&attribution),
+                    diagnostic_status: "unavailable",
+                }],
+                quota: &quota,
+            };
+            let resource = resource_advice(&fleet, Some("/fixture/fleet file.yaml"));
+            let stop = control
+                .blocks_new_dispatch()
+                .then(|| fleet.governor.reasons[0].as_str());
+            let rows: Vec<_> = local_recommendation(fleet.governor.state, stop, &resource)
+                .into_iter()
+                .collect();
+            serde_json::json!({"fleet_health":fleet, "resource_advice":resource, "prioritized_recommendations":rows})
+        };
+        for pressure in [false, true] {
+            for initially_stopped in [false, true] {
+                let initial = crate::control::ControlState {
+                    paused: initially_stopped,
+                    reason: Some("old reason".into()),
+                    ..Default::default()
+                };
+                let cached = build(pressure, &initial);
+                for stopped in [false, true, false] {
+                    let control = crate::control::ControlState {
+                        paused: stopped,
+                        reason: Some("maintenance".into()),
+                        ..Default::default()
+                    };
+                    let cli = build(pressure, &control);
+                    let mut served = cached.clone();
+                    refresh_control(&mut served, &control);
+                    assert_eq!(
+                        served["prioritized_recommendations"],
+                        cli["prioritized_recommendations"]
+                    );
+                    assert_eq!(served["resource_advice"], cached["resource_advice"]);
+                    let evidence = if pressure {
+                        "swap diagnostic; RAM pressure; local probe unavailable; swap attribution, kept verbatim"
+                    } else {
+                        ""
+                    };
+                    assert_eq!(served["resource_advice"]["evidence"], evidence);
+                    if stopped {
+                        let expected = if pressure {
+                            format!("emergency stop: maintenance; {evidence}")
+                        } else {
+                            "emergency stop: maintenance".into()
+                        };
+                        assert_eq!(
+                            served["prioritized_recommendations"][0]["evidence"],
+                            expected
+                        );
+                        assert_eq!(
+                            served["prioritized_recommendations"][0]["suggested_action"],
+                            crate::control::RESUME_HINT
+                        );
+                    } else if pressure {
+                        let action = served["prioritized_recommendations"][0]["suggested_action"]
+                            .as_str()
+                            .unwrap();
+                        assert!(action.contains(" --config "));
+                        assert!(action.contains("/fixture/fleet file.yaml"));
+                    }
+                }
+            }
+        }
+    }
 }

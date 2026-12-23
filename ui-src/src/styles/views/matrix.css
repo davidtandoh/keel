@@ -9,7 +9,7 @@
   border-collapse: collapse;
   width: calc(100% - 1.4rem);
   margin: 0.35rem 0.7rem;
-  font-size: 0.75rem;
+  font-size: var(--text-xs);
 }
 .dots th {
   font-weight: 500;
@@ -71,7 +71,7 @@
 :is(.dot, .mark).is-drift::before {
   width: 0.85rem;
   height: 0.85rem;
-  background: var(--status-warn);
+  background: var(--status-warn-mark);
   outline: 3px solid var(--warn-tint);
 }
 :is(.dot, .mark).is-missing::before {
@@ -85,7 +85,7 @@
   width: 0.5rem;
   height: 2px;
   border-radius: 0;
-  background: var(--rule);
+  background: var(--ink-muted);
 }
 .dot[aria-pressed="true"] {
   background: var(--accent-tint);
@@ -105,7 +105,7 @@
   overflow: auto;
 }
 .hygiene .figure {
-  font-size: 1.05rem;
+  font-size: var(--text-md);
 }
 .axis .major {
   stroke: var(--hair);
@@ -158,7 +158,7 @@
 .acct {
   width: 100%;
   border-collapse: collapse;
-  font-size: 0.76rem;
+  font-size: var(--text-xs);
 }
 .acct th {
   padding: 0.35rem 0.65rem;
@@ -179,17 +179,17 @@
   vertical-align: top;
 }
 .acct-sheet .acct {
-  font: 400 13px/18px var(--sans);
+  font: 400 var(--text-sm)/18px var(--sans);
 }
 .acct-sheet .acct :is(th, td) {
   padding: 10px 12px;
 }
 .acct-sheet .acct thead th {
-  font: 500 12px/16px var(--sans);
+  font: 500 var(--text-xs)/16px var(--sans);
 }
 .acct-sheet .acct tbody th {
   vertical-align: top;
-  font: 400 12px/18px var(--mono);
+  font: 400 var(--text-xs)/18px var(--mono);
 }
 /* Icon, plain words, then the one fix. Details stay quiet. */
 .acct-cell {
@@ -207,17 +207,17 @@
   min-width: 0;
 }
 .acct-words .hint {
-  font: 400 12px/16px var(--sans);
+  font: 400 var(--text-xs)/16px var(--sans);
 }
 .acct-cell button {
   min-height: 24px;
   padding: 0 8px;
-  font: 500 12px/16px var(--sans);
+  font: 500 var(--text-xs)/16px var(--sans);
   white-space: nowrap;
 }
 .acct-cell .acct-fix {
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--rule));
-  color: var(--accent);
+  border-color: var(--select-edge);
+  color: var(--ink);
 }
 .acct-cell .acct-more {
   grid-column: 4;
@@ -229,15 +229,15 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  font: 500 14px/20px var(--sans);
+  font: 500 var(--text-md)/20px var(--sans);
 }
 
 .mx-sub {
-  font: 400 13px/18px var(--sans);
+  font: 400 var(--text-sm)/18px var(--sans);
 }
 .view-matrix .sheet-head :is(button:not(.infotip-btn), .hint),
 .view-matrix :is(.dots, .legend-row, .chips button, .pill) {
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 /* Tool problems. The full grid is one click away. */
@@ -265,7 +265,7 @@
   border-radius: 0;
   background: none;
   text-align: start;
-  font: 400 13px/18px var(--sans);
+  font: 400 var(--text-sm)/18px var(--sans);
   overflow-wrap: anywhere;
 }
 .drift-list button:focus-visible {
@@ -282,6 +282,20 @@
 }
 
 /* With no jobs, the sheet is one line. */
+/* The timeline's 1000-unit viewBox stays at least 12px rendered; a narrow
+   frame scrolls. Font sizes are SVG user units that offset the scale. */
+.schedule-sheet .dia-frame:has(> .escapement) {
+  overflow-x: auto;
+}
+.dia.escapement {
+  min-width: 730px;
+}
+.dia.escapement .node-title {
+  font-size: 17.5px;
+}
+.dia.escapement .node-caption {
+  font-size: 16.6px;
+}
 .schedule-sheet.is-empty {
   min-height: 0;
   grid-template-rows: auto;
@@ -306,7 +320,7 @@
   flex-wrap: wrap;
   gap: 0.65rem;
   padding: 0.75rem;
-  font-size: 0.8rem;
+  font-size: var(--text-xs);
 }
 .freshness-summary .chips {
   flex-wrap: wrap;
@@ -334,7 +348,7 @@
   display: block;
   color: var(--ink-muted);
   margin-top: 0.2rem;
-  font-size: 0.73rem;
+  font-size: var(--text-xs);
 }
 .freshness meter {
   display: block;
@@ -374,7 +388,7 @@
   .freshness-table td::before {
     content: attr(data-label);
     display: block;
-    font: 0.72rem var(--sans);
+    font: var(--text-xs) var(--sans);
     color: var(--ink-muted);
     margin-bottom: 0.25rem;
   }

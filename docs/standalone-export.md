@@ -24,6 +24,17 @@ The destination receives the copy after all checks pass. Export does not
 publish it. After publication, check that the raw skill URL in the
 [quick start](../README.md) serves the exported file.
 
+The gate rejects personal home paths, private tailnet names and IDs, private
+IP addresses and private key headers. To also reject your own account, host or
+client names, list them in a file outside the Keel tree, one per line. Lines
+that start with `#` are comments. Matching ignores case. The published release
+lines in `README.md` and `SKILL.md` can name the repository owner.
+
+```sh
+KEEL_PRIVATE_DENYLIST="$HOME/private-terms.txt" \
+  ./scripts/export-standalone.sh --output ../keel-export
+```
+
 Review the exported contents for private data and check that the
 [MIT license](../LICENSE) and required third-party notices are present.
 
@@ -32,9 +43,11 @@ Review the exported contents for private data and check that the
 1. Replace `example-org` in the installation examples. Set `KEEL_REPO` or
    pass `--repo` with the actual `owner/repository`. Match the `vX.Y.Z` tag
    to the crate version.
-2. Review the templates in `packaging/workflows/`. Adjust the continuous
-   integration workflow for the crate root and remove dependencies on the
-   parent's `adr/` directory. Run the release workflow manually before tagging.
+2. Copy the templates in `packaging/workflows/` to `.github/workflows/` in
+   the standalone repository. Their paths already use the crate root.
+   The CI template checks pull requests and pushes to `main`. The release
+   template builds all four targets only for `v*` tags and manual runs.
+   Only a tag push publishes a release. Run it manually before tagging.
 3. Verify `SHA256SUMS` against each binary archive named
    `keel-vX.Y.Z-<target>.tar.gz`. Check `aarch64-apple-darwin`,
    `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` and

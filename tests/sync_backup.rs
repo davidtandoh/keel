@@ -14,12 +14,12 @@ const FLEET: &str = r#"
 schema_version: "2"
 rung: 3
 hosts:
-  control: {profile: station, connection: {kind: ssh, identity: control.example}, capabilities: [omnigent, firstmate]}
-  worker-a: {profile: linux-worker, connection: {kind: ssh, identity: worker-a.example}, capabilities: [omnigent, firstmate]}
-  worker-b: {profile: linux-worker, connection: {kind: ssh, identity: worker-b.example}, capabilities: [omnigent, firstmate]}
+  control: {profile: station, connection: {kind: ssh, identity: control.example}, capabilities: [control-plane, coordinator]}
+  worker-a: {profile: linux-worker, connection: {kind: ssh, identity: worker-a.example}, capabilities: [control-plane, coordinator]}
+  worker-b: {profile: linux-worker, connection: {kind: ssh, identity: worker-b.example}, capabilities: [control-plane, coordinator]}
   laptop: {profile: laptop, connection: {kind: ssh, identity: laptop.example}}
 topology:
-  control_plane: {omnigent_host: control, exposure: localhost}
+  control_plane: {host: control, exposure: localhost}
 knowledge: {source_path: knowledge}
 "#;
 
@@ -107,15 +107,10 @@ fn sync_groups_lagging_hosts_and_only_writes_a_local_receipt_on_apply() {
         "git",
         "claude",
         "codex",
-        "omnigent",
-        "herdr",
-        "treehouse",
-        "no-mistakes",
         "tailscale",
         "gh",
         "agy",
         "kiro-cli",
-        "firstmate",
     ] {
         fixture.mock(tool, "exit 0");
     }
@@ -135,7 +130,7 @@ case "$1" in
   laptop.example) os=Darwin; sha={CONTROL_SHA}; version=2.9.0;;
   *) exit 1;;
 esac
-printf 'os\t%s\narch\tx86_64\nhostname\t%s\ngh\tgh version %s\ncodex\tcodex-cli %s\nfirstmate\t%s\nomnigent\tomnigent 0.8.0\nomnigent_commit\t%s\n' "$os" "$1" "$version" "$version" "$sha" "$sha"
+printf 'os\t%s\narch\tx86_64\nhostname\t%s\ngh\tgh version %s\ncodex\tcodex-cli %s\nuv\tuv 0.8.0\nuv_commit\t%s\n' "$os" "$1" "$version" "$version" "$sha"
 "#));
     let args = [
         "component",
@@ -166,24 +161,10 @@ printf 'os\t%s\narch\tx86_64\nhostname\t%s\ngh\tgh version %s\ncodex\tcodex-cli 
             json!(["npm", "install", "-g", "@openai/codex@2.10.0"])
         );
     }
-    for tool in ["omnigent", "firstmate"] {
-        let drift = &tools[tool];
-        assert_eq!(drift["target_version"], CONTROL_SHA);
-        assert_eq!(drift["hosts"]["worker-a"]["action"], "fleet_upgrade");
-        assert_eq!(
-            drift["argv"],
-            json!([
-                "keel",
-                "upgrade",
-                tool,
-                "--config",
-                fixture.0.join("fleet.yaml"),
-                "--ref",
-                CONTROL_SHA,
-                "--apply"
-            ])
-        );
-    }
+    // Commit drift needs a declared upgrade owner before Keel suggests a rollout.
+    assert_eq!(tools["uv"]["target_version"], Value::Null);
+    assert_eq!(tools["uv"]["argv"], Value::Null);
+    assert_eq!(tools["uv"]["hosts"]["worker-a"]["action"], "review");
     assert!(!fixture.0.join("state").exists());
     let filtered = read_json(&fixture.run(&[args.as_slice(), &["--tool", "gh"]].concat()));
     assert_eq!(filtered["tools"].as_object().unwrap().len(), 1);
@@ -194,6 +175,58 @@ printf 'os\t%s\narch\tx86_64\nhostname\t%s\ngh\tgh version %s\ncodex\tcodex-cli 
         applied.stdout
     );
     assert!(!fixture.0.join("unexpected-mutation").exists());
+}
+
+#[test]
+fn declared_upgrades_turn_commit_drift_into_a_rollout_command() {
+    let fixture = Fixture::new();
+    fixture.mock(
+        "ssh",
+        &format!(
+            r#"
+for word do
+  [ "$word" != -- ] || {{ shift; break; }}
+  shift
+done
+case "$1" in
+  control.example) sha={CONTROL_SHA};;
+  *) sha=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;;
+esac
+printf 'os\tLinux\narch\tx86_64\nhostname\t%s\nuv\tuv 0.8.0\nuv_commit\t%s\n' "$1" "$sha"
+"#
+        ),
+    );
+    fs::write(
+        fixture.0.join("components.lock.yaml"),
+        r#"
+schema_version: "2"
+components:
+  packager:
+    version: "0.8.0"
+    upstream: https://example.org/upstream/packager.git
+    binary_name: uv
+    applies_to: {capabilities: [control-plane]}
+    upgrade:
+      linux: {apply: [packager-admin, install, "{ref}"]}
+"#,
+    )
+    .unwrap();
+    let packet = read_json(&fixture.run(&["advise", "--config", "fleet.yaml", "--json"]));
+    let rows = packet["drift"]["tools"]["remediation"].as_array().unwrap();
+    assert!(
+        rows.iter().any(|row| row["argv"]
+            == json!([
+                "keel",
+                "upgrade",
+                "packager",
+                "--config",
+                "fleet.yaml",
+                "--ref",
+                CONTROL_SHA,
+                "--apply"
+            ])),
+        "{rows:?}"
+    );
 }
 
 #[test]

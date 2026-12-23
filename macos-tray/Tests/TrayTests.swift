@@ -53,6 +53,9 @@ struct TrayTests {
         precondition(quota.lowest == 18)
         precondition(quota.providers?[1].line == "Old · 3% cached")
         precondition(quota.providers?[2].line == "Other · Sign in required")
+        let symbols = ["GREEN", "YELLOW", "RED", "Unknown"].map { Snapshot.indicator(for: $0).symbol }
+        precondition(Set(symbols).count == symbols.count)
+        precondition(Snapshot.indicator(for: "future").symbol == symbols.last)
         let full = Snapshot(studio: status, roster: roster, quota: quota)
         precondition(full.title == "Keel · 1 active · 18%")
         let offline = Snapshot(studio: nil, roster: nil, quota: nil)

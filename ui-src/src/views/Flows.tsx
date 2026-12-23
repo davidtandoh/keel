@@ -611,7 +611,7 @@ function TraceStory({ c }: { c: Console }) {
             text="Select a run to see its prompts, model calls, tools and retries in order. Previously called the trace story."
           />
         </span>
-        <span className="hint mono" role="status">
+        <span className="hint" role="status">
           {loading
             ? "Checking traces…"
             : result.status === "ok"
@@ -621,6 +621,14 @@ function TraceStory({ c }: { c: Console }) {
                   auth_required: "Sign-in needed",
                 }[String(result.status)] ?? "Unavailable")}
         </span>
+        {result.canary && (
+          <span role="status" className="hint">
+            Canary {result.canary.state}
+            {result.canary.unconfirmed && " · delivery unconfirmed"}
+            {result.canary.reason &&
+              ` (${result.canary.reason.replaceAll("_", " ")})`}
+          </span>
+        )}
         <Ext url={result.mlflow_ui_url} />
       </header>
       {result.status === "ok" && kpis.total > 0 && (

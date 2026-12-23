@@ -34,6 +34,13 @@ function release() {
   else active--;
 }
 export async function getJson(path: string, init?: RequestInit): Promise<Row> {
+  return object(await getJsonValue(path, init));
+}
+/** Like getJson, but keeps a non-object root (the action catalog is a list). */
+export async function getJsonValue(
+  path: string,
+  init?: RequestInit,
+): Promise<unknown> {
   await acquire(init?.signal);
   try {
     return await readJson(path, init);
@@ -96,7 +103,7 @@ async function readBoundedText(response: Response): Promise<string | null> {
   return new TextDecoder().decode(buffer);
 }
 
-async function readJson(path: string, init?: RequestInit): Promise<Row> {
+async function readJson(path: string, init?: RequestInit): Promise<unknown> {
   const response = await fetch(path, {
     ...init,
     signal: AbortSignal.any([
@@ -127,12 +134,12 @@ async function readJson(path: string, init?: RequestInit): Promise<Row> {
   }
   const text = await readBoundedText(response);
   if (text === null) return {};
-  return object(JSON.parse(text));
+  return JSON.parse(text);
 }
-export async function postJson(path: string, body: Row): Promise<Row> {
+async function interactiveToken(signal?: AbortSignal): Promise<string> {
   let session: Row;
   try {
-    session = await getJson("/api/auth/session");
+    session = await getJson("/api/auth/session", { signal });
   } catch (err) {
     if (err instanceof ApiError) {
       throw new ApiError(
@@ -145,15 +152,27 @@ export async function postJson(path: string, body: Row): Promise<Row> {
   }
   if (session.interactive !== true || typeof session.csrf_token !== "string")
     throw new Error("Actions require an interactive loopback console.");
+  return session.csrf_token;
+}
+export async function postJson(path: string, body: Row): Promise<Row> {
+  const token = await interactiveToken();
   return getJson(path, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "X-Keel-Token": session.csrf_token,
+      "X-Keel-Token": token,
     },
     body: JSON.stringify(body),
   });
 }
+/** Spec 47 Context Hub actions; the server binds plans to the local operator. */
+export const contextHubState = "/api/context-hub/state";
+/** Spec 52 patch-loop and churn-hotspot report route. */
+export const patchLoopsPath = "/api/patch-loops";
+/** Spec 53 on-demand context and context efficiency summary route. */
+export const onDemandContextPath = "/api/on-demand-context";
+export const contextHubAction = (action: string, body: Row) =>
+  postJson(`/api/context-hub/${action}`, body);
 /** How long a "pending" probe is polled before it is reported unavailable. */
 const PENDING_ATTEMPTS = 40;
 const PENDING_INTERVAL_MS = 500;
@@ -163,7 +182,10 @@ const REFRESHABLE_PATHS = new Set([
   "/api/inspect",
   "/api/overview",
   "/api/method",
+  "/api/patch-loops",
+  "/api/on-demand-context",
   "/api/method-evidence",
+  "/api/benchmarks",
   "/api/housekeep",
   "/api/quota",
   "/api/sessions",
@@ -188,6 +210,10 @@ export async function loadResource(
   signal: AbortSignal,
 ) {
   const basePath = path.split("?")[0];
+  if (path === contextHubState) {
+    const token = await interactiveToken(signal);
+    return getJson(path, { signal, headers: { "X-Keel-Token": token } });
+  }
   const canRefresh = force && REFRESHABLE_PATHS.has(basePath);
   const fresh = `${path}${path.includes("?") ? "&" : "?"}refresh=1`;
   let data = await getJson(canRefresh ? fresh : path, { signal });
@@ -213,12 +239,14 @@ export function useResource(path: string | null, revision = 0, force = false) {
   const [state, setState] = useState<{
     data: Row;
     error: string;
+    errorStatus?: number | null;
     loading: boolean;
     startedSeq?: number;
     settledSeq?: number;
   }>(() => ({
     data: {},
     error: "",
+    errorStatus: null,
     loading: Boolean(path),
     startedSeq: path ? ++resourceSeq : 0,
     settledSeq: 0,
@@ -238,6 +266,7 @@ export function useResource(path: string | null, revision = 0, force = false) {
         setState({
           data,
           error: "",
+          errorStatus: null,
           loading: false,
           startedSeq: started,
           settledSeq: ++resourceSeq,
@@ -245,8 +274,9 @@ export function useResource(path: string | null, revision = 0, force = false) {
     })().catch((error: unknown) => {
       if (!signal.aborted)
         setState((s) => ({
-          data: s.data,
+          data: path === contextHubState ? {} : s.data,
           error: error instanceof Error ? error.message : "Unavailable",
+          errorStatus: error instanceof ApiError ? error.status : null,
           loading: false,
           startedSeq: started,
           settledSeq: ++resourceSeq,

@@ -12,6 +12,15 @@ use serde_json::{Value, json};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+/// Host field appended to the `local` host written by `Fixture::fleet`.
+const COORDINATOR: &str = "    coordinator_checkout: ~/tools/coordinator\n";
+
+fn transcript_slug(path: &std::path::Path) -> String {
+    path.to_str()
+        .unwrap()
+        .replace(|ch: char| !ch.is_ascii_alphanumeric(), "-")
+}
+
 struct Fixture {
     root: PathBuf,
 }
@@ -101,7 +110,9 @@ printf '{"providers":[{"provider":"%s","state":{"status":"%s","stale":%s,"error"
     fn start_ui(&self, quota_cli: bool) -> (Child, SocketAddr) {
         let mut command = self.command();
         if quota_cli {
-            command.env("KEEL_QUOTA_PROBE_MODE", "cli_only");
+            command
+                .env("KEEL_QUOTA_PROBE_MODE", "cli_only")
+                .env("KEEL_QUOTA_CMD", "quota-axi");
         }
         let mut child = command
             .args([
@@ -207,23 +218,16 @@ fn accounts_classify_states_and_never_echo_quota_secrets() {
     for name in [
         "good", "locked", "prompt", "refresh", "stale", "signin", "pak",
     ] {
-        fixture.write(
-            &format!(".claude-{name}/CLAUDE.md"),
-            if name == "pak" {
-                "unmanaged"
-            } else {
-                "agent-kit"
-            },
-        );
+        fixture.write(&format!(".claude-{name}/CLAUDE.md"), "unmanaged");
         fixture.write(&format!(".claude-{name}/settings.json"), "{\"otlp\": true}");
     }
-    fixture.write(".claude_b/CLAUDE.md", "agent-kit");
+    fixture.write(".claude_b/CLAUDE.md", "local notes");
     symlink(
         fixture.root.join(".claude-good"),
         fixture.root.join(".claude-linked"),
     )
     .unwrap();
-    fixture.fleet("agent_profiles:\n  - {id: good, harness: claude, label: Good, config_dir: '~/.claude-good'}\n  - {id: locked, harness: claude, label: Locked, config_dir: '~/.claude-locked'}\n  - {id: prompt, harness: claude, label: Prompt, config_dir: '~/.claude-prompt'}\n  - {id: refresh, harness: claude, label: Refresh, config_dir: '~/.claude-refresh'}\n  - {id: stale, harness: claude, label: Stale, config_dir: '~/.claude-stale'}\n  - {id: signin, harness: claude, label: Signin, config_dir: '~/.claude-signin'}\n  - {id: missing, harness: claude, label: Missing, config_dir: '~/.claude-missing'}\n  - {id: pak, harness: claude, label: Pak, config_dir: '~/.claude-pak'}\n  - {id: linked, harness: claude, label: Linked, config_dir: '~/.claude-linked'}\n", 1, "core");
+    fixture.fleet("agent_profiles:\n  - {id: good, harness: claude, label: Good, config_dir: '~/.claude-good'}\n  - {id: locked, harness: claude, label: Locked, config_dir: '~/.claude-locked'}\n  - {id: prompt, harness: claude, label: Prompt, config_dir: '~/.claude-prompt'}\n  - {id: refresh, harness: claude, label: Refresh, config_dir: '~/.claude-refresh'}\n  - {id: stale, harness: claude, label: Stale, config_dir: '~/.claude-stale'}\n  - {id: signin, harness: claude, label: Signin, config_dir: '~/.claude-signin'}\n  - {id: missing, harness: claude, label: Missing, config_dir: '~/.claude-missing'}\n  - {id: pak, harness: claude, label: Pak, config_dir: '~/.claude-pak', sync_method: true}\n  - {id: linked, harness: claude, label: Linked, config_dir: '~/.claude-linked'}\nmethod: {kit_root: kit}\n", 1, "core");
     let output = fixture.run(&["accounts", "--config", "fleet.yaml", "--json"]);
     let rows = output["profiles"].as_array().unwrap();
     let row = |id: &str| rows.iter().find(|row| row["id"] == id).unwrap();
@@ -238,6 +242,9 @@ fn accounts_classify_states_and_never_echo_quota_secrets() {
     assert_eq!(row("missing")["path_drift"], true);
     assert_eq!(row("linked")["exists"], false);
     assert_eq!(row("pak")["pak_drifted"], true);
+    // A profile that does not opt in never drifts from the kit.
+    assert_eq!(row("good")["pak_drifted"], false);
+    assert_eq!(row("good")["needs_attention"], false);
     assert_eq!(
         row("locked")["recovery_command"],
         "CLAUDE_CONFIG_DIR=~/.claude-locked quota-axi --allow-keychain-prompt"
@@ -266,10 +273,89 @@ fn accounts_classify_states_and_never_echo_quota_secrets() {
 }
 
 #[test]
+fn method_drift_requires_a_configured_kit_an_opt_in_and_changed_managed_text() {
+    let fixture = Fixture::new();
+    fixture.stub_quota();
+    let core = "# Shared core\n\nKeep changes small.\n";
+    fixture.write("kit/global-instructions/core.md", core);
+    let path = ".claude-good/CLAUDE.md";
+    fixture.write(".claude-good/settings.json", "{\"otlp\": true}");
+    let block = |prefix: &str, body: &str| {
+        format!(
+            "notes\r\n<!-- {prefix}:claude-global:begin -->\r\n{body}\n<!-- {prefix}:claude-global:end -->\r\nmore notes\n"
+        )
+    };
+    let current = block("keel:method", core.trim_end());
+    let legacy = block("agent-kit", core.trim_end());
+    let stale = block("keel:method", "# Older core");
+    for (method, option, text, drifted) in [
+        ("", "", "unmanaged", false),
+        ("", ", sync_method: true", "unmanaged", false),
+        ("method: {path: kit}\n", "", "unmanaged", false),
+        (
+            "method: {path: kit}\n",
+            ", sync_method: false",
+            stale.as_str(),
+            false,
+        ),
+        (
+            "method: {path: kit}\n",
+            ", sync_method: true",
+            "unmanaged",
+            true,
+        ),
+        (
+            "method: {path: kit}\n",
+            ", sync_method: true",
+            stale.as_str(),
+            true,
+        ),
+        (
+            "method: {path: kit}\n",
+            ", sync_method: true",
+            current.as_str(),
+            false,
+        ),
+        (
+            "method: {path: kit}\n",
+            ", sync_method: true",
+            legacy.as_str(),
+            false,
+        ),
+        ("method: {path: kit}\n", ", sync_method: true", core, false),
+        // An unreadable kit cannot prove drift inside an existing block.
+        (
+            "method: {kit_root: absent}\n",
+            ", sync_method: true",
+            stale.as_str(),
+            false,
+        ),
+        // The earlier option name still opts in.
+        (
+            "method: {path: kit}\n",
+            ", sync_pak: true",
+            stale.as_str(),
+            true,
+        ),
+    ] {
+        fixture.write(path, text);
+        fixture.fleet(
+            &format!("agent_profiles:\n  - {{id: good, harness: claude, label: Good, config_dir: '~/.claude-good'{option}}}\n{method}"),
+            1,
+            "core",
+        );
+        let report = fixture.run(&["accounts", "--config", "fleet.yaml", "--json"]);
+        let row = &report["profiles"][0];
+        assert_eq!(row["pak_drifted"], drifted, "{method}{option}\n{text}");
+        assert_eq!(row["needs_attention"], drifted, "{method}{option}\n{text}");
+    }
+}
+
+#[test]
 fn aqua_accounts_receipt_resolves_fresh_locked_profile_and_rejects_stale_or_symlink() {
     let fixture = Fixture::new();
     fixture.stub_quota();
-    fixture.write(".claude-locked/CLAUDE.md", "agent-kit");
+    fixture.write(".claude-locked/CLAUDE.md", "local notes");
     fixture.write(".claude-locked/settings.json", "{\"otlp\": true}");
     fixture.fleet(
         "agent_profiles:\n  - {id: locked, harness: claude, label: Locked, config_dir: '~/.claude-locked'}\n",
@@ -340,18 +426,21 @@ fn aqua_accounts_receipt_resolves_fresh_locked_profile_and_rejects_stale_or_syml
 fn coordinators_and_decisions_report_floor_sessions_jobs_holds_and_routes() {
     let fixture = Fixture::new();
     fixture.stub_quota();
-    fixture.fleet("", 2, "firstmate");
-    fixture.write("workspace/firstmate/AGENTS.md", &"x".repeat(13_000));
+    fixture.fleet(COORDINATOR, 2, "core");
+    fixture.write("tools/coordinator/AGENTS.md", &"x".repeat(13_000));
     fixture.write(
-        "workspace/firstmate/config/crew-dispatch.json",
+        "tools/coordinator/config/dispatch.json",
         "{\"claude\":{\"floor\":{\"min_percent\":40}}}",
     );
     fixture.write(
-        "workspace/firstmate/data/backlog.md",
+        "tools/coordinator/data/backlog.md",
         "- [ ] Decision: approve token=fixture-secret for release\n- [x] Hold: done\n",
     );
     fixture.write(
-        ".claude/projects/firstmate/session.jsonl",
+        &format!(
+            ".claude/projects/{}/session.jsonl",
+            transcript_slug(&fixture.root.join("tools/coordinator"))
+        ),
         &"x".repeat(2_100_000),
     );
     fixture.write(
@@ -389,7 +478,7 @@ fn coordinators_and_decisions_report_floor_sessions_jobs_holds_and_routes() {
     assert!(
         kinds
             .iter()
-            .any(|row| row["kind"] == "bloated_captain_session")
+            .any(|row| row["kind"] == "bloated_coordinator_session")
     );
     assert!(kinds.iter().any(|row| row["kind"] == "oversized_agents_md"));
     let decisions = fixture.run(&["decisions", "--config", "fleet.yaml", "--json"]);
@@ -604,14 +693,127 @@ exec /bin/sleep 30
 }
 
 #[test]
+fn coordinator_evidence_needs_a_configured_checkout() {
+    let fixture = Fixture::new();
+    fixture.fleet("", 2, "core");
+    let hold = "- [ ] Decision: choose a release window\n";
+    fixture.write("workspace/coordinator/data/backlog.md", hold);
+    let coordinators = ["coordinators", "--config", "fleet.yaml", "--json"];
+    let decisions = ["decisions", "--config", "fleet.yaml", "--json"];
+    let has_hold = |report: &Value| {
+        report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["source"] == "coordinator_hold")
+    };
+    assert_eq!(fixture.run(&coordinators)["hosts"], json!([]));
+    assert!(!has_hold(&fixture.run(&decisions)));
+
+    let run = |args: &[&str], checkout: &str| -> Value {
+        let output = fixture
+            .command()
+            .env("KEEL_COORDINATOR_CHECKOUT", checkout)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let report = run(&coordinators, "~/workspace/coordinator");
+    assert_eq!(report["hosts"][0]["host"], "local");
+    assert_eq!(report["hosts"][0]["role"], "coordinator");
+    assert_eq!(report["hosts"][0]["checkout_present"], true);
+    assert!(has_hold(&run(&decisions, "~/workspace/coordinator")));
+    for invalid in ["relative/path", "~/../escape", ""] {
+        assert_eq!(run(&coordinators, invalid)["hosts"], json!([]), "{invalid}");
+    }
+}
+
+#[test]
+fn doctor_accepts_a_coordinator_checkout_from_fleet_or_environment() {
+    let fixture = Fixture::new();
+    let outcome = |env: Option<&str>| {
+        let mut command = fixture.command();
+        command.env_remove("KEEL_COORDINATOR_CHECKOUT");
+        if let Some(checkout) = env {
+            command.env("KEEL_COORDINATOR_CHECKOUT", checkout);
+        }
+        let output = command
+            .args(["doctor", "--config", "fleet.yaml", "--json"])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let checks = report["checks"].as_array().unwrap();
+        let row = checks.iter().find(|row| row["id"] == "coordinator");
+        row.unwrap()["outcome"].clone()
+    };
+    fixture.fleet("", 2, "coordinator");
+    assert_eq!(outcome(None), "warn");
+    assert_eq!(outcome(Some("~/tools/coordinator")), "pass");
+    fixture.fleet(COORDINATOR, 2, "coordinator");
+    assert_eq!(outcome(None), "pass");
+}
+
+#[test]
+fn coordinator_descriptor_selects_files_and_cannot_escape_the_checkout() {
+    let fixture = Fixture::new();
+    fixture.fleet(COORDINATOR, 2, "core");
+    let floor = |percent: u8| format!("{{\"claude\":{{\"floor\":{{\"min_percent\":{percent}}}}}}}");
+    fixture.write("tools/coordinator/config/ignored.json", &floor(10));
+    fixture.write("tools/coordinator/policy/floor.json", &floor(35));
+    fixture.write("tools/coordinator/policy/logins/one", "");
+    fixture.write("tools/coordinator/notes/open.md", "- [ ] Hold: selected\n");
+    fixture.write("tools/coordinator/backlog.md", "- [ ] Hold: ignored\n");
+    fixture.write("outside.json", &floor(5));
+    fixture.write("outside.md", "- [ ] Hold: outside\n");
+    let holds = || -> Vec<String> {
+        fixture.run(&["decisions", "--config", "fleet.yaml", "--json"])["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["source"] == "coordinator_hold")
+            .map(|item| item["title"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let host =
+        || fixture.run(&["coordinators", "--config", "fleet.yaml", "--json"])["hosts"][0].clone();
+    let descriptor = "tools/coordinator/.keel/coordinator.json";
+    fixture.write(
+        descriptor,
+        r#"{"quota_floor_file":"policy/floor.json","accounts_dir":"policy/logins","holds_file":"notes/open.md"}"#,
+    );
+    assert_eq!(host()["floor_min_percent"].as_f64(), Some(35.0));
+    assert_eq!(host()["claude_accounts_count"], 1);
+    assert_eq!(holds(), ["- [ ] Hold: selected"]);
+
+    symlink(
+        fixture.root.join("outside.json"),
+        fixture.root.join("tools/coordinator/linked.json"),
+    )
+    .unwrap();
+    for (floor_file, holds_file) in [
+        ("../../outside.json", "../../outside.md"),
+        ("linked.json", "/etc/hostname"),
+    ] {
+        fixture.write(
+            descriptor,
+            &json!({"quota_floor_file":floor_file,"holds_file":holds_file}).to_string(),
+        );
+        assert_eq!(host()["floor_min_percent"], Value::Null, "{floor_file}");
+        assert!(holds().is_empty(), "{holds_file}");
+    }
+}
+
+#[test]
 fn quota_floor_requires_fresh_evidence_for_stale_and_locked_states() {
     let fixture = Fixture::new();
-    fixture.fleet("", 2, "firstmate");
+    fixture.fleet(COORDINATOR, 2, "core");
     fixture.write(
-        "workspace/firstmate/config/crew-dispatch.json",
+        "tools/coordinator/config/dispatch.json",
         "{\"claude\":{\"floor\":{\"min_percent\":40}}}",
     );
-    fixture.write(".claude/CLAUDE.md", "agent-kit");
+    fixture.write(".claude/CLAUDE.md", "local notes");
     fixture.write(".claude/settings.json", "{\"otlp\":true}");
     for (stale, error) in [("true", ""), ("false", "keychain_access_denied")] {
         fixture.write("bin/quota-axi", &format!("#!/bin/sh\nprintf '{{\"providers\":[{{\"provider\":\"claude\",\"state\":{{\"status\":\"fresh\",\"stale\":{stale},\"error\":\"{error}\"}}}}]}}\\n'\n"));
@@ -629,7 +831,7 @@ fn quota_floor_requires_fresh_evidence_for_stale_and_locked_states() {
 fn default_profiles_include_local_siblings_and_declared_profiles_reach_ssh_hosts() {
     let fixture = Fixture::new();
     fixture.stub_quota();
-    fixture.write(".claude_alt/CLAUDE.md", "agent-kit");
+    fixture.write(".claude_alt/CLAUDE.md", "local notes");
     fixture.write(".claude_alt/settings.json", "{\"otlp\":true}");
     let day_zero = fixture.run(&["accounts", "--json"]);
     assert!(
@@ -639,7 +841,7 @@ fn default_profiles_include_local_siblings_and_declared_profiles_reach_ssh_hosts
             .iter()
             .any(|row| row["id"] == "claude-alt")
     );
-    fixture.write(".claude-good/CLAUDE.md", "agent-kit");
+    fixture.write(".claude-good/CLAUDE.md", "local notes");
     fixture.write(".claude-good/settings.json", "{\"otlp\":true}");
     fixture.write("fleet.yaml", "schema_version: '2'\nrung: 2\nhosts:\n  local: {profile: station, connection: {kind: local}}\n  remote: {profile: laptop, connection: {kind: ssh, identity: fixture}}\nagent_profiles:\n  - {id: good, harness: claude, label: Good, config_dir: '~/.claude-good'}\n");
     fixture.write(
@@ -688,7 +890,7 @@ printf '%s\n' '{"providers":[{"provider":"claude","state":{"status":"fresh","sta
         fs::Permissions::from_mode(0o755),
     )
     .unwrap();
-    fixture.write(".claude-good/CLAUDE.md", "agent-kit");
+    fixture.write(".claude-good/CLAUDE.md", "local notes");
     fixture.write(".claude-good/settings.json", "{\"otlp\": true}");
     fixture.fleet(
         "agent_profiles:\n  - {id: good, harness: claude, label: Good, config_dir: '~/.claude-good'}\n",
@@ -710,4 +912,86 @@ printf '%s\n' '{"providers":[{"provider":"claude","state":{"status":"fresh","sta
         pairs,
         vec![("5h", 100), ("7d", 20), ("Fable", 72), ("Opus", 45)]
     );
+}
+
+#[test]
+fn doctor_requires_tools_that_host_capabilities_declare() {
+    let fixture = Fixture::new();
+    fixture.write("bin/control-adapter", "#!/bin/sh\necho 1.0.0\n");
+    fs::set_permissions(
+        fixture.root.join("bin/control-adapter"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let ids = |capability: &str| {
+        fixture.fleet(
+            "topology:\n  control_plane: {host: local, adapter: control-adapter, exposure: localhost}\n",
+            2,
+            capability,
+        );
+        let output = fixture
+            .command()
+            .args(["doctor", "--config", "fleet.yaml", "--json"])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|check| {
+                Some((
+                    check["id"].as_str()?.to_owned(),
+                    check["outcome"].as_str()?.to_owned(),
+                ))
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(ids("control-plane").contains(&("control_plane".into(), "pass".into())));
+    assert!(ids("omnigent").contains(&("control_plane".into(), "pass".into())));
+    assert!(!ids("core").iter().any(|(id, _)| id == "control_plane"));
+}
+
+#[test]
+fn accounts_receipt_script_needs_a_configured_quota_command() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "bin/usage-probe",
+        r##"#!/bin/sh
+[ -z "${USAGE_PROBE_MAX_AGE:-}" ] || exit 2
+printf '{"providers":[{"provider":"codex","state":{"status":"fresh"},"windows":[{"percentRemaining":42}]}]}\n'
+"##,
+    );
+    fs::set_permissions(
+        fixture.root.join("bin/usage-probe"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let output = fixture.root.join("receipt/latest.json");
+    let run = |command: Option<&str>| {
+        let mut script = Command::new("python3");
+        script
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/scripts/accounts_receipt.py"
+            ))
+            .args(["--profile", "main:codex:", "--output"])
+            .arg(&output)
+            .env("HOME", &fixture.root)
+            .env("USAGE_PROBE_MAX_AGE", "9999")
+            .env_remove("KEEL_QUOTA_CMD");
+        if let Some(command) = command {
+            script.env("KEEL_QUOTA_CMD", fixture.root.join("bin").join(command));
+        }
+        script.output().unwrap()
+    };
+    let unset = run(None);
+    assert_eq!(unset.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&unset.stderr).contains("KEEL_QUOTA_CMD"));
+    assert!(!output.exists());
+    let result = run(Some("usage-probe"));
+    assert!(result.status.success(), "{result:?}");
+    let receipt: Value = serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
+    assert_eq!(receipt["profiles"]["main"]["auth_state"], "signed_in");
+    assert_eq!(receipt["profiles"]["main"]["remaining_percent"], 42);
 }

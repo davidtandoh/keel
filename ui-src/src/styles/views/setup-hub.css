@@ -13,7 +13,7 @@
   padding: 0.45rem 0.6rem;
 }
 .backend-mode:has(input:checked) {
-  border-color: var(--accent);
+  border-color: var(--select-edge);
   background: var(--accent-tint);
 }
 
@@ -84,7 +84,7 @@
 .quick-action {
   min-height: 1.4rem;
   padding: 0 8px;
-  font: 500 11.5px/18px var(--sans);
+  font: 500 var(--text-xs)/18px var(--sans);
 }
 .controls.controls-start {
   justify-content: flex-start;
@@ -101,7 +101,7 @@
   gap: 6px 12px;
 }
 .pack-budget-text {
-  font: 500 12px/16px var(--mono);
+  font: 500 var(--text-xs)/16px var(--sans);
   font-variant-numeric: tabular-nums;
 }
 .pack-budget-text.good {
@@ -127,7 +127,7 @@
   transition: transform 200ms var(--ease-out);
 }
 .pack-meter.warn > span {
-  background: var(--status-warn);
+  background: var(--status-warn-mark);
 }
 .pack-category {
   display: grid;

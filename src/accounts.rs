@@ -137,12 +137,21 @@ def aqua_receipt(profile_id):
         if isinstance(w, dict) and isinstance(w.get('label'), str) and type(w.get('remaining_percent')) is int and 0 <= w['remaining_percent'] <= 100:
             wins.append(dict(label=w['label'][:32], remaining_percent=w['remaining_percent']))
     return ('signed_in', pct, wins)
+def method_aligned(expected, source):
+    lines = [line.rstrip(b'\r') for line in source.split(b'\n')]
+    digest = expected.get('sha256')
+    def matches(body): return digest is None or hashlib.sha256(b'\n'.join(body)).hexdigest() == digest
+    for begin, end in expected['markers']:
+        begin, end = begin.encode(), end.encode()
+        if lines.count(begin) == 1 and lines.count(end) == 1 and lines.index(begin) < lines.index(end):
+            return matches(lines[lines.index(begin)+1:lines.index(end)])
+    return digest is not None and matches(source.rstrip(b'\r\n').replace(b'\r\n', b'\n').split(b'\n'))
 def inspect(profile, alternates, declared):
     harness = profile['harness']; config = profile.get('config_dir')
     path = home / (config[2:] if config else ('.claude' if harness == 'claude' else '.codex'))
     exists = directory(path)
     instruction = path / ('CLAUDE.md' if harness == 'claude' else 'AGENTS.md')
-    source = bounded(instruction, 131072)
+    source = bounded(instruction, (spec.get('method') or {}).get('read_limit', 131072))
     try: instruction_size = instruction.stat().st_size if regular(instruction) else 0
     except OSError: instruction_size = 0
     settings_file = 'settings.json' if harness == 'claude' else 'config.toml'
@@ -153,7 +162,8 @@ def inspect(profile, alternates, declared):
         except OSError: pass
     alternate = [name for name in alternates if name not in declared]
     drift = bool(config and not exists and alternate)
-    pak = bool(profile.get('sync_pak', True) and exists and b'agent-kit' not in source)
+    expected = (spec.get('method') or {}).get(harness)
+    pak = bool(expected and profile.get('sync_method', False) and exists and not method_aligned(expected, source))
     tracing_configured = bool(spec.get('tracing_configured', False))
     trace = (not tracing_configured) or (not profile.get('trace_export', True)) or (b'otlp' in settings or b'trac' in settings or b'otel' in settings)
     auth, remaining_percent, windows = ('missing_profile', None, []) if config and not exists else quota(harness, config)
@@ -185,7 +195,7 @@ declared = set(p['config_dir'][2:] for p in profiles if p.get('config_dir'))
 if spec['auto']:
     for name in alternates[:14]:
         profiles.append(dict(id='claude-'+name[8:], harness='claude', label=name, config_dir='~/'+name,
-            sync_pak=True, trace_export=True, dataset_export=True))
+            sync_method=False, trace_export=True, dataset_export=True))
     declared.update(alternates)
 with concurrent.futures.ThreadPoolExecutor(max_workers=min(16,len(profiles))) as pool:
     results = list(pool.map(lambda p: inspect(p, alternates, declared), profiles))
@@ -314,7 +324,7 @@ pub(crate) fn synthetic() -> Vec<AgentProfile> {
                 harness,
                 label: format!("{name} default"),
                 config_dir: None,
-                sync_pak: true,
+                sync_method: false,
                 trace_export: true,
                 dataset_export: true,
             }
@@ -333,6 +343,7 @@ pub fn collect(fleet: Option<&Fleet>) -> Report {
         "auto": fleet.is_none_or(|fleet| fleet.agent_profiles.is_empty()),
         "window_labels": WINDOW_LABELS,
         "tracing_configured": tracing_configured,
+        "method": crate::method_sync::expectations(fleet),
     })
     .to_string();
     let hosts: Vec<_> = fleet.map_or_else(

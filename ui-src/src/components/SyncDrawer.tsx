@@ -2,6 +2,7 @@
 import { useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { postJson } from "../api";
+import { useReturnFocus } from "../lib/returnFocus";
 import { label, type Row } from "../model";
 
 export function SyncDrawer({
@@ -11,6 +12,7 @@ export function SyncDrawer({
   open: boolean;
   onOpenChange: (v: boolean) => void;
 }) {
+  const returnFocus = useReturnFocus();
   const [plan, setPlan] = useState<Row>({});
   const [receipt, setReceipt] = useState<Row>({});
   const [error, setError] = useState("");
@@ -53,7 +55,7 @@ export function SyncDrawer({
     >
       <Dialog.Portal>
         <Dialog.Overlay className="overlay" />
-        <Dialog.Content className="modal sync-modal">
+        <Dialog.Content className="modal sync-modal" {...returnFocus}>
           <p className="eyebrow">Guarded action</p>
           <Dialog.Title>Fleet sync</Dialog.Title>
           <Dialog.Description className="hint">

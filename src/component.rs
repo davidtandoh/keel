@@ -17,9 +17,11 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::{
     ConfigOptions, HostReport, ProbeResult, adapters, decisions, governor, jobs, managed_fs, probe,
     process::{Target, display_command, shell_word},
-    schema, upgrade, workers,
+    schema, upgrade,
 };
 
+/// Component lock file name beside the fleet config.
+pub const DEFAULT_LOCK_NAME: &str = "components.lock.yaml";
 const LOCK_LIMIT: u64 = 1024 * 1024;
 const BINARY_LIMIT: u64 = 1024 * 1024 * 1024;
 const MAX_PROBE_TIMEOUT_S: u64 = 5;
@@ -28,10 +30,7 @@ const OWNER_TIMEOUT_S: u64 = 900;
 const WRAPPER_TIMEOUT_S: u64 = 7200;
 const PROBE_BIN_ALLOWLIST: &[&str] = &[
     "keel",
-    "omnigent",
-    "herdr",
     "t3",
-    "agent-kit",
     "codex",
     "claude",
     "git",
@@ -41,13 +40,11 @@ const PROBE_BIN_ALLOWLIST: &[&str] = &[
     "uv",
     "mlflow",
     "mise",
-    "firstmate",
-    "no-mistakes",
-    "treehouse",
     "agy",
     "kiro-cli",
 ];
-const FORBIDDEN_PROBE_BINS: &[&str] = &[
+/// Shells, interpreters and escalation tools never run from a lockfile.
+pub const FORBIDDEN_PROGRAMS: &[&str] = &[
     "sh", "bash", "zsh", "dash", "fish", "ksh", "python", "python3", "perl", "ruby", "node", "env",
     "awk", "sed", "curl", "wget", "rm", "sudo",
 ];
@@ -190,8 +187,11 @@ impl Track {
 pub enum OwnerKind {
     ReleaseArchive,
     Mise,
-    #[serde(rename = "agent-kit")]
-    AgentKit,
+    /// Method kit that manages its own components through declared commands.
+    #[serde(alias = "agent-kit")]
+    MethodKit,
+    /// Any other host CLI that manages the component through declared commands.
+    ExternalCli,
     Wrapper,
 }
 
@@ -200,7 +200,8 @@ impl OwnerKind {
         match self {
             Self::ReleaseArchive => "release_archive",
             Self::Mise => "mise",
-            Self::AgentKit => "agent-kit",
+            Self::MethodKit => "method_kit",
+            Self::ExternalCli => "external_cli",
             Self::Wrapper => "wrapper",
         }
     }
@@ -214,7 +215,7 @@ struct AppliesTo {
     #[serde(default)]
     os: Vec<String>,
     #[serde(default)]
-    capabilities: Vec<String>,
+    capabilities: Vec<schema::Capability>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     adapter: Option<String>,
 }
@@ -255,6 +256,9 @@ struct PinV2 {
     probe: Option<ProbeSpec>,
     #[serde(default)]
     owners: BTreeMap<String, OwnerKind>,
+    /// Upgrade steps by host profile or operating system, keyed like `owners`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    upgrade: BTreeMap<String, upgrade::Descriptor>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -276,11 +280,69 @@ struct VersionHeader {
 }
 
 #[derive(Clone)]
-struct ResolvedPin {
+pub struct ResolvedPin {
     name: String,
     pin: PinV2,
     effective_track: Track,
     effective_url: String,
+}
+
+impl ResolvedPin {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn applies_to_host(&self, fleet: &schema::Fleet, host: &schema::Host) -> bool {
+        host_applies(self, fleet, host, None)
+    }
+
+    /// Upgrade steps for one host. The host's own checkout path wins for a
+    /// component that is scoped to coordinators.
+    pub fn descriptor(&self, host: &schema::Host, os: Option<&str>) -> Option<upgrade::Descriptor> {
+        let mut descriptor = self.pin.descriptor(&self.name, host.profile, os)?;
+        let coordinator = self.pin.applies_to.as_ref().is_some_and(|applies| {
+            applies
+                .capabilities
+                .contains(&schema::Capability::Coordinator)
+        });
+        if coordinator
+            && descriptor.checkout.is_some()
+            && let Some(checkout) = &host.coordinator_checkout
+        {
+            descriptor.checkout = Some(checkout.clone());
+        }
+        Some(descriptor)
+    }
+
+    fn upgradable(&self) -> bool {
+        !self.pin.upgrade.is_empty() || self.pin.owners.values().any(|o| *o == OwnerKind::Wrapper)
+    }
+}
+
+impl PinV2 {
+    fn descriptor(
+        &self,
+        name: &str,
+        profile: schema::Profile,
+        os: Option<&str>,
+    ) -> Option<upgrade::Descriptor> {
+        upgrade::for_host(&self.upgrade, profile, os)
+            .cloned()
+            .or_else(|| {
+                (resolve_owner(self, profile, os) == Some(OwnerKind::Wrapper))
+                    .then(|| upgrade::Descriptor::conventional_wrapper(name))
+            })
+    }
+}
+
+/// Load one component from a version 2 lock for `keel upgrade`.
+pub fn load_component(lock: &Path, fleet: &schema::Fleet, name: &str) -> Result<ResolvedPin> {
+    let AnyLock::V2(lock_v2) = load_any(lock)? else {
+        bail!("keel upgrade requires a schema_version \"2\" component lockfile");
+    };
+    resolve_v2(&lock_v2, Some(fleet))?
+        .remove(name)
+        .with_context(|| format!("component {name} is not declared in {}", lock.display()))
 }
 
 #[derive(PartialEq, Eq, Serialize)]
@@ -468,7 +530,7 @@ fn valid_probe_command(argv: &[String], binary_name: &str) -> bool {
     if !valid_binary_name(bin) || bin.starts_with('-') {
         return false;
     }
-    if FORBIDDEN_PROBE_BINS.contains(&bin.as_str()) {
+    if FORBIDDEN_PROGRAMS.contains(&bin.as_str()) {
         return false;
     }
     if bin != binary_name && !PROBE_BIN_ALLOWLIST.contains(&bin.as_str()) {
@@ -582,15 +644,6 @@ fn validate_v2_lock_structure(lock: &LockV2) -> Result<()> {
                     "component {name}: invalid applies_to os {os}"
                 );
             }
-            for capability in &applies.capabilities {
-                ensure!(
-                    matches!(
-                        capability.as_str(),
-                        "core" | "firstmate" | "omnigent" | "collector"
-                    ),
-                    "component {name}: invalid applies_to capability {capability}"
-                );
-            }
             if let Some(adapter) = &applies.adapter {
                 let (slot, choice) = adapter.split_once('=').with_context(|| {
                     format!("component {name}: applies_to.adapter must use slot=choice format")
@@ -627,6 +680,13 @@ fn validate_v2_lock_structure(lock: &LockV2) -> Result<()> {
                 valid_owner_key(key),
                 "component {name}: invalid owner target key {key}"
             );
+        }
+        for (key, descriptor) in &pin.upgrade {
+            ensure!(
+                valid_owner_key(key),
+                "component {name}: invalid upgrade target key {key}"
+            );
+            descriptor.validate(name, key)?;
         }
     }
     Ok(())
@@ -1096,16 +1156,10 @@ fn capabilities_match(
     let Some(applies) = applies else {
         return true;
     };
-    if applies.capabilities.is_empty() {
-        return true;
-    }
-    applies.capabilities.iter().all(|req| match req.as_str() {
-        "core" => capabilities.contains(&schema::Capability::Core),
-        "firstmate" => capabilities.contains(&schema::Capability::Firstmate),
-        "omnigent" => capabilities.contains(&schema::Capability::Omnigent),
-        "collector" => capabilities.contains(&schema::Capability::Collector),
-        _ => false,
-    })
+    applies
+        .capabilities
+        .iter()
+        .all(|required| capabilities.contains(required))
 }
 
 fn effective_session_backend(
@@ -1198,47 +1252,37 @@ fn pin_required_on_host(item: &ResolvedPin, fleet: &schema::Fleet, host: &schema
 }
 
 fn resolve_owner(pin: &PinV2, profile: schema::Profile, os: Option<&str>) -> Option<OwnerKind> {
-    let profile_key = profile_label(profile);
-    let hyphenated = match profile {
-        schema::Profile::LinuxWorker => "linux-worker",
-        _ => profile_key,
-    };
-    if let Some(owner) = pin
-        .owners
-        .get(profile_key)
-        .or_else(|| pin.owners.get(hyphenated))
-    {
-        return Some(*owner);
-    }
-    if let Some(os) = os {
-        let os_key = os.to_ascii_lowercase();
-        if let Some(owner) = pin.owners.get(&os_key) {
-            return Some(*owner);
-        }
-    }
-    None
+    upgrade::for_host(&pin.owners, profile, os).copied()
 }
 
-fn owner_command(owner: OwnerKind, tool: &str, pin: &PinV2) -> Vec<String> {
+fn target_ref(pin: &PinV2) -> &str {
+    pin.commit.as_deref().unwrap_or(&pin.version)
+}
+
+/// The exact owner command for one host. It is empty when the owner needs a
+/// declared upgrade command and the lock has none, which blocks `--execute`.
+fn owner_command(
+    owner: OwnerKind,
+    tool: &str,
+    pin: &PinV2,
+    profile: schema::Profile,
+    os: Option<&str>,
+) -> Vec<String> {
+    let descriptor = pin.descriptor(tool, profile, os);
     match owner {
         OwnerKind::Mise => vec![
             "mise".into(),
             "install".into(),
             format!("{tool}@{}", pin.version),
         ],
-        OwnerKind::AgentKit => vec![
-            "agent-kit".into(),
-            "observe".into(),
-            "serve".into(),
-            "component".into(),
-            tool.into(),
-            "setup".into(),
-            "--apply".into(),
-        ],
-        OwnerKind::Wrapper => vec![
-            format!("/usr/local/sbin/fleet-upgrade-{tool}"),
-            pin.commit.clone().unwrap_or_else(|| pin.version.clone()),
-        ],
+        OwnerKind::MethodKit | OwnerKind::ExternalCli => descriptor
+            .and_then(|descriptor| descriptor.apply)
+            .map(|argv| upgrade::expand(&argv, tool, target_ref(pin)))
+            .unwrap_or_default(),
+        OwnerKind::Wrapper => descriptor
+            .and_then(|descriptor| descriptor.wrapper)
+            .map(|wrapper| vec![wrapper, target_ref(pin).to_owned()])
+            .unwrap_or_default(),
         OwnerKind::ReleaseArchive => vec![
             "keel".into(),
             "component".into(),
@@ -1250,17 +1294,29 @@ fn owner_command(owner: OwnerKind, tool: &str, pin: &PinV2) -> Vec<String> {
     }
 }
 
-fn rollback_hint(owner: OwnerKind, tool: &str, pin: &PinV2, old_ref: Option<&str>) -> String {
+fn owner_command_text(argv: &[String]) -> String {
+    if argv.is_empty() {
+        "unconfigured_owner".into()
+    } else {
+        display_command(argv)
+    }
+}
+
+fn rollback_hint(
+    owner: OwnerKind,
+    tool: &str,
+    pin: &PinV2,
+    descriptor: Option<&upgrade::Descriptor>,
+    old_ref: Option<&str>,
+) -> String {
     match owner {
         OwnerKind::Mise => match old_ref {
             Some(prev) => format!("mise use {tool}@{prev}"),
             None => format!("mise install {tool}@<previous>"),
         },
-        OwnerKind::AgentKit => format!("agent-kit observe serve component {tool} rollback"),
-        OwnerKind::Wrapper => match old_ref {
-            Some(prev) => format!("/usr/local/sbin/fleet-upgrade-{tool} {prev}"),
-            None => format!("/usr/local/sbin/fleet-upgrade-{tool} <previous_ref>"),
-        },
+        OwnerKind::MethodKit | OwnerKind::ExternalCli | OwnerKind::Wrapper => descriptor
+            .and_then(|descriptor| descriptor.rollback_hint(tool, target_ref(pin), old_ref))
+            .unwrap_or_else(|| "manual_rollback_required".into()),
         OwnerKind::ReleaseArchive => format!("restore {}.bak", pin.binary_name),
     }
 }
@@ -1513,6 +1569,7 @@ pub fn check_adapter_alignment(
                             applies_to: None,
                             probe: None,
                             owners: BTreeMap::new(),
+                            upgrade: BTreeMap::new(),
                         },
                         effective_track: Track::Upstream,
                         effective_url: pin.source.clone(),
@@ -1579,8 +1636,15 @@ fn check_pins_v2(
                                 observed_commit: None,
                                 observed_source_url: None,
                                 owner: owner.map(OwnerKind::as_str),
-                                owner_command: owner
-                                    .map(|o| display_command(&owner_command(o, tool, &item.pin))),
+                                owner_command: owner.map(|o| {
+                                    owner_command_text(&owner_command(
+                                        o,
+                                        tool,
+                                        &item.pin,
+                                        host_cfg.profile,
+                                        None,
+                                    ))
+                                }),
                                 remediation_command: cmd,
                             });
                             status_index.push((
@@ -1630,8 +1694,15 @@ fn check_pins_v2(
                                 observed_commit: obs_commit.clone(),
                                 observed_source_url: obs_origin.clone(),
                                 owner: owner.map(OwnerKind::as_str),
-                                owner_command: owner
-                                    .map(|o| display_command(&owner_command(o, tool, &item.pin))),
+                                owner_command: owner.map(|o| {
+                                    owner_command_text(&owner_command(
+                                        o,
+                                        tool,
+                                        &item.pin,
+                                        host_cfg.profile,
+                                        Some(&data.os),
+                                    ))
+                                }),
                                 remediation_command: cmd,
                             });
                         }
@@ -1821,9 +1892,6 @@ fn package_command(tool: &str, os: &str, target: &str) -> Option<Vec<String>> {
             ]);
         }
         ("Linux", "claude") => &["claude", "update"],
-        ("Darwin" | "Linux", "treehouse" | "no-mistakes" | "herdr") => {
-            &["agent-kit", "tool-update", "run", "--dry-run", "--json"]
-        }
         _ => return None,
     };
     Some(args.iter().map(|arg| (*arg).to_owned()).collect())
@@ -1857,12 +1925,8 @@ fn tool_drift<'a>(
     fleet: &schema::Fleet,
     systems: &[(&'a str, &'a probe::System)],
     config: &str,
+    managed: Option<&ResolvedPin>,
 ) -> Option<ToolDrift<'a>> {
-    let managed = match tool {
-        "omnigent" => Some(upgrade::Component::Omnigent),
-        "firstmate" => Some(upgrade::Component::Firstmate),
-        _ => None,
-    };
     let observations: Vec<_> = systems
         .iter()
         .filter_map(|&(id, system)| {
@@ -1886,7 +1950,7 @@ fn tool_drift<'a>(
             .topology
             .control_plane
             .as_ref()
-            .map(|control| control.omnigent_host.as_str())
+            .map(|control| control.host.as_str())
             .or_else(|| {
                 upgrade::ordered_hosts(fleet, component)
                     .first()
@@ -1910,9 +1974,7 @@ fn tool_drift<'a>(
                 (Some(component), Some(target))
                     if upgrade::valid_sha(target.version)
                         && upgrade::valid_sha(host.version)
-                        && fleet.hosts[host.id]
-                            .capabilities
-                            .contains(&component.capability()) =>
+                        && component.applies_to_host(fleet, &fleet.hosts[host.id]) =>
                 {
                     fleet_upgrade = true;
                     ("fleet_upgrade", None)
@@ -1938,7 +2000,7 @@ fn tool_drift<'a>(
         [
             "keel",
             "upgrade",
-            tool,
+            managed.map_or(tool, ResolvedPin::name),
             "--config",
             config,
             "--ref",
@@ -1976,11 +2038,29 @@ pub fn fleet_tool_drift<'a>(
             ProbeResult::Unavailable { .. } => unavailable_hosts.push(report.id.as_str()),
         }
     }
+    // `keel upgrade` reads this lock by default, so its suggestions do too.
+    let components = (!config.is_empty())
+        .then(|| Path::new(config).with_file_name(DEFAULT_LOCK_NAME))
+        .and_then(|lock| match load_any(&lock).ok()? {
+            AnyLock::V2(lock) => resolve_v2(&lock, Some(fleet)).ok(),
+            AnyLock::V1(_) => None,
+        })
+        .unwrap_or_default();
+    let managed = |name: &str| {
+        components
+            .values()
+            .find(|item| (item.name == name || item.pin.binary_name == name) && item.upgradable())
+    };
     let tools = probe::TOOLS
         .iter()
         .copied()
         .filter(|name| tool.is_none_or(|tool| tool == *name))
-        .filter_map(|name| Some((name, tool_drift(name, fleet, &systems, config)?)))
+        .filter_map(|name| {
+            Some((
+                name,
+                tool_drift(name, fleet, &systems, config, managed(name))?,
+            ))
+        })
         .collect();
     (tools, unavailable_hosts)
 }
@@ -2075,7 +2155,7 @@ fn sync(options: SyncOptions, out: &mut impl Write) -> Result<ExitCode> {
         config
             .parent()
             .unwrap_or(Path::new("."))
-            .join("components.lock.yaml")
+            .join(DEFAULT_LOCK_NAME)
     });
     let lock = managed_fs::absolute(&lock)?;
     let lock_exists = managed_fs::regular_file(&lock)?.is_some();
@@ -2267,19 +2347,26 @@ fn build_v2_plan(
                     }
                     let owner = resolve_owner(&item.pin, host_cfg.profile, Some(&data.os));
                     let argv = owner
-                        .map(|o| owner_command(o, name, &item.pin))
+                        .map(|o| {
+                            owner_command(o, name, &item.pin, host_cfg.profile, Some(&data.os))
+                        })
                         .unwrap_or_default();
-                    let command = if argv.is_empty() {
-                        "unconfigured_owner".into()
-                    } else {
-                        display_command(&argv)
-                    };
+                    let command = owner_command_text(&argv);
+                    let descriptor = item.descriptor(host_cfg, Some(&data.os));
                     let old_ref = obs_commit.or_else(|| {
                         (obs_ver != "missing" && obs_ver != "present").then_some(obs_ver)
                     });
                     let hint = owner.map_or_else(
                         || "manual_rollback_required".into(),
-                        |o| rollback_hint(o, name, &item.pin, old_ref.as_deref()),
+                        |o| {
+                            rollback_hint(
+                                o,
+                                name,
+                                &item.pin,
+                                descriptor.as_ref(),
+                                old_ref.as_deref(),
+                            )
+                        },
                     );
                     targets.push(PlannedHostStep {
                         host: host_id.to_owned(),
@@ -2479,17 +2566,7 @@ fn preflight_all_hosts(built: &BuiltV2Plan, state_dir: &Path) -> Vec<String> {
         if data.metrics.active_workers.is_some_and(|count| count > 0) {
             errors.push(format!("host {host_id}: active workers running"));
         }
-        match workers::collect(Some(&built.fleet), Some(host_id), |conn| {
-            let target = match conn {
-                schema::Connection::Local {} => Target::local(),
-                schema::Connection::Ssh { identity } => Target::ssh(identity),
-            };
-            target.shell(
-                workers::PROBE_SHELL,
-                workers::PROBE_ARGS,
-                workers::PROBE_SECONDS,
-            )
-        }) {
+        match crate::worker_roster(Some(&built.fleet), Some(host_id)) {
             Ok(roster) => {
                 if !roster.hosts_unavailable.is_empty() {
                     errors.push(format!("host {host_id}: worker probe unavailable"));
@@ -2515,6 +2592,11 @@ fn preflight_all_hosts(built: &BuiltV2Plan, state_dir: &Path) -> Vec<String> {
         if step.owner.is_none() {
             errors.push(format!(
                 "host {} component {}: no supported owner for profile/os",
+                step.host, step.tool
+            ));
+        } else if step.argv.is_empty() {
+            errors.push(format!(
+                "host {} component {}: declare an upgrade command for its owner in the component lock",
                 step.host, step.tool
             ));
         }
@@ -2613,6 +2695,7 @@ fn run_post_probe(target: Target<'_>, resolved: &ResolvedPin) -> Result<()> {
 
 fn invoke_owner(
     target: Target<'_>,
+    host: &schema::Host,
     owner: OwnerKind,
     step: &PlannedHostStep,
     resolved: &ResolvedPin,
@@ -2622,20 +2705,22 @@ fn invoke_owner(
             let pkg = format!("{}@{}", step.tool, resolved.pin.version);
             target.shell("exec mise install \"$1\"", &[&pkg], OWNER_TIMEOUT_S)?;
         }
-        OwnerKind::AgentKit => {
-            target.shell(
-                "exec agent-kit observe serve component \"$1\" setup --apply",
-                &[&step.tool],
+        OwnerKind::MethodKit | OwnerKind::ExternalCli => {
+            let descriptor = resolved
+                .descriptor(host, Some(&step.os))
+                .context("upgrade descriptor missing after preflight")?;
+            upgrade::run_apply(
+                target,
+                &descriptor,
+                &step.tool,
+                &step.target_ref,
                 OWNER_TIMEOUT_S,
             )?;
         }
         OwnerKind::Wrapper => {
-            let wrapper = format!("/usr/local/sbin/fleet-upgrade-{}", step.tool);
-            target.shell(
-                "exec \"$1\" \"$2\"",
-                &[&wrapper, &step.target_ref],
-                WRAPPER_TIMEOUT_S,
-            )?;
+            // Run the argument list from the hashed plan.
+            let argv: Vec<_> = step.argv.iter().map(String::as_str).collect();
+            target.shell("exec \"$@\"", &argv, WRAPPER_TIMEOUT_S)?;
         }
         OwnerKind::ReleaseArchive => {
             ensure!(
@@ -2782,7 +2867,7 @@ fn sync_execute_v2(
             rollback_hint: step.rollback_hint.clone(),
         });
 
-        match invoke_owner(target, owner, step, resolved) {
+        match invoke_owner(target, host_cfg, owner, step, resolved) {
             Ok(()) => match run_post_probe(target, resolved) {
                 Ok(()) => {
                     if !executed_hosts.contains(&step.host) {
@@ -2980,10 +3065,13 @@ pub fn decision_items(
                 continue;
             }
             let owner = resolve_owner(&item.pin, host_cfg.profile, Some(&data.os));
-            let hint = owner.map_or_else(
-                || remediation_sync_command(config_path, &lock_path, tool),
-                |o| display_command(&owner_command(o, tool, &item.pin)),
-            );
+            let hint = owner
+                .map(|o| owner_command(o, tool, &item.pin, host_cfg.profile, Some(&data.os)))
+                .filter(|argv| !argv.is_empty())
+                .map_or_else(
+                    || remediation_sync_command(config_path, &lock_path, tool),
+                    |argv| display_command(&argv),
+                );
             items.push(decisions::Item {
                 id: format!("component:{}:{}", report.id, tool),
                 source: "keel_component",
@@ -3010,6 +3098,7 @@ pub fn decision_items(
                 action_id: None,
                 action_params: serde_json::json!({}),
                 pressure_cause: None,
+                structured: decisions::Structured::default(),
             });
             if items.len() >= 10 {
                 return items;
@@ -3425,13 +3514,64 @@ mod tests {
         validate_v2_lock_structure(&lock)?;
         let resolved = resolve_v2(&lock, None)?;
         assert_eq!(resolved.len(), 5);
-        assert_eq!(resolved["omnigent"].effective_track, Track::Fork);
+        assert_eq!(resolved["console"].effective_track, Track::Fork);
         assert_eq!(
-            resolved["omnigent"].effective_url,
-            "https://example.org/maintainer/omnigent.git"
+            resolved["console"].effective_url,
+            "https://example.org/maintainer/console.git"
         );
         assert_eq!(resolved["keel"].effective_track, Track::Upstream);
         assert!(version_key("0.26.0.dev0").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn earlier_owner_and_capability_names_load_as_generic_names() -> Result<()> {
+        let example = include_str!("../examples/components.lock.example.yaml");
+        let legacy = example
+            .replace("method_kit", "agent-kit")
+            .replace("[\"control-plane\"]", "[\"omnigent\"]");
+        assert_ne!(legacy, example);
+        let load = |text: &str| -> Result<serde_json::Value> {
+            Ok(serde_json::to_value(serde_yaml_ng::from_str::<LockV2>(
+                text,
+            )?)?)
+        };
+        assert_eq!(load(&legacy)?, load(example)?);
+        Ok(())
+    }
+
+    #[test]
+    fn delegated_owners_run_only_declared_commands() -> Result<()> {
+        let lock: LockV2 =
+            serde_yaml_ng::from_str(include_str!("../examples/components.lock.example.yaml"))?;
+        let console = &lock.components["console"];
+        let command = |pin: &PinV2, owner, profile| {
+            owner_command(owner, "console", pin, profile, Some("Linux")).join(" ")
+        };
+        let sha = "a".repeat(40);
+        assert_eq!(
+            command(console, OwnerKind::MethodKit, schema::Profile::Station),
+            format!("method-kit service console upgrade --ref {sha} --json")
+        );
+        assert_eq!(
+            command(console, OwnerKind::Wrapper, schema::Profile::LinuxWorker),
+            format!("/usr/local/sbin/fleet-upgrade-console {sha}")
+        );
+        let mut undeclared = console.clone();
+        undeclared.upgrade.clear();
+        assert_eq!(
+            command(&undeclared, OwnerKind::MethodKit, schema::Profile::Station),
+            ""
+        );
+        // A wrapper owner keeps the documented path convention.
+        assert_eq!(
+            command(
+                &undeclared,
+                OwnerKind::Wrapper,
+                schema::Profile::LinuxWorker
+            ),
+            format!("/usr/local/sbin/fleet-upgrade-console {sha}")
+        );
         Ok(())
     }
 

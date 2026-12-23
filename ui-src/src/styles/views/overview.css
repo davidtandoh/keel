@@ -3,7 +3,7 @@
   padding-block: 4px;
 }
 .ov-head h1 {
-  font: 600 28px/34px var(--sans);
+  font: 600 var(--text-2xl)/30px var(--sans);
   letter-spacing: -0.03em;
   text-wrap: balance;
 }
@@ -12,13 +12,13 @@
   display: block;
   margin-top: 4px;
   color: var(--ink-soft);
-  font: 400 14px/20px var(--sans);
+  font: 400 var(--text-md)/20px var(--sans);
   font-variant-numeric: tabular-nums;
 }
 .ov-head .primary {
   min-height: 28px;
   padding-inline: 16px;
-  font-size: 13px;
+  font-size: var(--text-sm);
 }
 .ov-control {
   display: flex;
@@ -48,17 +48,19 @@
   transform: none;
 }
 .ov-label {
-  font: 500 12px/16px var(--sans);
+  font: 500 var(--text-xs)/16px var(--sans);
   letter-spacing: normal;
   color: var(--ink-muted);
 }
+/* The status icon carries the tone; the reading itself stays ink. */
 .ov-cell strong {
-  font: 500 16px/21px var(--sans);
+  color: var(--ink);
+  font: 500 var(--text-lg)/21px var(--sans);
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
 .ov-cell .hint {
-  font: 400 12px/16px var(--sans);
+  font: 400 var(--text-xs)/16px var(--sans);
 }
 .ov-quota {
   white-space: nowrap;
@@ -67,8 +69,9 @@
   display: block;
   width: 100%;
   max-width: 7.5rem;
-  height: 10px;
-  margin-top: 2px;
+  /* The 8-unit viewBox squeezes to 4px, so each 6-unit bar draws 3px. */
+  height: 4px;
+  margin-top: 4px;
 }
 .ov-spark-track {
   fill: color-mix(in srgb, var(--ink) 10%, var(--card));
@@ -77,10 +80,10 @@
   fill: var(--ink-muted);
 }
 .ov-spark-fill.good {
-  fill: var(--status-good);
+  fill: color-mix(in srgb, var(--status-good) 80%, var(--card));
 }
 .ov-spark-fill.warn {
-  fill: var(--status-warn);
+  fill: var(--status-warn-mark);
 }
 .ov-spark-fill.bad {
   fill: var(--status-bad);
@@ -97,7 +100,10 @@
 .ov-proposals-link {
   justify-self: start;
   margin: 0 16px 12px;
-  color: var(--accent);
+  color: var(--ink-soft);
+}
+.ov-proposals-link:hover {
+  color: var(--ink);
 }
 .ov-sec-head {
   display: flex;
@@ -116,8 +122,8 @@
   border: 0;
   padding: 0 2px;
   background: transparent;
-  font: 500 12px/16px var(--sans);
-  color: var(--accent);
+  font: 500 var(--text-xs)/16px var(--sans);
+  color: var(--ink-soft);
 }
 /* First-run steps: three cards, with the current one lifted. */
 .ov-onboard ol {
@@ -139,10 +145,10 @@
   color: var(--ink-soft);
 }
 .ov-onboard ol > li[aria-current] {
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--rule));
+  border-color: var(--select-edge);
   background: var(--card);
   color: var(--ink);
-  box-shadow: var(--lift);
+  box-shadow: none;
 }
 .ov-onboard .ov-art {
   grid-column: 1 / -1;
@@ -180,13 +186,13 @@
   height: 24px;
   border: 1px solid var(--rule);
   border-radius: 50%;
-  font: 500 12px/16px var(--sans);
+  font: 500 var(--text-xs)/16px var(--sans);
   font-variant-numeric: tabular-nums;
 }
 .ov-onboard [aria-current] > .ov-step-number {
   border-color: transparent;
-  background: var(--accent);
-  color: var(--on-accent);
+  background: var(--ink);
+  color: var(--paper);
 }
 .ov-onboard .is-done > .ov-step-number {
   border-color: transparent;
@@ -194,7 +200,7 @@
   color: var(--status-good);
 }
 .ov-onboard strong {
-  font: 500 15px/20px var(--sans);
+  font: 500 var(--text-md)/20px var(--sans);
   letter-spacing: -0.01em;
 }
 .ov-onboard ol > li > :is(p, .ov-checks),
@@ -212,13 +218,13 @@
 .ov-onboard .run-action .primary {
   min-height: 32px;
   padding-inline: 14px;
-  font-size: 13px;
+  font-size: var(--text-sm);
 }
 .ov-onboard summary,
 .roster-empty summary {
   width: fit-content;
   color: var(--ink-muted);
-  font: 400 12px/18px var(--sans);
+  font: 400 var(--text-xs)/18px var(--sans);
   cursor: pointer;
 }
 .ov-onboard .command {
@@ -240,7 +246,7 @@
 }
 .ov-checks :is(dt, dd) {
   color: var(--ink-soft);
-  font: 400 12.5px/18px var(--sans);
+  font: 400 var(--text-xs)/18px var(--sans);
 }
 .ov-checks dd.warn {
   color: var(--status-warn);
@@ -266,7 +272,7 @@
 .ov-recover-btn {
   min-height: 1.35rem;
   padding: 0 7px;
-  font: 500 11px/16px var(--sans);
+  font: 500 var(--text-xs)/16px var(--sans);
   color: var(--status-bad);
   border-color: color-mix(in srgb, var(--status-bad) 38%, var(--rule));
   background: var(--bad-tint);
@@ -281,7 +287,7 @@
   background: var(--card);
   border: 1px solid var(--rule);
   border-radius: var(--r-panel);
-  padding: 14px 16px 12px;
+  padding: var(--card-pad);
   display: grid;
   grid-template-rows: auto 1fr auto;
   align-items: start;
@@ -291,7 +297,7 @@
   min-width: 0;
   text-align: left;
   cursor: pointer;
-  box-shadow: var(--lift);
+  box-shadow: none;
   transition:
     border-color 140ms var(--ease-out),
     transform 140ms var(--ease-out);
@@ -301,7 +307,7 @@
 }
 @media (hover: hover) and (pointer: fine) {
   .ov-host:hover {
-    border-color: var(--accent);
+    border-color: var(--select-edge);
   }
 }
 .ov-host-head {
@@ -316,19 +322,19 @@
 }
 :where(.ov-host-head h2, .ov-host-head h3, .ov-host-head strong) {
   margin: 0;
-  font: 500 14.5px/18px var(--sans);
+  font: 500 var(--text-md)/18px var(--sans);
   letter-spacing: -0.01em;
   color: var(--ink);
 }
 :where(.ov-host-head .hint, .ov-host-head p) {
   margin-top: 2px;
-  font: 400 12px/16px var(--sans);
+  font: 400 var(--text-xs)/16px var(--sans);
   color: var(--ink-muted);
 }
 .ov-host-head .pill {
   white-space: nowrap;
   flex: none;
-  font: 500 12px/16px var(--sans);
+  font: 500 var(--text-xs)/16px var(--sans);
   padding: 1px 7px;
   border-radius: 5px;
   border-color: transparent;
@@ -347,12 +353,12 @@
   align-items: center;
   width: 100%;
   min-width: 0;
-  font: 400 11.5px/15px var(--mono);
+  font: 400 var(--text-xs)/15px var(--sans);
   color: var(--ink-soft, var(--ink-muted));
   font-variant-numeric: tabular-nums;
 }
 .ov-gbar span:not(.ov-track) {
-  font: 500 12px/16px var(--sans);
+  font: 500 var(--text-xs)/16px var(--sans);
 }
 .ov-gbar strong {
   font-weight: 500;
@@ -363,9 +369,9 @@
 .ov-track {
   display: block;
   width: 100%;
-  height: 6px;
+  height: 3px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--ink) 12%, var(--card));
+  background: color-mix(in srgb, var(--ink) 10%, var(--card));
   overflow: hidden;
 }
 .ov-fill {
@@ -381,10 +387,10 @@
   transform: scaleX(var(--lvl, 0));
 }
 .ov-fill.good {
-  background: var(--status-good);
+  background: color-mix(in srgb, var(--status-good) 72%, var(--card));
 }
 .ov-fill.warn {
-  background: var(--status-warn);
+  background: var(--status-warn-mark);
 }
 .ov-fill.bad {
   background: var(--status-bad);
@@ -398,16 +404,13 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 6px 12px;
-  font: 400 12px/16px var(--sans);
+  font: 400 var(--text-xs)/16px var(--sans);
   color: var(--ink-muted);
   font-variant-numeric: tabular-nums;
 }
 @media (max-width: 520px) {
   .view-overview {
     padding: 18px 14px;
-  }
-  .ov-host {
-    padding-inline: 12px;
   }
   .ov-bars {
     gap: 6px;
@@ -418,25 +421,62 @@
   transform: none;
 }
 
-/* Overview: the verdict that asks for action leads as an alert card. */
+/* Overview: the verdict that asks for action leads as a neutral raised
+   card. An 8px dot carries the tone; the card and its button stay ink. */
 .ov-head.ov-attention {
   padding: 14px 16px;
-  border: 1px solid color-mix(in srgb, var(--status-warn) 42%, var(--rule));
+  border: 1px solid var(--border);
   border-radius: var(--r-panel);
-  background: var(--warn-tint);
-}
-.ov-head.ov-attention.bad {
-  border-color: color-mix(in srgb, var(--status-bad) 48%, var(--rule));
-  background: var(--bad-tint);
+  background: var(--surface-raised);
 }
 .ov-head.ov-attention h1 {
-  font-size: 24px;
-  line-height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--ink);
+  font-size: var(--text-xl);
+  line-height: 26px;
+  letter-spacing: -0.02em;
+}
+.ov-head.ov-attention h1::before {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--status-warn-mark);
+  content: "";
+}
+.ov-head.ov-attention.bad h1::before {
+  background: var(--status-bad);
+}
+.ov-head.ov-attention .ov-subline {
+  padding-inline-start: 18px;
+  font-size: var(--text-sm);
+}
+.ov-head.ov-attention .primary {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--paper);
+  font-weight: 500;
+}
+@media (hover: hover) and (pointer: fine) {
+  .ov-head.ov-attention .primary:hover {
+    border-color: var(--ink-soft);
+    background: var(--ink-soft);
+    color: var(--paper);
+  }
 }
 .ov-needs.lead {
   flex: 2 1 260px;
 }
 .ov-needs.lead .ov-cell strong {
-  font-size: 20px;
+  font-size: var(--text-xl);
   line-height: 26px;
+}
+
+.ov-art.quiet-health .art-tick {
+  stroke: var(--ink-soft);
+}
+.ov-art.quiet-health .art-dot {
+  fill: var(--ink-soft);
 }

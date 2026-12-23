@@ -19,6 +19,7 @@ pub struct HostCandidate {
     pub profile: String,
     pub reachable: bool,
     pub governor_state: String,
+    // Retained for diagnostic/API compatibility; never used to select or admit.
     pub swap_headroom_mb: Option<u64>,
     pub load_1m: Option<f64>,
     pub cpu_cores: Option<u32>,
@@ -33,40 +34,17 @@ pub struct HostCandidate {
 
 impl HostCandidate {
     fn hard_rejections(&self, background: bool) -> impl Iterator<Item = &'static str> {
-        let health = match self.governor_state.as_str() {
-            state if state.eq_ignore_ascii_case("red") => Some("governor_red"),
-            "unavailable" => Some("host unavailable"),
-            _ if !self.reachable => Some("host unavailable"),
-            "yellow" if background => {
-                (!self.yellow_background_allowed).then_some("governor_yellow")
-            }
-            "green" | "yellow" => None,
-            _ => Some("governor_unknown"),
-        };
-        let is_yellow_background = background && self.governor_state == "yellow";
-        let capacity = if is_yellow_background && self.yellow_background_allowed {
-            let effective_cap = match (
-                self.yellow_max_background_workers,
-                self.max_concurrent_workers,
-            ) {
-                (Some(y), Some(m)) => y.min(m),
-                (Some(y), None) => y,
-                (None, _) => 0,
-            };
-            match self.active_workers {
-                None => Some("worker_count_unknown"),
-                Some(_) if effective_cap == 0 => Some("governor_yellow"),
-                Some(active) if active >= effective_cap => Some("worker_cap_reached"),
-                _ => None,
-            }
-        } else {
-            match (self.active_workers, self.max_concurrent_workers) {
-                (Some(active), Some(cap)) if active >= cap => Some("worker_cap_reached"),
-                (None, Some(_)) if background => Some("worker_count_unknown"),
-                _ => None,
-            }
-        };
-        [health, capacity].into_iter().flatten()
+        keel::placement::host_hard_rejections(
+            keel::placement::HostAdmissionInput {
+                reachable: self.reachable,
+                governor_state: self.governor_state.as_str(),
+                active_workers: self.active_workers,
+                max_concurrent_workers: self.max_concurrent_workers,
+                yellow_background_allowed: self.yellow_background_allowed,
+                yellow_max_background_workers: self.yellow_max_background_workers,
+            },
+            background,
+        )
     }
 }
 
@@ -228,14 +206,11 @@ pub fn select_route(
                     200
                 }
             });
-        let swap = host
-            .swap_headroom_mb
-            .map_or(-100, |mb| (mb / 128).min(100) as i64);
         let workers = i64::from(host.active_workers.unwrap_or(20)) * 10;
         let heavy = if request.workload == "heavy" {
             if host.profile == "linux-worker" {
                 150
-            } else if host.governor_state != "green" || load >= 100 || swap < 0 {
+            } else if host.governor_state != "green" || load >= 100 {
                 -200
             } else {
                 0
@@ -251,7 +226,7 @@ pub fn select_route(
         let score = (
             !background || host.governor_state == "green",
             request.preferred_profile.as_ref() == Some(&account.profile_id),
-            governor + swap + heavy - load - workers
+            governor + heavy - load - workers
                 + affinity
                 + i64::from(account.remaining_percent.unwrap_or(0)) / 10,
         );
@@ -506,6 +481,22 @@ mod tests {
             provider: "codex".into(),
             auth_state: "signed_in".into(),
             remaining_percent: Some(80),
+        }
+    }
+
+    #[test]
+    fn routing_ignores_swap_capacity_and_missing_values() {
+        for (first, second) in [(None, Some(4096)), (Some(0), None), (Some(1), Some(4096))] {
+            let mut hosts = [host("first", "green"), host("second", "green")];
+            hosts[0].swap_headroom_mb = first;
+            hosts[1].swap_headroom_mb = second;
+            let selected = select_route(
+                &hosts,
+                &[account("first", "same"), account("second", "same")],
+                &request(None, "heavy"),
+                &control::ControlState::default(),
+            );
+            assert_eq!(selected.host.as_deref(), Some("first"));
         }
     }
 
@@ -843,6 +834,34 @@ mod tests {
             .decision,
             "blocked"
         );
+    }
+
+    #[test]
+    fn worker_cap_counts_every_registered_harness() -> Result<()> {
+        let accounts = [account("local", "ready")];
+        for (listing, blocked) in [
+            ("1 sh\n2 omnigent\n", false),
+            ("1 agy\n2 sh\n", false),
+            ("1 agy\n2 kiro-cli\n", true),
+            ("1 antigravity\n2 kiro-cli-chat\n", true),
+        ] {
+            let mut local = host("local", "green");
+            local.active_workers = crate::probe::tests::count_workers(listing, "", "0")?;
+            let decision = select_route(
+                &[local],
+                &accounts,
+                &request(Some("p2"), "normal"),
+                &Default::default(),
+            );
+            assert_eq!(decision.decision == "blocked", blocked, "{listing}");
+            if blocked {
+                assert_eq!(
+                    decision.alternatives_rejected,
+                    ["local:ready:worker_cap_reached"]
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

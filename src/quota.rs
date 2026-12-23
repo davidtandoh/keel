@@ -3,6 +3,9 @@
 //! Native probing is the default. KEEL_QUOTA_PROBE_MODE overrides fleet policy.
 //! KEEL_KIRO_QUOTA_STATE and KEEL_GEMINI_QUOTA_STATE point to local provider
 //! usage JSON. These optional lanes need configured evidence to report quota.
+//! KEEL_QUOTA_CMD names an optional quota adapter: one executable name or path
+//! that accepts `--json [--no-credential-refresh] [--provider ID]` and prints
+//! `{"providers": [...]}`. Wrap a command that needs more arguments in a script.
 #[path = "quota_native.rs"]
 pub mod native;
 
@@ -15,7 +18,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -31,7 +34,9 @@ const USAGE_TIMEOUT_SECONDS: &str = "1.4";
 #[cfg(target_os = "macos")]
 const KEYCHAIN_TIMEOUT_SECONDS: u64 = 1;
 const LOW_REMAINING_PERCENT: f64 = 10.0;
-const QUOTA_AXI: &str = "quota-axi";
+const QUOTA_COMMAND_ENV: &str = "KEEL_QUOTA_CMD";
+// Label for rows that came from the adapter. Its name and path stay private.
+const ADAPTER_SOURCE: &str = "quota_command";
 
 #[derive(Serialize)]
 pub struct Summary {
@@ -259,7 +264,7 @@ fn report(output: &[u8]) -> Option<Summary> {
                 window_count,
                 windows,
                 stale: state == Status::Stale,
-                source: QUOTA_AXI,
+                source: ADAPTER_SOURCE,
                 auth_state: None,
                 credits: None,
             }
@@ -272,7 +277,7 @@ fn report(output: &[u8]) -> Option<Summary> {
 }
 
 fn probe_report((status, bytes): (std::process::ExitStatus, Vec<u8>)) -> Option<Summary> {
-    // quota-axi exits 1 when every configured lane failed. Its structured
+    // The adapter exits 1 when every configured lane failed. Its structured
     // auth-required results remain useful in this case.
     matches!(status.code(), Some(0 | 1))
         .then(|| report(&bytes))
@@ -324,21 +329,52 @@ pub fn provider_display_name(provider: &str) -> &str {
     }
 }
 
+/// The configured adapter, or `None` when the operator has not chosen one.
+fn configured_command() -> Option<OsString> {
+    std::env::var_os(QUOTA_COMMAND_ENV).filter(|program| !program.is_empty())
+}
+
+fn probe_configured(program: Option<&OsStr>) -> Summary {
+    match program {
+        Some(program) => probe(program),
+        None => Summary {
+            status: "not_configured",
+            providers: Vec::new(),
+        },
+    }
+}
+
 fn probe(program: &OsStr) -> Summary {
-    probe_with_refresh(
-        program,
-        program == QUOTA_AXI && std::env::var_os("KEEL_TEST_HOME").is_none(),
-    )
+    probe_with_refresh(program, std::env::var_os("KEEL_TEST_HOME").is_none())
+}
+
+/// Build one adapter call. Drop its `<NAME>_MAX_AGE` override so an inherited
+/// cache setting cannot present old evidence as current.
+fn adapter_command(program: &OsStr) -> Command {
+    let mut command = Command::new(program);
+    if let Some(name) = Path::new(program).file_name().and_then(OsStr::to_str) {
+        let prefix: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        command.env_remove(format!("{prefix}_MAX_AGE"));
+    }
+    command
 }
 
 fn probe_with_refresh(program: &OsStr, allow_provider_refresh: bool) -> Summary {
-    let mut command = Command::new(program);
+    let mut command = adapter_command(program);
     command
         .args(["--json", "--no-credential-refresh"])
         // Keep cache writes disabled on the cold pass while leaving TMPDIR
         // and the operator's credential/configuration paths intact.
-        .env("XDG_CACHE_HOME", "/dev/null")
-        .env_remove("QUOTA_AXI_MAX_AGE");
+        .env("XDG_CACHE_HOME", "/dev/null");
     let output = crate::process::bounded_output_status(&mut command, TIMEOUT_SECONDS);
     let Some(mut result) = output.ok().and_then(probe_report) else {
         return Summary {
@@ -350,12 +386,13 @@ fn probe_with_refresh(program: &OsStr, allow_provider_refresh: bool) -> Summary 
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")));
     if result.providers.iter().any(needs_cache_retry)
-        && cache_root.is_some_and(|root| root.join(QUOTA_AXI).is_dir())
+        && Path::new(program)
+            .file_name()
+            .zip(cache_root)
+            .is_some_and(|(name, root)| root.join(name).is_dir())
     {
-        let mut retry = Command::new(program);
-        retry
-            .args(["--json", "--no-credential-refresh"])
-            .env_remove("QUOTA_AXI_MAX_AGE");
+        let mut retry = adapter_command(program);
+        retry.args(["--json", "--no-credential-refresh"]);
         if let Some(retry) = crate::process::bounded_output_status(&mut retry, TIMEOUT_SECONDS)
             .ok()
             .and_then(probe_report)
@@ -371,9 +408,8 @@ fn probe_with_refresh(program: &OsStr, allow_provider_refresh: bool) -> Summary 
             .iter()
             .any(|row| row.provider == "kiro" && row.status == "unavailable")
     {
-        let mut refresh = Command::new(program);
+        let mut refresh = adapter_command(program);
         refresh.args(["--provider", "kiro", "--json"]);
-        refresh.env_remove("QUOTA_AXI_MAX_AGE");
         if let Some(row) = crate::process::bounded_output_status(&mut refresh, KIRO_TIMEOUT_SECONDS)
             .ok()
             .and_then(probe_report)
@@ -393,9 +429,8 @@ fn probe_with_refresh(program: &OsStr, allow_provider_refresh: bool) -> Summary 
             .iter()
             .any(|row| row.provider == "agy" && row.windows.is_empty())
     {
-        let mut refresh = Command::new(program);
+        let mut refresh = adapter_command(program);
         refresh.args(["--provider", "agy", "--json"]);
-        refresh.env_remove("QUOTA_AXI_MAX_AGE");
         if let Some(row) = crate::process::bounded_output_status(&mut refresh, TIMEOUT_SECONDS)
             .ok()
             .and_then(probe_report)
@@ -785,7 +820,7 @@ pub fn discover_quota(fleet: Option<&Fleet>) -> Summary {
             .and_then(|fleet| fleet.quota.as_ref())
             .map_or_else(QuotaProbeMode::default, |quota| quota.probe_mode),
     };
-    discover_quota_with_mode(mode, || probe(OsStr::new(QUOTA_AXI)))
+    discover_quota_with_mode(mode, || probe_configured(configured_command().as_deref()))
 }
 
 #[cfg(test)]
@@ -972,9 +1007,26 @@ mod tests {
 
     #[test]
     fn missing_binary_is_unavailable() {
-        let result = probe(OsStr::new("/dev/null/quota-axi"));
+        let result = probe(OsStr::new("/dev/null/quota-adapter"));
         assert_eq!(result.status, "unavailable");
         assert!(result.providers.is_empty());
+    }
+
+    #[test]
+    fn unset_adapter_is_not_configured() {
+        let result = discover_quota_with_mode(QuotaProbeMode::CliOnly, || probe_configured(None));
+        assert_eq!(result.status, "not_configured");
+        assert!(result.providers.is_empty());
+    }
+
+    #[test]
+    fn adapter_calls_drop_the_adapter_cache_age_override() {
+        let command = adapter_command(OsStr::new("/opt/tools/usage-probe"));
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key == "USAGE_PROBE_MAX_AGE" && value.is_none())
+        );
     }
 
     #[test]
@@ -1034,7 +1086,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let tmp_log = dir.join("tmpdir.log");
-        let script = dir.join("quota-axi");
+        let script = dir.join("quota-adapter");
         let body = format!(
             "#!/bin/sh\nprintf '%s\\n' \"${{TMPDIR:-unset}}\" >> {}\nif [ \"${{TMPDIR:-}}\" = \"/dev/null\" ]; then exit 2; fi\ncase \"$*\" in\n  *\"--provider agy\"*)\n    printf '%s\\n' '{{\"providers\":[{{\"provider\":\"agy\",\"status\":\"ok\",\"windows\":[{{\"id\":\"gemini_5h\",\"percentRemaining\":82}},{{\"id\":\"gemini_weekly\",\"percentRemaining\":64}},{{\"id\":\"claude_gpt_5h\",\"percentRemaining\":91}},{{\"id\":\"claude_gpt_weekly\",\"percentRemaining\":55}}]}}]}}'\n    ;;\n  *)\n    printf '%s\\n' '{{\"providers\":[{{\"provider\":\"agy\",\"status\":\"ok\",\"windows\":[{{\"id\":\"model_placeholder_1\",\"percentRemaining\":100}}]}}]}}'\n    ;;\nesac\n",
             tmp_log.display()

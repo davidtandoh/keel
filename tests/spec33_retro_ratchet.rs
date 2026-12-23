@@ -368,6 +368,8 @@ fn pins_join_explicit_evidence_and_never_infer_skill_from_harness() {
     drop(server.stdin.take());
     assert!(server.wait().unwrap().success());
     assert_eq!(response.code, 200, "{}", response.body);
+    assert!(response.body["generated_utc"].is_string());
+    assert!(response.body["resolvable_trace_ids"].is_array());
     let ratchet = &response.body["ratchet"];
     assert_eq!(ratchet["total_findings"], 3);
     assert_eq!(ratchet["code_guard_count"], 2);

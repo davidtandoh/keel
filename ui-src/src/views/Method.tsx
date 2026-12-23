@@ -2,7 +2,21 @@
 import { useState, type ReactNode } from "react";
 import { plural, words } from "../format";
 import { harnessName, projectionLabels } from "../vocab";
-import { grouped, type Api } from "../console/model";
+import {
+  actionGateState,
+  advertisedActions,
+  useActionCatalog,
+} from "../console/actions";
+import {
+  grouped,
+  isMultiHostFleet,
+  isPartialTelemetryCoverage,
+  L0_BUDGET_BYTES,
+  L0_BUDGET_LINES,
+  pendingMcpProposals,
+  resolveSkillCoverageStatus,
+  type Api,
+} from "../console/model";
 import { useConsole, type Console } from "../console/store";
 import { BrandMark } from "../components/BrandMark";
 import { ChipGroup } from "../components/ChipGroup";
@@ -25,12 +39,16 @@ import {
   CommandDetails,
   DIGEST_ONLY_HINT,
   ExperimentsSheet,
+  formatPercent,
   ProposalsHousekeepSheet,
   RetroLedgerSheet,
+  retroLedgerTotals,
   tierLabel,
   traceResolvable,
 } from "./MethodEvidence";
 import { MethodHealth } from "./MethodHealth";
+import { MethodBenchmarks } from "../components/MethodBenchmarks";
+import { EffectivenessDiscoverySheet } from "./MethodEffectivenessDiscovery";
 import { Proposals, queueLabel } from "./Proposals";
 import { BloatRow, MethodMemory, openBloatGuidance } from "./MethodMemory";
 
@@ -72,7 +90,6 @@ const reviewAdvice: Record<string, string> = {
   unobserved:
     "Collect local history or retro receipts before assessing this skill.",
 };
-const AGENTS_BUDGET_BYTES = 12288;
 
 function Outline({ outline, label }: { outline?: Api; label: string }) {
   if (!outline) return null;
@@ -338,14 +355,7 @@ function SkillAttribution({ c, name }: { c: Console; name: string }) {
 function openSkill(c: Console, skill: Api, isPartial = false) {
   const list = (items: string[] = []) =>
     items.length ? items.join(", ") : "—";
-  const effectiveStatus =
-    typeof skill.coverage_status === "string" && skill.coverage_status
-      ? skill.coverage_status
-      : skill.health_status === "dormant" && skill.invocations_total === 0
-        ? isPartial
-          ? "not_seen_in_sample"
-          : "unused"
-        : skill.health_status;
+  const effectiveStatus = resolveSkillCoverageStatus(skill, isPartial);
   c.open("Skill", skill.name, (current) => (
     <>
       <Tags>
@@ -449,7 +459,15 @@ const DiagramEmpty = ({ children }: { children: ReactNode }) => (
   <p className="hint diagram-empty">{children}</p>
 );
 
-function Conveyor({ c, method }: { c: Console; method: Api }) {
+function Conveyor({
+  c,
+  method,
+  multiHost,
+}: {
+  c: Console;
+  method: Api;
+  multiHost: boolean;
+}) {
   const [filter, setFilter] = useState("all");
   const hooks: Api[] = method.hooks ?? [];
   const stages = STAGES.map((name) => {
@@ -482,6 +500,11 @@ function Conveyor({ c, method }: { c: Console; method: Api }) {
             text="Lifecycle hooks per stage. Guards block on exit 2; advisors annotate only."
           />
         </span>
+        {multiHost && (
+          <Pill quiet title="Reads hooks configured on the Studio host only">
+            Local host
+          </Pill>
+        )}
         <div className="chips" role="group" aria-label="Filter hooks">
           {hooks.length > 0 &&
             [
@@ -551,10 +574,12 @@ function Skills({
   c,
   method,
   pakConfigured,
+  multiHost,
 }: {
   c: Console;
   method: Api;
   pakConfigured: boolean;
+  multiHost: boolean;
 }) {
   const [query, setQuery] = useState("");
   const [scopeFilter, setScopeFilter] = useState("all");
@@ -564,18 +589,11 @@ function Skills({
   >({});
   const needle = query.trim().toLowerCase();
   const coverage = method.telemetry_coverage;
-  const isPartial = Boolean(coverage?.is_partial);
-  const all: Api[] = (method.skills ?? []).map((skill: Api) => {
-    const resolved =
-      typeof skill.coverage_status === "string" && skill.coverage_status
-        ? skill.coverage_status
-        : skill.health_status === "dormant" && skill.invocations_total === 0
-          ? isPartial
-            ? "not_seen_in_sample"
-            : "unused"
-          : skill.health_status;
-    return { ...skill, coverage_status: resolved };
-  });
+  const isPartial = isPartialTelemetryCoverage(coverage);
+  const all: Api[] = (method.skills ?? []).map((skill: Api) => ({
+    ...skill,
+    coverage_status: resolveSkillCoverageStatus(skill, isPartial),
+  }));
   const scopes = [
     ...new Set(
       all
@@ -620,11 +638,18 @@ function Skills({
   const hasUnobserved = visible.some((s) => s.coverage_status === "unobserved");
   const activeShelves = SHELVES.filter(([label]) => {
     if (label === "Not seen in sample") return isPartial || hasNotSeen;
-    if (label === "Unused") return !isPartial || hasUnused;
+    if (label === "Unused") return !isPartial && (hasUnused || !hasNotSeen);
     if (label === "Unobserved")
-      return hasUnobserved || (!isPartial && !hasNotSeen);
+      return isPartial || hasUnobserved || (!isPartial && !hasNotSeen);
     return true;
   });
+  const sampledPill =
+    multiHost &&
+    typeof coverage?.hosts_sampled === "number" &&
+    typeof coverage?.hosts_total === "number" &&
+    !String(coverage?.summary ?? "").includes("hosts sampled")
+      ? `${coverage.hosts_sampled}/${coverage.hosts_total} hosts sampled`
+      : null;
   return (
     <article className="sheet sheet-wide" aria-labelledby="skills-title">
       <header className="sheet-head">
@@ -636,8 +661,19 @@ function Skills({
             text="Tiles shade by 30-day invocations across active, review-needed, dormant, and unobserved shelves."
           />
         </span>
-        {coverage?.summary && (
-          <Pill tone={isPartial ? "warn" : "good"}>{coverage.summary}</Pill>
+        {sampledPill && (
+          <Pill quiet tone={isPartial ? "warn" : "good"}>
+            {sampledPill}
+          </Pill>
+        )}
+        {coverage?.summary ? (
+          <Pill quiet tone={isPartial ? "warn" : "good"}>
+            {coverage.summary}
+          </Pill>
+        ) : (
+          <Pill quiet tone="warn">
+            Coverage unknown · partial sample
+          </Pill>
         )}
         <label className="sr-only" htmlFor="method-search">
           Search skills
@@ -649,7 +685,7 @@ function Skills({
           value={query}
           onChange={(event) => setQuery(event.target.value)}
         />
-        <span className="hint mono" role="status">
+        <span className="hint" role="status">
           {needle
             ? `${matches} of ${plural(visible.length, "skill")} match`
             : plural(visible.length, "skill")}
@@ -741,7 +777,7 @@ function Skills({
               <section key={label} className={`shelf ${tone}`}>
                 <h3>
                   {label}
-                  <span className="mono">{rows.length}</span>
+                  <span>{rows.length}</span>
                 </h3>
                 <div className="shelf-tiles">
                   {shownRows.map((skill) => {
@@ -828,18 +864,21 @@ function MateCard({ c, mate, mates }: { c: Console; mate: Api; mates: Api }) {
     (a, b) => Number(b.severity === "urgent") - Number(a.severity === "urgent"),
   );
   const sessions: Api[] = mate.bloated_sessions ?? [];
+  const probed = mate.reachable !== false && mate.checkout_present !== false;
   return (
     <article className="sheet">
       <header className="sheet-head">
         <h2>
-          <BrandMark id="firstmate" className="inline-icon" />
+          <BrandMark id="coordinator" className="inline-icon" />
           {mate.host}
         </h2>
-        <Pill>{mate.role}</Pill>
-        <Pill>
-          {mate.active_process
-            ? `Active${mate.active_model ? ` · ${mate.active_model}` : ""}`
-            : "Idle"}
+        <Pill quiet>{mate.role}</Pill>
+        <Pill tone={mate.reachable === false ? "warn" : ""}>
+          {mate.reachable === false
+            ? "Unreachable"
+            : mate.active_process
+              ? `Active${mate.active_model ? ` · ${mate.active_model}` : ""}`
+              : "Idle"}
         </Pill>
       </header>
       <div className="mate-body">
@@ -865,7 +904,7 @@ function MateCard({ c, mate, mates }: { c: Console; mate: Api; mates: Api }) {
               source="mates"
               command={
                 recs.find((rec) => rec.kind === "floor_bypassed")
-                  ?.command_hint ?? "quota-axi --allow-keychain-prompt"
+                  ?.command_hint ?? "keel accounts --json"
               }
             />
           </Banner>
@@ -878,53 +917,68 @@ function MateCard({ c, mate, mates }: { c: Console; mate: Api; mates: Api }) {
             </Tags>
           )
         )}
-        <div className="subhead-row">
-          <GaugeRow
-            label="AGENTS.md"
-            value={`${Math.round(mate.agents_md_bytes / 1024)} KiB / 12 KiB · ${mate.agents_md_lines} ln`}
-            gauge={{
-              ratio: mate.agents_md_bytes / (AGENTS_BUDGET_BYTES * 2),
-              tone: mate.oversized_agents_md ? "bad" : "",
-              mark: 0.5,
-            }}
-          />
-          <InfoTip
-            label="AGENTS.md budget"
-            text="Target ≤ 12 KiB and ≤ 150 lines; loaded on every coordinator turn."
-          />
-        </div>
-        {mate.oversized_agents_md && (
-          <span className="hint bad">Over 12 KiB or 150 line budget.</span>
+        {probed && (
+          <>
+            <div className="subhead-row">
+              <GaugeRow
+                label="AGENTS.md"
+                value={`${Math.round(mate.agents_md_bytes / 1024)} KiB / 12 KiB · ${mate.agents_md_lines} / ${L0_BUDGET_LINES} ln`}
+                gauge={{
+                  ratio: mate.agents_md_bytes / (L0_BUDGET_BYTES * 2),
+                  tone: mate.oversized_agents_md ? "bad" : "",
+                  mark: 0.5,
+                }}
+              />
+              <InfoTip
+                label="AGENTS.md budget"
+                text={`Target ≤ 12 KiB and ≤ ${L0_BUDGET_LINES} lines; loaded on every coordinator turn.`}
+              />
+            </div>
+            {mate.oversized_agents_md && (
+              <span className="hint bad">
+                Over 12 KiB or {L0_BUDGET_LINES} line budget.
+              </span>
+            )}
+          </>
         )}
         <div className="subhead-row">
-          <h3>Bloated sessions · {sessions.length}</h3>
+          <h3>
+            Bloated sessions ·{" "}
+            {mate.reachable === false ? "Not probed" : sessions.length}
+          </h3>
           <InfoTip
             label="Session bloat thresholds"
             text="Amber from 1 MiB, red from 2 MiB."
           />
         </div>
-        {sessions.slice(0, 5).map((session, index) => (
-          <BloatRow
-            key={index}
-            session={session}
-            host={mate.host}
-            onGuidance={() => openBloatGuidance(c, session, mate.host)}
-          />
-        ))}
-        {sessions.length > 5 && (
-          <details>
-            <summary>{sessions.length - 5} more</summary>
-            {sessions.slice(5).map((session, index) => (
+        {mate.reachable === false ? (
+          <span className="hint">Not probed — host unreachable</span>
+        ) : (
+          <>
+            {sessions.slice(0, 5).map((session, index) => (
               <BloatRow
                 key={index}
                 session={session}
+                host={mate.host}
                 onGuidance={() => openBloatGuidance(c, session, mate.host)}
               />
             ))}
-          </details>
-        )}
-        {!sessions.length && (
-          <span className="hint">No session over 1 MiB.</span>
+            {sessions.length > 5 && (
+              <details>
+                <summary>{sessions.length - 5} more</summary>
+                {sessions.slice(5).map((session, index) => (
+                  <BloatRow
+                    key={index}
+                    session={session}
+                    onGuidance={() => openBloatGuidance(c, session, mate.host)}
+                  />
+                ))}
+              </details>
+            )}
+            {!sessions.length && (
+              <span className="hint">No session over 1 MiB.</span>
+            )}
+          </>
         )}
         <h3>Recommendations · {recs.length}</h3>
         {recs.map((rec, index) => {
@@ -1003,8 +1057,8 @@ function NoCoordinator({ c }: { c: Console }) {
       <details>
         <summary>Show details</summary>
         <p>
-          Pick the machine that will run it, then add <code>firstmate</code>{" "}
-          (lead) or <code>second-mate</code> (helper) to that machine's{" "}
+          Pick the machine that will run it, then add <code>coordinator</code>{" "}
+          (lead) or <code>coordinator-helper</code> (helper) to that machine's{" "}
           <code>capabilities</code> in <code>fleet.yaml</code>.
         </p>
       </details>
@@ -1019,6 +1073,45 @@ export function MethodView() {
   const hosts: Api[] = mates?.hosts ?? [];
   const recommendations: Api[] = mates?.recommendations ?? [];
   const urgent = recommendations.filter((r) => r.severity === "urgent").length;
+  const unreachableMates = hosts.filter((m) => m.reachable === false).length;
+  const reachableMates = hosts.length - unreachableMates;
+  const multiHost = isMultiHostFleet(c.e.shell);
+  const isDemo = c.e.shell?.meta?.demo === true;
+  const interactive = c.e.session?.interactive !== false;
+  const fetchedCatalog = useActionCatalog(c.view === "method");
+  const preloadedCatalog = advertisedActions(c.e.actions);
+  const actionCatalog = preloadedCatalog ?? fetchedCatalog;
+  const canaryGate = actionGateState(
+    interactive,
+    actionCatalog,
+    "tracing.canary",
+  );
+  const pinsGate = actionGateState(
+    interactive,
+    actionCatalog,
+    "component.check_pins",
+  );
+  const methodState = c.e.resourceState?.method;
+  const matesState = c.e.resourceState?.mates;
+  const retroState = c.e.resourceState?.retro;
+  const sloState = c.e.resourceState?.slo;
+  const coverage = method?.telemetry_coverage;
+  const isPartial = isPartialTelemetryCoverage(coverage);
+  const retroTotals = c.e.retro ? retroLedgerTotals(c.e.retro) : null;
+  const mcpError =
+    typeof c.e.methodEvidence?.mcp_proposals_error === "string" &&
+    c.e.methodEvidence.mcp_proposals_error.trim()
+      ? c.e.methodEvidence.mcp_proposals_error.trim()
+      : null;
+  const pendingProposalsCount =
+    pendingMcpProposals(c.e.methodEvidence).length +
+    (Array.isArray(c.e.methodEvidence?.proposals)
+      ? c.e.methodEvidence.proposals.filter((p: Api) => p.status === "pending")
+          .length
+      : 0) +
+    (Array.isArray(c.e.housekeep?.tier2_proposals)
+      ? c.e.housekeep.tier2_proposals.length
+      : 0);
   const pakConfigured = Boolean(
     method?.pak_configured === true ||
     (method &&
@@ -1031,6 +1124,40 @@ export function MethodView() {
   const tracingConfigured =
     Boolean(c.e.shell?.topology?.tracing) &&
     c.e.tracing?.status !== "unconfigured";
+  const coverageSummaryText = isDemo
+    ? "Demo · Simulated"
+    : coverage &&
+        typeof coverage.hosts_sampled === "number" &&
+        typeof coverage.hosts_total === "number"
+      ? `${coverage.hosts_sampled}/${coverage.hosts_total} hosts sampled${isPartial ? " (partial)" : ""}`
+      : method
+        ? "Coverage unknown"
+        : methodState?.status === "error"
+          ? "Metadata error"
+          : "Loading…";
+  const retroTriageText = c.e.retro
+    ? `${plural(retroTotals?.total ?? 0, "finding")} · ${formatPercent(retroTotals?.codeGuardPct)} code guard`
+    : retroState?.status === "error"
+      ? "Unavailable"
+      : retroState?.status === "loading"
+        ? "Loading…"
+        : "Not configured";
+  const proposalsTriageText = mcpError
+    ? "MCP queue error"
+    : plural(pendingProposalsCount, "pending proposal");
+  const coordinatorTriageText = !mates
+    ? matesState?.status === "error"
+      ? "Probe failed"
+      : matesState?.status === "loading"
+        ? "Probing…"
+        : "None"
+    : urgent > 0
+      ? `${urgent} urgent`
+      : unreachableMates > 0
+        ? `${unreachableMates} unreachable`
+        : hosts.length
+          ? `${reachableMates}/${hosts.length} reachable`
+          : "None";
   return (
     <section
       id="method"
@@ -1061,11 +1188,20 @@ export function MethodView() {
             aria-pressed={c.pane === "mates"}
             onClick={() => c.showPane("mates")}
           >
-            <BrandMark id="firstmate" size={14} />
+            <BrandMark id="coordinator" size={14} />
             Coordinator
+            {urgent > 0 && <Pill tone="bad">{urgent}</Pill>}
+          </button>
+          <button
+            type="button"
+            aria-pressed={c.pane === "benchmarks"}
+            onClick={() => c.showPane("benchmarks")}
+          >
+            <DomainIcon name="experiment" />
+            Benchmarks
           </button>
         </ChipGroup>
-        <MethodHealth slo={c.e.slo} />
+        <MethodHealth slo={c.e.slo} state={sloState} multiHost={multiHost} />
         <button
           type="button"
           className="chip"
@@ -1082,8 +1218,19 @@ export function MethodView() {
             : plural(method?.impact?.trials?.length ?? 0, "trial")}
         </button>
         <div className="chips" role="group" aria-label="Guarded actions">
+          {pakConfigured && c.openSetupHub && (
+            <button type="button" onClick={() => c.openSetupHub?.("method")}>
+              <DomainIcon name="l0" />
+              Edit Method Pack
+            </button>
+          )}
           {tracingConfigured ? (
-            <button type="button" onClick={() => c.plan("tracing.canary")}>
+            <button
+              type="button"
+              disabled={!canaryGate.allowed}
+              title={canaryGate.reason}
+              onClick={() => c.plan("tracing.canary")}
+            >
               <DomainIcon name="trace" />
               Send test trace
             </button>
@@ -1094,22 +1241,90 @@ export function MethodView() {
               </button>
             )
           )}
-          <button type="button" onClick={() => c.plan("component.check_pins")}>
+          <button
+            type="button"
+            disabled={!pinsGate.allowed}
+            title={pinsGate.reason}
+            onClick={() => c.plan("component.check_pins")}
+          >
             <DomainIcon name="check" />
             Verify Component Pins
           </button>
         </div>
+      </div>
+      <div className="method-triage" aria-label="Method summary">
+        <div className="triage-item">
+          <span className="eyebrow">Coverage</span>
+          <Pill quiet tone={isPartial && !isDemo ? "warn" : ""}>
+            {coverageSummaryText}
+          </Pill>
+          {multiHost && (
+            <Pill
+              quiet
+              title="Local-only Method sheets carry a Local host scope pill"
+            >
+              Mixed scope
+            </Pill>
+          )}
+        </div>
+        <div className="triage-item">
+          <span className="eyebrow">Retro</span>
+          <Pill quiet tone={retroState?.status === "error" ? "warn" : ""}>
+            {retroTriageText}
+          </Pill>
+        </div>
+        <div className="triage-item">
+          <span className="eyebrow">Proposals</span>
+          <Pill
+            quiet
+            tone={mcpError || pendingProposalsCount > 0 ? "warn" : ""}
+          >
+            {proposalsTriageText}
+          </Pill>
+        </div>
+        <button
+          type="button"
+          className="triage-item triage-link"
+          onClick={() => c.showPane("mates")}
+        >
+          <span className="eyebrow">Coordinator</span>
+          <Pill
+            quiet
+            tone={
+              urgent > 0
+                ? "bad"
+                : unreachableMates > 0 || matesState?.status === "error"
+                  ? "warn"
+                  : ""
+            }
+          >
+            {coordinatorTriageText}
+          </Pill>
+        </button>
       </div>
       <div className="method-grid" hidden={c.pane !== "skills"}>
         <RetroLedgerSheet
           retro={c.e.retro ?? null}
           onPlan={c.plan}
           onInspect={(id) => inspectTrace(c, id)}
+          state={retroState}
+          multiHost={multiHost}
+          actionCatalog={actionCatalog}
         />
-        <ExperimentsSheet evidence={c.e.methodEvidence} />
+        <ExperimentsSheet
+          evidence={c.e.methodEvidence}
+          actionCatalog={actionCatalog}
+          multiHost={multiHost}
+        />
         <ProposalsHousekeepSheet
           evidence={c.e.methodEvidence}
           housekeep={c.e.housekeep}
+          actionCatalog={actionCatalog}
+          multiHost={multiHost}
+        />
+        <EffectivenessDiscoverySheet
+          evidence={c.e.methodEvidence}
+          multiHost={multiHost}
         />
         <article className="sheet" aria-labelledby="fan-title">
           <header className="sheet-head">
@@ -1121,10 +1336,22 @@ export function MethodView() {
                 text="Tracks how shared core.md instructions project to each harness file and highlights drift."
               />
             </span>
-            <span className="hint mono" role="status">
+            {multiHost && (
+              <Pill
+                quiet
+                title="Reads local rule projections and rules on the Studio host only"
+              >
+                Local host
+              </Pill>
+            )}
+            <span className="hint" role="status">
               {method
                 ? `${method.cached ? "Cached" : "Updated"} · ${(method.telemetry_sources ?? []).length ? "sampled local history" : "no local history"}`
-                : "Loading method metadata…"}
+                : methodState?.status === "error"
+                  ? "Method metadata failed to load"
+                  : methodState?.status === "unconfigured"
+                    ? "Method kit not configured"
+                    : "Loading method metadata…"}
             </span>
           </header>
           {method && !method.instructions?.length ? (
@@ -1163,23 +1390,65 @@ export function MethodView() {
               </button>
             )}
             {method?.invariants && (
-              <Pill>invariants.json · {method.invariants.lines} ln</Pill>
+              <Pill quiet>invariants.json · {method.invariants.lines} ln</Pill>
             )}
           </div>
         </article>
         {method ? (
           <>
-            <Conveyor c={c} method={method} />
-            <Skills c={c} method={method} pakConfigured={pakConfigured} />
+            <Conveyor c={c} method={method} multiHost={multiHost} />
+            <Skills
+              c={c}
+              method={method}
+              pakConfigured={pakConfigured}
+              multiHost={multiHost}
+            />
           </>
+        ) : methodState?.status === "error" ? (
+          <Banner tone="warn" title="Method metadata failed to load">
+            {methodState.error ||
+              "Could not load /api/method from the Studio host."}
+          </Banner>
+        ) : methodState?.status === "loading" ? (
+          <p className="empty" role="status">
+            Loading method metadata…
+          </p>
         ) : (
-          <p className="empty">Method metadata unavailable.</p>
+          <p className="empty">Method kit not configured.</p>
         )}
       </div>
-      <MethodMemory c={c} />
+      <MethodMemory c={c} actionCatalog={actionCatalog} />
+      <div className="method-benchmarks" hidden={c.pane !== "benchmarks"}>
+        <MethodBenchmarks
+          data={c.e.benchmarks}
+          interactive={interactive}
+          actionCatalog={actionCatalog}
+          multiHost={multiHost}
+          onPlan={(actionId, params) => c.plan(actionId, params)}
+          onRefresh={() => c.refresh()}
+        />
+      </div>
       <div className="mates" hidden={c.pane !== "mates"}>
+        {multiHost && hosts.length > 0 && (
+          <div className="mates-scope">
+            <Pill quiet tone={unreachableMates > 0 ? "warn" : "good"}>
+              {reachableMates}/{hosts.length} hosts sampled
+            </Pill>
+          </div>
+        )}
         {!mates ? (
-          <p className="empty">Coordinator probe unavailable.</p>
+          matesState?.status === "error" ? (
+            <Banner tone="warn" title="Coordinator probe failed">
+              {matesState.error ||
+                "Could not load /api/coordinators from the Studio host."}
+            </Banner>
+          ) : matesState?.status === "loading" ? (
+            <p className="empty" role="status">
+              Probing coordinators…
+            </p>
+          ) : (
+            <p className="empty">Coordinator probe not configured.</p>
+          )
         ) : hosts.length ? (
           hosts.map((mate) => (
             <MateCard key={mate.host} c={c} mate={mate} mates={mates} />

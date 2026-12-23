@@ -25,4 +25,4 @@ This status covers the Keel tree. Verify the product site separately.
 ## Verification
 
 - Both new GIFs exist under `keel/docs/assets/`, decode cleanly via `ffprobe`, and are `<= 2621440` bytes each.
-- `python3 -B keel/tests/test_standalone_links.py`, `cargo test --locked public_tree`, and `personal_site` build/checks pass.
+- `python3 -B keel/tests/test_standalone_links.py`, `cargo test --locked public_tree`, and product site build/checks pass.

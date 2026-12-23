@@ -22,9 +22,10 @@ const stage = (passed: boolean, extra: Json = {}) => ({
   instruction_lines: passed ? 64 : 182,
   under_100_lines: passed,
   duplicate_headings: false,
-  has_path_rules: passed,
-  has_gate_script: passed,
-  has_conformance_tests: passed,
+  has_docs: passed,
+  has_build: passed,
+  has_tests: passed,
+  has_gitignore: passed,
   has_lockfile: true,
   broken_doc_links: 0,
   ...extra,
@@ -70,17 +71,9 @@ export const PROJECTS = [
     proposals: [
       {
         priority: 1,
-        kind: "context_hub",
-        title: "Link to a context hub",
-        detail: "Add a 'Context hub: <hub>' pointer in AGENTS.md or CLAUDE.md",
-        suggested_skill: "context-hub",
-      },
-      {
-        priority: 2,
         kind: "stage_0",
-        title: "Complete Stage 0 foundations",
-        detail: "Review instructions, gate, conformance tests, and lockfile",
-        suggested_skill: "new-project",
+        title: "Add repository basics",
+        detail: "Add tests, a .gitignore",
       },
     ],
   }),
@@ -92,7 +85,7 @@ export const PROJECTS = [
       worktree_count: 1,
       stack: ["TypeScript"],
     },
-    stage_0: stage(true, { has_conformance_tests: false }),
+    stage_0: stage(true, { has_tests: false }),
   }),
   project("agent-runtime"),
   project("docs-site", {
@@ -172,6 +165,24 @@ const remediation = (host: string, id: string, action: string) => ({
   command_hint: "codex login",
   action_params: { host, profile_id: id, provider: id.split("-")[0] },
 });
+
+/** Timers on both platforms, for audits that must cover the schedule timeline. */
+export const schedules: Json[] = [
+  {
+    id: "nightly-housekeep",
+    kind: "housekeep",
+    cron: "0 3 * * *",
+    dry_run: true,
+    platforms_by_host: { studio: "launchd" },
+  },
+  {
+    id: "hourly-sync",
+    kind: "fleet_sync",
+    cron: "0 * * * *",
+    dry_run: false,
+    platforms_by_host: { builder: "systemd" },
+  },
+];
 
 export const evidence: Record<string, Json> = {
   shell: {
@@ -259,7 +270,7 @@ export const evidence: Record<string, Json> = {
         auth_state: "unavailable",
         remaining_percent: null,
         trace_aligned: false,
-        recovery_command: "quota-axi --provider codex --json",
+        recovery_command: "keel accounts --json",
       }),
     ],
   },

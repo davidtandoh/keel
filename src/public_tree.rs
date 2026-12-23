@@ -1,149 +1,146 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-// The public release coordinates share a name with a private account.
-// Only the exact install and launch lines in README.md and SKILL.md are public.
-fn bytes_for_scan(path: &Path, bytes: &[u8]) -> Vec<u8> {
-    let mut content = bytes.to_vec();
-    let owner = concat!("david", "tandoh");
-    let readme_exact: &[String] = &[
-        format!("brew install {owner}/tap/keel && keel ui --demo"),
-        format!("[launch]: https://{owner}.com/keel"),
-        format!("[film]: https://{owner}.com/videos/keel-launch.mp4"),
-        format!(
-            "Read https://raw.githubusercontent.com/{owner}/keel/main/SKILL.md and install Keel"
-        ),
-        format!(
-            "curl -fsSL https://raw.githubusercontent.com/{owner}/keel/main/packaging/install.sh | sh -s -- --repo {owner}/keel --version v0.1.1"
-        ),
-    ];
-    let skill_exact: &[String] = &[
-        format!("brew install {owner}/tap/keel"),
-        format!(
-            "curl -fsSL https://raw.githubusercontent.com/{owner}/keel/main/packaging/install.sh | sh -s -- --repo {owner}/keel --version v0.1.1"
-        ),
-    ];
-    let allowed = if path == Path::new("README.md") {
-        Some(readme_exact)
-    } else if path == Path::new("SKILL.md") {
-        Some(skill_exact)
-    } else {
-        None
-    };
-    if let Some(allowed_lines) = allowed {
-        for line in content.split_mut(|byte| *byte == b'\n') {
-            if allowed_lines.iter().any(|exact| line == exact.as_bytes()) {
-                line.fill(b' ');
-            }
-        }
+#[path = "../tests/support/public_leaks.rs"]
+mod leaks;
+
+use leaks::{denylist_text, load_denylist, private_denylist, tree_leaks};
+
+/// A temporary tree that is removed even when an assertion fails.
+struct Tree(PathBuf);
+
+impl Tree {
+    fn new(name: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("keel-public-tree-{name}-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        Self(root)
     }
-    content.make_ascii_lowercase();
-    content
+
+    fn write(&self, path: &str, text: &str) -> PathBuf {
+        let path = self.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        path
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// Assemble the shapes at run time because this file is part of the scanned tree.
+fn home_path(user: &str) -> String {
+    ["", "home", user, "work"].join("/")
 }
 
 #[test]
 fn release_coordinates_do_not_exempt_other_identifiers() {
-    let readme = Path::new("README.md");
-    let skill = Path::new("SKILL.md");
-    let owner = concat!("david", "tandoh");
-    let readme_input = format!(
+    let owner = "acme-labs";
+    let readme = format!(
         "brew install {owner}/tap/keel && keel ui --demo\n\
          [launch]: https://{owner}.com/keel\n\
          [film]: https://{owner}.com/videos/keel-launch.mp4\n\
-         Read https://raw.githubusercontent.com/{owner}/keel/main/SKILL.md and install Keel\n"
+         Read https://raw.githubusercontent.com/{owner}/keel/main/SKILL.md and install Keel\n\
+         curl -fsSL https://raw.githubusercontent.com/{owner}/keel/main/packaging/install.sh | sh -s -- --repo {owner}/keel --version v1.2.3\n"
     );
-    assert!(
-        bytes_for_scan(readme, readme_input.as_bytes())
-            .trim_ascii()
-            .is_empty()
-    );
-    let skill_input = format!("brew install {owner}/tap/keel\n");
-    assert!(
-        bytes_for_scan(skill, skill_input.as_bytes())
-            .trim_ascii()
-            .is_empty()
-    );
-    assert_eq!(
-        bytes_for_scan(Path::new("docs/README.md"), readme_input.as_bytes()),
-        readme_input.to_ascii_lowercase().as_bytes()
-    );
-    assert_eq!(
-        bytes_for_scan(Path::new("docs/SKILL.md"), skill_input.as_bytes()),
-        skill_input.to_ascii_lowercase().as_bytes()
-    );
-    let extra_suffix = format!("brew install {owner}/tap/keel --HEAD\n/Users/{owner}/work");
-    let mixed = format!("{readme_input}{extra_suffix}");
-    assert!(
-        bytes_for_scan(readme, mixed.as_bytes())
-            .ends_with(extra_suffix.to_ascii_lowercase().as_bytes())
-    );
+    let skill = format!("brew install {owner}/tap/keel\n");
+    let text = |path: &str, input: &str| {
+        String::from_utf8(denylist_text(Path::new(path), input.as_bytes())).unwrap()
+    };
+    assert_eq!(text("README.md", &readme).trim(), "");
+    assert_eq!(text("SKILL.md", &skill).trim(), "");
+    assert_eq!(text("docs/README.md", &readme), readme.to_lowercase());
+    assert_eq!(text("docs/SKILL.md", &skill), skill.to_lowercase());
+
+    // A suffix, a second owner or a mixed-owner line keeps the whole line in the scan.
+    for extra in [
+        format!("brew install {owner}/tap/keel && keel ui --demo --host {owner}-box"),
+        "[launch]: https://other-owner.com/keel".to_owned(),
+        format!(
+            "curl -fsSL https://raw.githubusercontent.com/{owner}/keel/main/packaging/install.sh | sh -s -- --repo other-owner/keel --version v1.2.3"
+        ),
+        format!("Contact {owner}"),
+    ] {
+        let scanned = text("README.md", &format!("{readme}{extra}"));
+        assert_eq!(scanned.trim(), extra.to_lowercase());
+    }
 }
 
 #[test]
 fn test_no_personal_identifiers_in_keel_tree() {
-    check_tree(Path::new(env!("CARGO_MANIFEST_DIR")));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let leaks = tree_leaks(root, "", &private_denylist(root).unwrap());
+    assert!(leaks.is_empty(), "{leaks:#?}");
 }
 
 #[test]
 fn standalone_checkout_skips_git_metadata() {
-    let root = std::env::temp_dir().join(format!("keel-public-tree-{}", std::process::id()));
-    fs::create_dir(&root).unwrap();
-    fs::create_dir(root.join(".git")).unwrap();
-    fs::write(root.join(".git/config"), concat!("david", "tandoh")).unwrap();
-    check_tree(&root);
-    fs::remove_dir_all(root).unwrap();
+    let tree = Tree::new("git");
+    tree.write(".git/config", &home_path("someone"));
+    assert_eq!(tree_leaks(&tree.0, "", &[]), Vec::<String>::new());
 }
 
-fn check_tree(root: &Path) {
-    // Split the search terms so this check is part of the scanned source.
-    let forbidden = [
-        concat!("david", "tandoh"),
-        concat!("agent-", "station"),
-        concat!("david-", "k8-", "plus"),
-        concat!("tail", "595c55"),
-        concat!("guide", "x"),
-        concat!("claude-", "gx"),
-        concat!("big", "spark"),
-    ];
-    fn check(bytes: &[u8], path: &Path, forbidden: &[&str]) {
-        let folded = bytes_for_scan(path, bytes);
-        for (index, term) in forbidden.iter().enumerate() {
-            assert!(
-                !folded
-                    .windows(term.len())
-                    .any(|window| window == term.as_bytes()),
-                "private identifier {} in {}",
-                index + 1,
-                path.display()
-            );
-        }
+#[test]
+fn structural_leaks_are_found_without_a_denylist() {
+    let tree = Tree::new("structural");
+    let octets = |parts: [&str; 4]| parts.join(".");
+    let key = |label: &str| format!("-----BEGIN {label}{} KEY-----", "PRIVATE");
+    for (index, (rule, text)) in [
+        ("personal home path", home_path("someone")),
+        (
+            "personal home path",
+            home_path("someone").replace("home", "Users"),
+        ),
+        (
+            "private tailnet name",
+            ["Box.Real-Net", "ts", "net"].join("."),
+        ),
+        ("private tailnet id", ["tail", "0a1b2c"].concat()),
+        ("private IP address", octets(["10", "9", "8", "7"])),
+        ("private IP address", octets(["172", "20", "8", "7"])),
+        ("private IP address", octets(["192", "168", "8", "7"])),
+        ("private IP address", octets(["100", "99", "8", "7"])),
+        ("private key header", key("")),
+        ("private key header", key("OPENSSH ")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("leak-{index}.txt");
+        let file = tree.write(&name, &format!("first line\nvalue={text}\n"));
+        assert_eq!(
+            tree_leaks(&tree.0, "", &[]),
+            [format!("{rule} in {name}:2")]
+        );
+        fs::remove_file(file).unwrap();
     }
-    fn walk(root: &Path, path: &Path, forbidden: &[&str]) {
-        for entry in fs::read_dir(root.join(path)).unwrap() {
-            let entry = entry.unwrap();
-            let relative = path.join(entry.file_name());
-            // Cargo embeds compiler paths in ignored build output, and standalone checkouts
-            // keep remote metadata under .git.
-            if relative == Path::new("target") || relative == Path::new(".git") {
-                continue;
-            }
-            check(
-                relative.as_os_str().as_encoded_bytes(),
-                &relative,
-                forbidden,
-            );
-            let kind = entry.file_type().unwrap();
-            assert!(
-                !kind.is_symlink(),
-                "unexpected symlink: {}",
-                relative.display()
-            );
-            if kind.is_dir() {
-                walk(root, &relative, forbidden);
-            } else if kind.is_file() {
-                check(&fs::read(entry.path()).unwrap(), &relative, forbidden);
-            }
-        }
-    }
-    walk(root, Path::new(""), &forbidden);
+    tree.write(
+        "clean.txt",
+        "/home/example/work /Users/<name>/x $HOME/x box.example.ts.net *.ts.net 8.8.8.8 100.200.1.1 tailed",
+    );
+    assert_eq!(tree_leaks(&tree.0, "", &[]), Vec::<String>::new());
+}
+
+#[test]
+fn private_denylist_stays_outside_the_tree_and_ignores_case() {
+    let tree = Tree::new("denylist");
+    let outside = Tree::new("denylist-terms");
+    tree.write("docs/guide.md", "Run it on the ACME-Box.\n");
+    let list = outside.write("terms.txt", "# hosts\n\nunused-term\n  Acme-box \n");
+    let terms = load_denylist(&tree.0, &list).unwrap();
+    assert_eq!(terms, ["unused-term", "acme-box"]);
+    assert_eq!(
+        tree_leaks(&tree.0, "", &terms),
+        ["private denylist term 2 in docs/guide.md"]
+    );
+
+    let inside = tree.write("terms.txt", "acme-box\n");
+    let error = load_denylist(&tree.0, &inside).unwrap_err();
+    assert!(error.contains("outside the Keel tree"), "{error}");
+    assert!(load_denylist(&tree.0, &outside.0.join("missing")).is_err());
+    let empty = outside.write("empty.txt", "# only a comment\n");
+    assert!(load_denylist(&tree.0, &empty).is_err());
 }

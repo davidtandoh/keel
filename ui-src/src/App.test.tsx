@@ -298,7 +298,7 @@ it("respects an explicit Day-0 choice and marks the suggestion", async () => {
   expect(toggle.title).toContain("2 hosts declared");
   expect(railViews()).toEqual(["Overview", "Workers", "Tracing", "Machines"]);
   await settle();
-  expect(requested).not.toContain("/api/network");
+  expect(requested).toContain("/api/network");
 });
 
 // Decisions is off the Day-0 rail until something waits on the operator,
@@ -310,13 +310,28 @@ function openDecisions() {
   });
 }
 
-const workerDrawer = () =>
-  within(screen.getByRole("complementary", { name: "Job 41" }));
-async function takeControl(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(await screen.findByRole("button", { name: /Job 41/ }));
+/**
+ * Pin a worker to the dock: a row opens the detail pane, its Pin toggle keeps
+ * the worker in the dock, and closing the detail shows the dock again.
+ */
+async function pinRow(user: ReturnType<typeof userEvent.setup>, name: RegExp) {
   await user.click(
-    workerDrawer().getByRole("button", { name: "Take control" }),
+    within(await screen.findByRole("row", { name })).getByRole("gridcell"),
   );
+  const detail = within(screen.getByRole("region", { name: "Worker detail" }));
+  const pin = detail.getByRole("button", { name: /^Pin/ });
+  if (pin.getAttribute("aria-pressed") !== "true") await user.click(pin);
+  await user.click(detail.getByRole("button", { name: "Close worker detail" }));
+}
+
+async function takeControl(user: ReturnType<typeof userEvent.setup>) {
+  await pinRow(user, /Job 41/);
+  const pane = within(
+    screen
+      .getByRole("button", { name: /Unpin .* on .* \(PID 41\)/ })
+      .closest("article")!,
+  );
+  await user.click(pane.getByRole("button", { name: "Take control" }));
 }
 
 it("does not flash setup or All clear while the first worker scan is pending", async () => {
@@ -347,14 +362,19 @@ it("does not flash setup or All clear while the first worker scan is pending", a
       });
   });
   render(<App />);
+  act(() => latestEventSource?.onopen?.());
   await waitFor(() => expect(unique()).toEqual([...DAY0].sort()));
   await settle();
-  expect(screen.getByText("Checking your machines…")).toBeTruthy();
+  expect(
+    screen.getByRole("heading", { level: 1, name: "Checking your machines…" }),
+  ).toBeTruthy();
   expect(
     screen.queryByRole("region", { name: "First-run onboarding" }),
   ).toBeNull();
   finish(Response.json({ workers: [] }));
-  expect(await screen.findByText("All clear")).toBeTruthy();
+  expect(
+    await screen.findByRole("heading", { level: 1, name: "All clear" }),
+  ).toBeTruthy();
   expect(screen.getByRole("button", { name: "Copy codex" })).toBeTruthy();
 });
 
@@ -406,6 +426,8 @@ it("settles with bounded commits on CLI reservation and reconciles across App re
   await user.click(rail().getByRole("button", { name: "Workers" }));
   await takeControl(user);
   const dialog = within(screen.getByRole("dialog", { name: "Take control?" }));
+  await user.click(dialog.getByText("Control details"));
+  await user.clear(dialog.getByLabelText("Task ID"));
   await user.type(dialog.getByLabelText("Task ID"), "m1-feature");
   await user.type(
     dialog.getByLabelText("Why are you taking over?"),
@@ -417,7 +439,9 @@ it("settles with bounded commits on CLI reservation and reconciles across App re
   const dock = within(
     screen.getByRole("complementary", { name: /^Watching \d+ agents?$/ }),
   );
-  expect(await dock.findByText("You're in control")).toBeTruthy();
+  expect(
+    await dock.findByText("You're in control", { selector: ".ctrl-pill" }),
+  ).toBeTruthy();
   await settle();
   expect(commits - commitsBefore).toBeLessThan(20);
   expect(posts).toEqual([
@@ -437,8 +461,12 @@ it("settles with bounded commits on CLI reservation and reconciles across App re
   const reloadedDock = within(
     screen.getByRole("complementary", { name: /^Watching \d+ agents?$/ }),
   );
-  expect(await reloadedDock.findByText("You're in control")).toBeTruthy();
-  expect(reloadedDock.getByText(/Restored task m1-feature/)).toBeTruthy();
+  expect(
+    await reloadedDock.findByText("You're in control", {
+      selector: ".ctrl-pill",
+    }),
+  ).toBeTruthy();
+  expect(reloadedDock.getByText("Control restored")).toBeTruthy();
 });
 
 it("gives the store single ownership of /api/network without duplicate expanded deep-link calls", async () => {
@@ -605,6 +633,8 @@ it("does not replay stale roster handback after unpin, repin, and new milestone 
   const row = () => within(screen.getByRole("row", { name: /Job 41/ }));
   await takeControl(user);
   let dialog = within(screen.getByRole("dialog", { name: "Take control?" }));
+  await user.click(dialog.getByText("Control details"));
+  await user.clear(dialog.getByLabelText("Task ID"));
   await user.type(dialog.getByLabelText("Task ID"), "m1-first");
   await user.type(
     dialog.getByLabelText("Why are you taking over?"),
@@ -616,14 +646,20 @@ it("does not replay stale roster handback after unpin, repin, and new milestone 
     within(
       screen.getByRole("complementary", { name: /^Watching \d+ agents?$/ }),
     );
-  expect(await dock().findByText("You're in control")).toBeTruthy();
+  expect(
+    await dock().findByText("You're in control", { selector: ".ctrl-pill" }),
+  ).toBeTruthy();
 
   // Release from the Workers table row, then unpin the pane.
-  await user.click(row().getByRole("button", { name: "Hand back" }));
-  expect(await dock().findByText("Watching")).toBeTruthy();
+  await user.click(row().getByRole("button", { name: /Hand back .* on / }));
+  expect(
+    await dock().findByText("Agent driving", { selector: ".ctrl-pill" }),
+  ).toBeTruthy();
   expect(handbackCalls).toBe(1);
 
-  await user.click(dock().getByRole("button", { name: "Unpin 41" }));
+  await user.click(
+    dock().getByRole("button", { name: /Unpin .* on .* \(PID 41\)/ }),
+  );
   expect(
     screen.queryByRole("complementary", { name: /^Watching \d+ agents?$/ }),
   ).toBeNull();
@@ -631,6 +667,7 @@ it("does not replay stale roster handback after unpin, repin, and new milestone 
   // Re-pin and reserve a new milestone: the previous handback must NOT replay.
   await takeControl(user);
   dialog = within(screen.getByRole("dialog", { name: "Take control?" }));
+  await user.click(dialog.getByText("Control details"));
   await user.clear(dialog.getByLabelText("Task ID"));
   await user.type(dialog.getByLabelText("Task ID"), "m2-second");
   await user.clear(dialog.getByLabelText("Why are you taking over?"));
@@ -640,11 +677,13 @@ it("does not replay stale roster handback after unpin, repin, and new milestone 
   );
   await user.click(dialog.getByRole("button", { name: "Take control" }));
 
-  expect(await dock().findByText("You're in control")).toBeTruthy();
+  expect(
+    await dock().findByText("You're in control", { selector: ".ctrl-pill" }),
+  ).toBeTruthy();
   await settle();
   expect(handbackCalls).toBe(1);
   expect(takeovers).toHaveLength(2);
-  expect(dock().getByText(/Task m2-second/)).toBeTruthy();
+  expect(dock().getByText("m2-second")).toBeTruthy();
 });
 
 it("reconciles pinned workers against live /api/workers state and protects leased pins", async () => {
@@ -683,31 +722,33 @@ it("reconciles pinned workers against live /api/workers state and protects lease
 
   const first = render(<App />);
   await user.click(rail().getByRole("button", { name: "Workers" }));
-  for (const pid of [41, 42, 43, 44]) {
-    const r = within(
-      await screen.findByRole("row", { name: new RegExp(`Job ${pid}`) }),
-    );
-    await user.click(r.getByRole("button", { name: "Watch" }));
-  }
+  for (const pid of [41, 42, 43, 44])
+    await pinRow(user, new RegExp(`Job ${pid}`));
   const dock = within(
     screen.getByRole("complementary", { name: /^Watching \d+ agents?$/ }),
   );
   await takeControl(user);
   const dialog = within(screen.getByRole("dialog", { name: "Take control?" }));
+  await user.click(dialog.getByText("Control details"));
+  await user.clear(dialog.getByLabelText("Task ID"));
   await user.type(dialog.getByLabelText("Task ID"), "m1-keep");
   await user.type(
     dialog.getByLabelText("Why are you taking over?"),
     "Hold lease",
   );
   await user.click(dialog.getByRole("button", { name: "Take control" }));
-  expect(await dock.findByText("You're in control")).toBeTruthy();
+  expect(
+    await dock.findByText("You're in control", { selector: ".ctrl-pill" }),
+  ).toBeTruthy();
 
   // Pinning a 5th worker must evict pid 42 (unleased), keeping leased pid 41.
   const r45 = within(screen.getByRole("row", { name: /Job 45/ }));
-  await user.click(r45.getByRole("button", { name: "Watch" }));
-  expect(dock.getByText(/laptop \/ 41/)).toBeTruthy();
-  expect(dock.queryByText(/laptop \/ 42/)).toBeNull();
-  expect(dock.getByText("You're in control")).toBeTruthy();
+  await pinRow(user, /Job 45/);
+  expect(dock.getByRole("article", { name: /^Job 41 · / })).toBeTruthy();
+  expect(dock.queryByRole("article", { name: /^Job 42 · / })).toBeNull();
+  expect(
+    dock.getByText("You're in control", { selector: ".ctrl-pill" }),
+  ).toBeTruthy();
 
   // Simulate reload where /api/workers now reports pid 41 as idle.
   workerStateNow = "idle";
@@ -716,9 +757,7 @@ it("reconciles pinned workers against live /api/workers state and protects lease
   const reloadedDock = within(
     screen.getByRole("complementary", { name: /^Watching \d+ agents?$/ }),
   );
-  expect(
-    await reloadedDock.findByText("Restored task m1-keep · agent reports Idle"),
-  ).toBeTruthy();
+  expect(await reloadedDock.findByText("Control restored")).toBeTruthy();
 });
 
 it("does not abort an in-flight expanded /api/network request when switching to Network", async () => {
@@ -850,15 +889,13 @@ it("serializes per-worker takeover, protects busy pins, and publishes lease even
 
   render(<App />);
   await user.click(rail().getByRole("button", { name: "Workers" }));
-  for (const pid of [41, 42, 43, 44]) {
-    const r = within(
-      await screen.findByRole("row", { name: new RegExp(`Job ${pid}`) }),
-    );
-    await user.click(r.getByRole("button", { name: "Watch" }));
-  }
+  for (const pid of [41, 42, 43, 44])
+    await pinRow(user, new RegExp(`Job ${pid}`));
   const row41 = () => within(screen.getByRole("row", { name: /Job 41/ }));
   await takeControl(user);
   const dialog = within(screen.getByRole("dialog", { name: "Take control?" }));
+  await user.click(dialog.getByText("Control details"));
+  await user.clear(dialog.getByLabelText("Task ID"));
   await user.type(dialog.getByLabelText("Task ID"), "m1-busy");
   await user.type(
     dialog.getByLabelText("Why are you taking over?"),
@@ -869,17 +906,10 @@ it("serializes per-worker takeover, protects busy pins, and publishes lease even
   // Close the dialog while POST is still in flight, then verify row & dock serialize and protect pid 41.
   await waitFor(() => expect(takeoverCalls).toBe(1));
   await user.click(dialog.getByRole("button", { name: "Cancel" }));
-  expect(
-    (
-      workerDrawer().getByRole("button", {
-        name: "Take control",
-      }) as HTMLButtonElement
-    ).disabled,
-  ).toBe(true);
   const dock = within(
     screen.getByRole("complementary", { name: /^Watching \d+ agents?$/ }),
   );
-  const pane41 = within(dock.getByText(/laptop \/ 41/).closest("article")!);
+  const pane41 = within(dock.getByRole("article", { name: /^Job 41 · / }));
   expect(
     (
       pane41.getByRole("button", {
@@ -888,14 +918,17 @@ it("serializes per-worker takeover, protects busy pins, and publishes lease even
     ).disabled,
   ).toBe(true);
   expect(
-    (pane41.getByRole("button", { name: "Unpin 41" }) as HTMLButtonElement)
-      .disabled,
+    (
+      pane41.getByRole("button", {
+        name: /Unpin .* on .* \(PID 41\)/,
+      }) as HTMLButtonElement
+    ).disabled,
   ).toBe(true);
 
   const row45 = within(screen.getByRole("row", { name: /Job 45/ }));
-  await user.click(row45.getByRole("button", { name: "Watch" }));
-  expect(dock.getByText(/laptop \/ 41/)).toBeTruthy();
-  expect(dock.queryByText(/laptop \/ 42/)).toBeNull();
+  await pinRow(user, /Job 45/);
+  expect(dock.getByRole("article", { name: /^Job 41 · / })).toBeTruthy();
+  expect(dock.queryByRole("article", { name: /^Job 42 · / })).toBeNull();
 
   resolveTakeover(
     Response.json({
@@ -907,9 +940,13 @@ it("serializes per-worker takeover, protects busy pins, and publishes lease even
     }),
   );
   await waitFor(() =>
-    expect(row41().getByRole("button", { name: "Hand back" })).toBeTruthy(),
+    expect(
+      row41().getByRole("button", { name: /Hand back .* on / }),
+    ).toBeTruthy(),
   );
-  expect(await pane41.findByText("You're in control")).toBeTruthy();
+  expect(
+    await pane41.findByText("You're in control", { selector: ".ctrl-pill" }),
+  ).toBeTruthy();
   expect(sessionStorage.getItem("keel.cli_leases")).toContain("m1-busy");
 });
 
@@ -931,16 +968,14 @@ it("refuses a 5th pane with an inline status hint when all 4 pinned workers hold
 
   render(<App />);
   await user.click(rail().getByRole("button", { name: "Workers" }));
-  for (const pid of [41, 42, 43, 44]) {
-    const r = within(
-      await screen.findByRole("row", { name: new RegExp(`Job ${pid}`) }),
-    );
-    await user.click(r.getByRole("button", { name: "Watch" }));
-  }
-  expect(screen.getAllByText(/laptop \/ 4[1-4]/)).toHaveLength(4);
+  for (const pid of [41, 42, 43, 44])
+    await pinRow(user, new RegExp(`Job ${pid}`));
+  expect(
+    screen.getAllByRole("article", { name: /^Job 4[1-4] · / }),
+  ).toHaveLength(4);
 
   const row45 = within(screen.getByRole("row", { name: /Job 45/ }));
-  await user.click(row45.getByRole("button", { name: "Watch" }));
+  await pinRow(user, /Job 45/);
   expect(
     screen.getAllByText("You're controlling 4 agents. Hand one back first.")
       .length,
@@ -948,7 +983,7 @@ it("refuses a 5th pane with an inline status hint when all 4 pinned workers hold
   const dock = within(
     screen.getByRole("complementary", { name: /^Watching \d+ agents?$/ }),
   );
-  expect(dock.queryByText(/laptop \/ 45/)).toBeNull();
+  expect(dock.queryByRole("article", { name: /^Job 45 · / })).toBeNull();
 });
 
 it("preserves forced /api/network?refresh=1 across unrelated SSE fleet events", async () => {
@@ -1120,12 +1155,14 @@ it("releases a 5th stored CLI lease directly from Workers even when 4 other leas
     screen.getByRole("complementary", { name: /^Watching \d+ agents?$/ }),
   );
   for (const pid of [41, 42, 43, 44]) {
-    expect(dock.getByText(new RegExp(`laptop / ${pid}`))).toBeTruthy();
+    expect(
+      dock.getByRole("article", { name: new RegExp(`^Job ${pid} · `) }),
+    ).toBeTruthy();
   }
-  expect(dock.queryByText(/laptop \/ 45/)).toBeNull();
+  expect(dock.queryByRole("article", { name: /^Job 45 · / })).toBeNull();
 
   const row45 = () => within(screen.getByRole("row", { name: /Job 45/ }));
-  await user.click(row45().getByRole("button", { name: "Hand back" }));
+  await user.click(row45().getByRole("button", { name: /Hand back .* on / }));
   await waitFor(() => expect(handbacks).toHaveLength(1));
   expect(handbacks[0]).toEqual({
     url: "/api/workers/laptop%3A45/handback",
@@ -1135,11 +1172,11 @@ it("releases a 5th stored CLI lease directly from Workers even when 4 other leas
       host: "laptop",
     },
   });
-  await waitFor(() =>
-    expect(row45().getByRole("cell", { name: "Working" })).toBeTruthy(),
-  );
+  await waitFor(() => expect(row45().getByText("Working")).toBeTruthy());
   for (const pid of [41, 42, 43, 44]) {
-    expect(dock.getByText(new RegExp(`laptop / ${pid}`))).toBeTruthy();
+    expect(
+      dock.getByRole("article", { name: new RegExp(`^Job ${pid} · `) }),
+    ).toBeTruthy();
   }
   const savedLeases = JSON.parse(
     sessionStorage.getItem("keel.cli_leases") ?? "{}",
@@ -1148,7 +1185,7 @@ it("releases a 5th stored CLI lease directly from Workers even when 4 other leas
   expect(savedLeases["laptop:44"]).toBeTruthy();
 });
 
-it("never offers Clear local lease when /api/auth/session returns 404 during handback", async () => {
+it("never offers Clear saved control when /api/auth/session returns 404 during handback", async () => {
   const user = userEvent.setup();
   const worker = {
     host: "laptop",
@@ -1185,8 +1222,9 @@ it("never offers Clear local lease when /api/auth/session returns 404 during han
   });
 
   render(<App />);
+  await user.click(await screen.findByRole("button", { name: /Job 41/ }));
   const dock = within(
-    screen.getByRole("complementary", { name: /^Watching \d+ agents?$/ }),
+    await screen.findByRole("region", { name: "Worker detail" }),
   );
   const releaseBtn = await dock.findByRole("button", {
     name: "Hand back",
@@ -1197,7 +1235,9 @@ it("never offers Clear local lease when /api/auth/session returns 404 during han
     await dock.findByText("Session check unavailable (HTTP 404)."),
   ).toBeTruthy();
   expect(handbackPostCalls).toBe(0);
-  expect(dock.queryByRole("button", { name: "Clear local lease" })).toBeNull();
+  expect(
+    dock.queryByRole("button", { name: "Clear saved control" }),
+  ).toBeNull();
   const savedLeases = JSON.parse(
     sessionStorage.getItem("keel.cli_leases") ?? "{}",
   );
@@ -1292,17 +1332,17 @@ it("syncs WorkerPane lease state when a worker is pinned while direct Workers ha
   render(<App />);
   await user.click(rail().getByRole("button", { name: "Workers" }));
   const row45 = () => within(screen.getByRole("row", { name: /Job 45/ }));
-  await user.click(row45().getByRole("button", { name: "Hand back" }));
+  await user.click(row45().getByRole("button", { name: /Hand back .* on / }));
   await waitFor(() => expect(resolveHandback).toBeDefined());
 
   // Pin worker 45 (evicting watch-only 44) BEFORE the direct handback resolves.
-  await user.click(row45().getByRole("button", { name: "Watch" }));
+  await pinRow(user, /Job 45/);
   const dock = within(
     screen.getByRole("complementary", { name: /^Watching \d+ agents?$/ }),
   );
   const pane45 = () =>
-    within(dock.getByText(/laptop \/ 45/).closest("article")!);
-  expect(pane45().getByText(/Restored task/)).toBeTruthy();
+    within(dock.getByRole("article", { name: /^Job 45 · / }));
+  expect(pane45().getByText("Control restored")).toBeTruthy();
   expect(
     (
       pane45().getByRole("button", {
@@ -1314,9 +1354,13 @@ it("syncs WorkerPane lease state when a worker is pinned while direct Workers ha
   resolveHandback(
     Response.json({ write_enabled: false, mode: "watch", milestone: "m1-45" }),
   );
-  await waitFor(() => expect(pane45().getByText("Watching")).toBeTruthy());
+  await waitFor(() =>
+    expect(
+      pane45().getByText("Agent driving", { selector: ".ctrl-pill" }),
+    ).toBeTruthy(),
+  );
   expect(pane45().getByRole("button", { name: "Take control" })).toBeTruthy();
-  expect(row45().getByRole("cell", { name: "Working" })).toBeTruthy();
+  expect(row45().getByText("Working")).toBeTruthy();
 });
 
 it("clears stale Workers handback error across WorkerDock re-reservation and subsequent session 404", async () => {
@@ -1380,38 +1424,43 @@ it("clears stale Workers handback error across WorkerDock re-reservation and sub
   render(<App />);
   await user.click(rail().getByRole("button", { name: "Workers" }));
   const row45 = () => within(screen.getByRole("row", { name: /Job 45/ }));
-  await user.click(row45().getByRole("button", { name: "Hand back" }));
+  await user.click(row45().getByRole("button", { name: /Hand back .* on / }));
   await waitFor(() => expect(handback45Calls).toBe(1));
   const workersRegion = within(screen.getByRole("region", { name: "Workers" }));
   expect(
-    await workersRegion.findByRole("button", { name: "Clear local lease" }),
+    await workersRegion.findByRole("button", { name: "Clear saved control" }),
   ).toBeTruthy();
 
   // Release + unpin 44 so 45 can be pinned and operated directly inside WorkerDock.
   const dock = within(
     screen.getByRole("complementary", { name: /^Watching \d+ agents?$/ }),
   );
-  const pane44 = within(dock.getByText(/laptop \/ 44/).closest("article")!);
+  const pane44 = within(dock.getByRole("article", { name: /^Job 44 · / }));
   await user.click(pane44.getByRole("button", { name: "Hand back" }));
   await waitFor(() =>
     expect(
-      (pane44.getByRole("button", { name: "Unpin 44" }) as HTMLButtonElement)
-        .disabled,
+      (
+        pane44.getByRole("button", {
+          name: /Unpin .* on .* \(PID 44\)/,
+        }) as HTMLButtonElement
+      ).disabled,
     ).toBe(false),
   );
-  await user.click(pane44.getByRole("button", { name: "Unpin 44" }));
+  await user.click(
+    pane44.getByRole("button", { name: /Unpin .* on .* \(PID 44\)/ }),
+  );
 
   // Pin 45 while leased, then clear local lease via Workers and verify WorkerDock syncs immediately.
-  await user.click(row45().getByRole("button", { name: "Watch" }));
+  await pinRow(user, /Job 45/);
   const pane45 = () =>
-    within(dock.getByText(/laptop \/ 45/).closest("article")!);
-  expect(pane45().getByText(/Restored task/)).toBeTruthy();
+    within(dock.getByRole("article", { name: /^Job 45 · / }));
+  expect(pane45().getByText("Control restored")).toBeTruthy();
 
   await user.click(
-    workersRegion.getByRole("button", { name: "Clear local lease" }),
+    workersRegion.getByRole("button", { name: "Clear saved control" }),
   );
   expect(
-    workersRegion.queryByRole("button", { name: "Clear local lease" }),
+    workersRegion.queryByRole("button", { name: "Clear saved control" }),
   ).toBeNull();
   await waitFor(() =>
     expect(pane45().getByRole("button", { name: "Take control" })).toBeTruthy(),
@@ -1419,6 +1468,8 @@ it("clears stale Workers handback error across WorkerDock re-reservation and sub
 
   await user.click(pane45().getByRole("button", { name: "Take control" }));
   const dialog = within(screen.getByRole("dialog", { name: "Take control?" }));
+  await user.click(dialog.getByText("Control details"));
+  await user.clear(dialog.getByLabelText("Task ID"));
   await user.type(dialog.getByLabelText("Task ID"), "m1-new");
   await user.type(
     dialog.getByLabelText("Why are you taking over?"),
@@ -1426,17 +1477,17 @@ it("clears stale Workers handback error across WorkerDock re-reservation and sub
   );
   await user.click(dialog.getByRole("button", { name: "Take control" }));
   expect(
-    await pane45().findByText("Task m1-new · continue in your terminal"),
+    await pane45().findByText("Continue in your own terminal"),
   ).toBeTruthy();
 
-  // Later /api/auth/session 404 must NEVER surface Clear local lease in Workers or Dock.
+  // Later /api/auth/session 404 must NEVER surface Clear saved control in Workers or Dock.
   failAuthSession = true;
   await user.click(pane45().getByRole("button", { name: "Hand back" }));
   expect(
     await pane45().findByText("Session check unavailable (HTTP 404)."),
   ).toBeTruthy();
   expect(
-    screen.queryByRole("button", { name: "Clear local lease" }),
+    screen.queryByRole("button", { name: "Clear saved control" }),
   ).toBeNull();
   expect(workersRegion.queryByRole("alert")).toBeNull();
   const savedLeases = JSON.parse(
@@ -1508,6 +1559,8 @@ it("preserves active CLI control when sessionStorage denies writes until real ha
     const dialog = within(
       screen.getByRole("dialog", { name: "Take control?" }),
     );
+    await user.click(dialog.getByText("Control details"));
+    await user.clear(dialog.getByLabelText("Task ID"));
     await user.type(dialog.getByLabelText("Task ID"), "m1-mem");
     await user.type(
       dialog.getByLabelText("Why are you taking over?"),
@@ -1518,19 +1571,27 @@ it("preserves active CLI control when sessionStorage denies writes until real ha
     const dock = within(
       screen.getByRole("complementary", { name: /^Watching \d+ agents?$/ }),
     );
-    const pane41 = within(dock.getByText(/laptop \/ 41/).closest("article")!);
+    const pane41 = within(dock.getByRole("article", { name: /^Job 41 · / }));
     expect(
-      await pane41.findByText("Task m1-mem · continue in your terminal"),
+      await pane41.findByText("Continue in your own terminal"),
     ).toBeTruthy();
     await settle();
-    expect(pane41.getByText("You're in control")).toBeTruthy();
-    expect(row41().getByRole("button", { name: "Hand back" })).toBeTruthy();
+    expect(
+      pane41.getByText("You're in control", { selector: ".ctrl-pill" }),
+    ).toBeTruthy();
+    expect(
+      row41().getByRole("button", { name: /Hand back .* on / }),
+    ).toBeTruthy();
     expect(window.sessionStorage.getItem("keel.cli_leases")).toBeNull();
 
     // Real handback cleanly clears both Workers and WorkerPane.
     await user.click(pane41.getByRole("button", { name: "Hand back" }));
-    await waitFor(() => expect(pane41.getByText("Watching")).toBeTruthy());
-    expect(row41().getByRole("cell", { name: "Working" })).toBeTruthy();
+    await waitFor(() =>
+      expect(
+        pane41.getByText("Agent driving", { selector: ".ctrl-pill" }),
+      ).toBeTruthy(),
+    );
+    expect(row41().getByText("Working")).toBeTruthy();
   } finally {
     if (origDesc) Object.defineProperty(window, "sessionStorage", origDesc);
   }
@@ -1582,9 +1643,7 @@ it("keeps settled sidebar worker and decision badges stable when SSE reload retu
   const workersNav = await rail().findByRole("button", { name: /Workers/ });
   const decisionsNav = await rail().findByRole("button", { name: /Decisions/ });
   expect(within(workersNav).getByLabelText("2 active workers")).toBeTruthy();
-  expect(
-    within(decisionsNav).getByLabelText("1 waiting on you, 1 urgent"),
-  ).toBeTruthy();
+  expect(within(decisionsNav).getByLabelText("Needs you · 1")).toBeTruthy();
 
   degrade = true;
   act(() => {
@@ -1593,11 +1652,106 @@ it("keeps settled sidebar worker and decision badges stable when SSE reload retu
   await settle();
 
   expect(within(workersNav).getByLabelText("2 active workers")).toBeTruthy();
-  expect(
-    within(decisionsNav).getByLabelText("1 waiting on you, 1 urgent"),
-  ).toBeTruthy();
+  expect(within(decisionsNav).getByLabelText("Needs you · 1")).toBeTruthy();
   expect(await screen.findByText(/1 unavailable/)).toBeTruthy();
+  const summary = within(
+    screen.getByRole("region", { name: "Control summary" }),
+  );
+  expect(
+    summary.getByRole("button", { name: /^Workers/ }).textContent,
+  ).toContain("stale roster");
+  expect(
+    summary.getByRole("button", { name: /^Needs you/ }).textContent,
+  ).toContain("Stale decisions");
+  degrade = false;
+  act(() => latestEventSource?.onmessage?.());
+  await waitFor(() =>
+    expect(
+      summary.getByRole("button", { name: /^Workers/ }).textContent,
+    ).not.toContain("stale roster"),
+  );
+  expect(
+    summary.getByRole("button", { name: /^Needs you/ }).textContent,
+  ).not.toContain("Stale decisions");
 });
+
+it.each([
+  [
+    "an HTTP 503",
+    () =>
+      new Response(JSON.stringify({ error: "probe timeout" }), { status: 503 }),
+  ],
+  [
+    "a network error",
+    () => {
+      throw new TypeError("Failed to fetch");
+    },
+  ],
+  [
+    "unavailable evidence",
+    () => Response.json({ status: "unavailable", items: [] }),
+  ],
+])(
+  "pauses decision actions after a refresh fails with %s and restores them once a refresh succeeds",
+  async (_name, failure) => {
+    let degrade = false;
+    serve(["laptop"], async (url) => {
+      if (url.split("?")[0] !== "/api/decisions") return undefined;
+      if (degrade) return failure();
+      return Response.json({
+        items: [
+          {
+            id: "d1",
+            source: "keel_account",
+            severity: "urgent",
+            host: "laptop",
+            title: "claude: refresh_required",
+            why: "Refresh token",
+            action_id: "account.guided_auth",
+            action_params: { provider: "claude", host: "laptop" },
+          },
+        ],
+        account_evidence: "available",
+        coordinator_evidence: "available",
+      });
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    const decisionsNav = await rail().findByRole("button", {
+      name: /Decisions/,
+    });
+    await user.click(decisionsNav);
+    const page = () =>
+      within(screen.getByRole("region", { name: "Decisions" }));
+    const action = () =>
+      page().findByRole("button", { name: "Guided Sign-In" });
+    expect(((await action()) as HTMLButtonElement).disabled).toBe(false);
+    expect(page().queryByText(/may be out of date/)).toBeNull();
+
+    degrade = true;
+    act(() => {
+      latestEventSource?.onmessage?.();
+    });
+    await settle();
+
+    // The last known decision and its count stay on screen, without actions.
+    expect(within(decisionsNav).getByLabelText("Needs you · 1")).toBeTruthy();
+    expect(page().getByText(/may be out of date/)).toBeTruthy();
+    expect(page().getByText(/Actions are paused/)).toBeTruthy();
+    expect(((await action()) as HTMLButtonElement).disabled).toBe(true);
+
+    degrade = false;
+    act(() => {
+      latestEventSource?.onmessage?.();
+    });
+    await settle();
+
+    await waitFor(() =>
+      expect(page().queryByText(/may be out of date/)).toBeNull(),
+    );
+    expect(((await action()) as HTMLButtonElement).disabled).toBe(false);
+  },
+);
 
 it("does not re-hydrate a stale sessionStorage lease after 200 handback when sessionStorage throws on erase", async () => {
   const user = userEvent.setup();
@@ -1609,7 +1763,13 @@ it("does not re-hydrate a stale sessionStorage lease after 200 handback when ses
       harness: "codex",
       state: "working",
     },
-    { host: "laptop", pid: 42, harness: "codex", state: "working" },
+    {
+      host: "laptop",
+      pid: 42,
+      summary: "Job 42",
+      harness: "codex",
+      state: "working",
+    },
   ];
   const staleRaw = JSON.stringify({
     "laptop:41": { milestone: "m1-stale", reservedAt: 1000 },
@@ -1671,25 +1831,35 @@ it("does not re-hydrate a stale sessionStorage lease after 200 handback when ses
     const dock = within(
       screen.getByRole("complementary", { name: /^Watching \d+ agents?$/ }),
     );
-    const pane41 = within(dock.getByText(/laptop \/ 41/).closest("article")!);
+    const pane41 = within(dock.getByRole("article", { name: /^Job 41 · / }));
     const row41 = () => within(screen.getByRole("row", { name: /Job 41/ }));
-    expect(await pane41.findByText("You're in control")).toBeTruthy();
+    expect(
+      await pane41.findByText("You're in control", { selector: ".ctrl-pill" }),
+    ).toBeTruthy();
 
     // Erase fails with SecurityError, leaving stale laptop:41 inside sessionStorage.
     blockErase = true;
     await user.click(pane41.getByRole("button", { name: "Hand back" }));
-    await waitFor(() => expect(pane41.getByText("Watching")).toBeTruthy());
+    await waitFor(() =>
+      expect(
+        pane41.getByText("Agent driving", { selector: ".ctrl-pill" }),
+      ).toBeTruthy(),
+    );
     await settle();
-    expect(pane41.queryByText("You're in control")).toBeNull();
+    expect(
+      pane41.queryByText("You're in control", { selector: ".ctrl-pill" }),
+    ).toBeNull();
     expect(pane41.getByRole("button", { name: "Take control" })).toBeTruthy();
-    expect(row41().getByRole("cell", { name: "Working" })).toBeTruthy();
+    expect(row41().getByText("Working")).toBeTruthy();
 
     // Reserving worker 42 also must NOT re-hydrate stale laptop:41 from sessionStorage.
-    const pane42 = within(dock.getByText(/laptop \/ 42/).closest("article")!);
+    const pane42 = within(dock.getByRole("article", { name: /^Job 42 · / }));
     await user.click(pane42.getByRole("button", { name: "Take control" }));
     const dialog = within(
       screen.getByRole("dialog", { name: "Take control?" }),
     );
+    await user.click(dialog.getByText("Control details"));
+    await user.clear(dialog.getByLabelText("Task ID"));
     await user.type(dialog.getByLabelText("Task ID"), "m1-two");
     await user.type(
       dialog.getByLabelText("Why are you taking over?"),
@@ -1697,20 +1867,28 @@ it("does not re-hydrate a stale sessionStorage lease after 200 handback when ses
     );
     await user.click(dialog.getByRole("button", { name: "Take control" }));
     expect(
-      await pane42.findByText("Task m1-two · continue in your terminal"),
+      await pane42.findByText("Continue in your own terminal"),
     ).toBeTruthy();
-    expect(pane41.queryByText("You're in control")).toBeNull();
-    expect(row41().getByRole("cell", { name: "Working" })).toBeTruthy();
+    expect(
+      pane41.queryByText("You're in control", { selector: ".ctrl-pill" }),
+    ).toBeNull();
+    expect(row41().getByText("Working")).toBeTruthy();
 
     // Unpinning and re-watching worker 41 also must NOT re-read stale sessionStorage on remount.
-    await user.click(pane41.getByRole("button", { name: "Unpin 41" }));
-    expect(dock.queryByText(/laptop \/ 41/)).toBeNull();
-    await user.click(row41().getByRole("button", { name: "Watch" }));
-    const repinned41 = within(
-      (await dock.findByText(/laptop \/ 41/)).closest("article")!,
+    await user.click(
+      pane41.getByRole("button", { name: /Unpin .* on .* \(PID 41\)/ }),
     );
-    expect(repinned41.getByText("Watching")).toBeTruthy();
-    expect(repinned41.queryByText("You're in control")).toBeNull();
+    expect(dock.queryByRole("article", { name: /^Job 41 · / })).toBeNull();
+    await pinRow(user, /Job 41/);
+    const repinned41 = within(
+      await dock.findByRole("article", { name: /^Job 41 · / }),
+    );
+    expect(
+      repinned41.getByText("Agent driving", { selector: ".ctrl-pill" }),
+    ).toBeTruthy();
+    expect(
+      repinned41.queryByText("You're in control", { selector: ".ctrl-pill" }),
+    ).toBeNull();
     expect(
       repinned41.getByRole("button", { name: "Take control" }),
     ).toBeTruthy();
@@ -1798,11 +1976,11 @@ it("updates live worker PIDs, host outages, and decisions when refresh returns p
   expect(await screen.findByText(/Task 99/)).toBeTruthy();
   expect(screen.getByText(/\b99\b/)).toBeTruthy();
   expect(screen.queryByText(/Task 41/)).toBeNull();
-  expect(screen.getByText(/1 host unavailable/i)).toBeTruthy();
-  const decisionsNav = rail().getByRole("button", { name: /Decisions/ });
   expect(
-    within(decisionsNav).getByLabelText("1 waiting on you, 1 urgent"),
+    screen.getByRole("row", { name: /remote-1.*scan incomplete/ }),
   ).toBeTruthy();
+  const decisionsNav = rail().getByRole("button", { name: /Decisions/ });
+  expect(within(decisionsNav).getByLabelText("Needs you · 1")).toBeTruthy();
 });
 
 it("keeps --demo worker pins in memory and leaves live Studio pins untouched", async () => {
@@ -1845,10 +2023,68 @@ it("keeps --demo worker pins in memory and leaves live Studio pins untouched", a
   expect(
     screen.queryByRole("complementary", { name: /^Watching \d+ agents?$/ }),
   ).toBeNull();
-  const row = await screen.findByRole("row", { name: /Demo job/ });
-  await user.click(within(row).getByRole("button", { name: "Watch" }));
+  await pinRow(user, /Demo job/);
   expect(
     await screen.findByRole("complementary", { name: "Watching 1 agent" }),
   ).toBeTruthy();
   expect(JSON.parse(localStorage.getItem("keel.pins") ?? "[]")).toEqual(saved);
+});
+
+it("hides the dock on Workers while a detail is open and keeps it on other pages", async () => {
+  const user = userEvent.setup();
+  const workers = [41, 42].map((pid) => ({
+    host: "laptop",
+    pid,
+    summary: `Job ${pid}`,
+    harness: "codex",
+    state: "working",
+  }));
+  localStorage.setItem("keel.pins", JSON.stringify([workers[0]]));
+  serve(["laptop"], (url) =>
+    url.split("?")[0] === "/api/workers"
+      ? Response.json({ workers })
+      : undefined,
+  );
+  render(<App />);
+  await user.click(rail().getByRole("button", { name: "Workers" }));
+  const dockName = { name: /^Watching \d+ agents?$/ };
+  expect(await screen.findByRole("complementary", dockName)).toBeTruthy();
+
+  // Opening a worker hides the dock; the pinned worker becomes a switcher chip.
+  const row42 = await screen.findByRole("row", { name: /Job 42/ });
+  await user.click(within(row42).getByRole("gridcell"));
+  const detail = () =>
+    within(screen.getByRole("region", { name: "Worker detail" }));
+  expect(detail().getByRole("heading", { name: "Job 42" })).toBeTruthy();
+  expect(row42.getAttribute("aria-selected")).toBe("true");
+  expect(screen.queryByRole("complementary", dockName)).toBeNull();
+  const pinned = within(detail().getByRole("group", { name: "Pinned · 1" }));
+  // The same worker is never shown twice: switching to the pinned one
+  // shows it in the detail, not in the hidden dock as well.
+  await user.click(pinned.getByRole("button", { name: "Job 41" }));
+  expect(detail().getByRole("heading", { name: "Job 41" })).toBeTruthy();
+  expect(document.querySelectorAll(".worker-pane")).toHaveLength(1);
+
+  // Other pages keep the pinned worker in the bottom dock.
+  await user.click(rail().getByRole("button", { name: "Overview" }));
+  const dock = within(await screen.findByRole("complementary", dockName));
+  const chip = dock.getByRole("button", { name: /Job 41/ });
+  expect(chip.querySelector(".state-glyph")).toBeTruthy();
+  expect(chip.textContent).toContain(workers[0].host);
+  expect(dock.queryByRole("article")).toBeNull();
+  expect(screen.queryByRole("region", { name: "Worker detail" })).toBeNull();
+
+  // Back on Workers the detail is still open; closing it returns focus to
+  // the row it was opened from (42, not the switched-to 41) and brings the
+  // dock back.
+  await user.click(chip);
+  expect(detail().getByRole("heading", { name: "Job 41" })).toBeTruthy();
+  expect(screen.queryByRole("complementary", dockName)).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Close worker detail" }));
+  await waitFor(() =>
+    expect(document.activeElement).toBe(
+      screen.getByRole("row", { name: /Job 42/ }),
+    ),
+  );
+  expect(screen.getByRole("complementary", dockName)).toBeTruthy();
 });

@@ -25,8 +25,8 @@ const ENTITIES: Record<string, string[]> = {
   tailscale: ["tailnet"],
   github: [],
   rex: [],
-  firstmate: ["first-mate"],
-  omnigent: ["omni"],
+  coordinator: ["firstmate", "first-mate"],
+  "control-plane": ["omnigent", "omni"],
 };
 
 describe("BrandMark registry", () => {

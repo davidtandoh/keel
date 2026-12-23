@@ -44,11 +44,11 @@ impl Fixture {
             r#"#!/bin/sh
 printf 'hostname\tfixture-private-prompt\nos\tLinux\narch\tfixture\n'
 printf 'ram_total_bytes\t17179869184\nram_used_bytes\t4294967296\n'
-printf 'swap_used_bytes\t0\nfree_disk_bytes\t42949672960\ngit\tgit version 2.3.0\n'
+printf 'psi_some_avg10\t0\nswap_used_bytes\t0\nfree_disk_bytes\t42949672960\ngit\tgit version 2.3.0\n'
 "#,
         );
         fixture.executable(
-            "quota-axi",
+            "quota-adapter",
             "#!/bin/sh\nprintf called > unexpected-quota\nexit 99\n",
         );
         fixture
@@ -73,6 +73,7 @@ printf 'swap_used_bytes\t0\nfree_disk_bytes\t42949672960\ngit\tgit version 2.3.0
             .env_clear()
             .env("HOME", &self.0)
             .env("KEEL_QUOTA_PROBE_MODE", "cli_only")
+            .env("KEEL_QUOTA_CMD", "quota-adapter")
             .env("PATH", self.0.join("bin"))
             .arg("advise");
         command
@@ -300,6 +301,53 @@ printf 'swap_used_bytes\t4294967296\nfree_disk_bytes\t4294967296\ngit\tgit versi
 }
 
 #[test]
+fn mild_active_memory_pressure_matches_governor() {
+    assert_pressure_advice("Linux", "psi_some_avg10\t24.9", "YELLOW", "medium");
+    assert_pressure_advice("Darwin", "memory_free_percent\t6", "YELLOW", "medium");
+}
+
+#[test]
+fn critical_active_memory_pressure_matches_governor() {
+    assert_pressure_advice("Linux", "psi_some_avg10\t25", "RED", "high");
+    assert_pressure_advice("Darwin", "memory_free_percent\t5", "RED", "high");
+}
+
+fn assert_pressure_advice(os: &str, sample: &str, state: &str, priority: &str) {
+    let fixture = Fixture::new();
+    let probe = format!(
+        r#"#!/bin/sh
+printf 'hostname\tfixture\nos\t{os}\narch\tfixture\n'
+printf 'ram_total_bytes\t17179869184\nram_used_bytes\t4294967296\n'
+printf 'swap_used_bytes\t0\nfree_disk_bytes\t42949672960\n{sample}\n'
+"#
+    );
+    fixture.executable("sh", &probe);
+    fixture.executable("ssh", &probe);
+    let data = packet(&fixture.run(&["--json"]));
+    let fleet = &data["fleet_health"];
+    assert_eq!(fleet["governor"]["state"], state, "{sample}");
+    let findings: Vec<_> = data["prioritized_recommendations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["category"] == "fleet_health")
+        .collect();
+    assert_eq!(findings.len(), 2);
+    for finding in findings {
+        assert_eq!(finding["priority"], priority, "{sample}: {finding}");
+    }
+    for host in fleet["hosts"].as_array().unwrap() {
+        assert_eq!(host["swap_attribution"]["cause"], "active_pressure");
+        assert_eq!(
+            host["warnings"],
+            json!([{"severity": state, "reason": host["swap_attribution"]["summary"]}]),
+            "{sample}: {}",
+            host["id"]
+        );
+    }
+}
+
+#[test]
 fn fleet_diagnostics_report_missing_pressure_failed_and_timed_out_hosts() {
     let fixture = Fixture::new();
     fixture.executable(
@@ -334,7 +382,7 @@ fn fleet_diagnostics_report_missing_pressure_failed_and_timed_out_hosts() {
 fn operator_advisor_ranks_auth_and_low_quota_from_explicit_evidence() {
     let fixture = Fixture::new();
     fixture.executable(
-        "quota-axi",
+        "quota-adapter",
         r#"#!/bin/sh
 printf called > quota-called
 printf '%s\n' '{"providers":[{"provider":"claude","status":"auth_required"},{"provider":"codex","status":"low"}]}'
@@ -355,7 +403,7 @@ printf '%s\n' '{"providers":[{"provider":"claude","status":"auth_required"},{"pr
             "{operator}"
         );
     }
-    assert!(String::from_utf8_lossy(&fixture.run(&["--local-only"]).stdout).contains("partial"));
+    assert!(String::from_utf8_lossy(&fixture.run(&["--local-only"]).stdout).contains("measured"));
     fixture.executable(
         "sh",
         "#!/bin/sh\nprintf 'hostname\tfixture\nos\tLinux\narch\tx86_64\n'\n",
@@ -371,7 +419,7 @@ printf '%s\n' '{"providers":[{"provider":"claude","status":"auth_required"},{"pr
 #[test]
 fn no_manifest_uses_local_defaults_and_reports_missing_evidence() {
     let fixture = Fixture::new();
-    fixture.executable("quota-axi", "#!/bin/sh\nexit 2\n");
+    fixture.executable("quota-adapter", "#!/bin/sh\nexit 2\n");
     fixture.executable("ssh", "#!/bin/sh\nprintf ran > unexpected-ssh\n");
     let before = snapshot(&fixture.0);
     let data = packet(&fixture.command().arg("--json").output().unwrap());

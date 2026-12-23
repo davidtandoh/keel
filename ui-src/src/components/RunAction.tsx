@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { loadResource } from "../api";
+import { ACTION_READONLY_HINT } from "../console/actions";
 import { SOURCES, useConsole } from "../console/store";
 import type { Row } from "../model";
 import { actionIcon, DomainIcon, type DomainIconName } from "./icons";
@@ -23,6 +24,12 @@ type RunActionProps = {
   commandLabel?: string;
   /** Guarded actions and refreshes already have an icon. */
   icon?: DomainIconName;
+  /** Block the button, e.g. while a form can't go ahead yet. */
+  disabled?: boolean;
+  /** The id of the text that says why it is blocked. */
+  describedBy?: string;
+  title?: string;
+  disabledReason?: string;
 } & (
   | { action: string; params?: Row; source?: never; onOpen?: never }
   | {
@@ -50,6 +57,11 @@ export function RunAction(props: RunActionProps) {
   const probe = useRef<AbortController | null>(null);
   const [result, setResult] = useState<keyof typeof messages>("idle");
   const busy = result === "busy";
+  const readonlyAction =
+    Boolean(props.action) && c.e.session?.interactive === false;
+  const isDisabled = busy || Boolean(props.disabled) || readonlyAction;
+  const disabledTitle =
+    props.disabledReason ?? (readonlyAction ? ACTION_READONLY_HINT : undefined);
   const sources = props.source ? [props.source].flat() : [];
   const hasResult = props.source && props.hasResult;
   const missing =
@@ -60,6 +72,7 @@ export function RunAction(props: RunActionProps) {
   useEffect(() => () => probe.current?.abort(), []);
 
   async function run() {
+    if (props.disabled) return;
     if (props.onOpen) {
       props.onOpen();
       return;
@@ -108,7 +121,9 @@ export function RunAction(props: RunActionProps) {
           type="button"
           className="primary"
           onClick={run}
-          disabled={busy}
+          disabled={isDisabled}
+          title={isDisabled ? (disabledTitle ?? props.title) : props.title}
+          aria-describedby={props.describedBy}
           aria-busy={busy}
         >
           {busy ? <LiveSpinner /> : icon && <DomainIcon name={icon} />}

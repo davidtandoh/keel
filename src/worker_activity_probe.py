@@ -98,6 +98,23 @@ def _extract_user_text(raw):
     return text
 
 
+def keel_state_dirs(home):
+    """Return the state directory, then the default when it was relocated.
+
+    Mirror state_dir.rs on the probed host. Job and worker lease records stay
+    in the default directory even when the environment relocates other state.
+    """
+    default = home / ".keel"
+    for name in ("KEEL_STATE_DIR", "KEEL_HOME"):
+        value = os.environ.get(name, "")
+        if value:
+            path = Path(value)
+            if path.is_absolute() and ".." not in path.parts and path != default:
+                return [path, default]
+            break
+    return [default]
+
+
 def transcript_candidates(harness, cwd):
     home = Path.home()
     roots = []
@@ -116,7 +133,7 @@ def transcript_candidates(harness, cwd):
     elif harness == "antigravity":
         roots = [home / ".gemini/antigravity-cli/brain"]
     elif harness == "keel-loop":
-        roots = [home / ".keel/receipts"]
+        roots = [state / "receipts" for state in keel_state_dirs(home)]
         if cwd is not None:
             roots.insert(0, cwd / ".keel/jobs")
     pending = [(root, 0) for root in roots[:32]]

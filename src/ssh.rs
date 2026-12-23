@@ -120,6 +120,19 @@ pub fn known_hosts_option() -> Option<String> {
     known_hosts_option_for(None)
 }
 
+/// Shared hardened OpenSSH options applied to every Keel SSH command.
+pub const STRICT_SSH_OPTIONS: &[&str] = &[
+    "StrictHostKeyChecking=yes",
+    "UpdateHostKeys=no",
+    "ControlPath=none",
+    "PermitLocalCommand=no",
+    "ClearAllForwardings=yes",
+    "ForwardAgent=no",
+    "ProxyCommand=none",
+    "ProxyJump=none",
+    "RemoteCommand=none",
+];
+
 /// Apply Keel's standard hardened OpenSSH flags to an existing command, preserving
 /// any custom `UserKnownHostsFile` configured for `identity` in `~/.ssh/config`.
 pub fn apply_strict_options_for(
@@ -133,25 +146,10 @@ pub fn apply_strict_options_for(
         "BatchMode=yes",
         "-o",
         &format!("ConnectTimeout={connect_timeout_secs}"),
-        "-o",
-        "StrictHostKeyChecking=yes",
-        "-o",
-        "UpdateHostKeys=no",
-        "-o",
-        "ControlPath=none",
-        "-o",
-        "PermitLocalCommand=no",
-        "-o",
-        "ClearAllForwardings=yes",
-        "-o",
-        "ForwardAgent=no",
-        "-o",
-        "ProxyCommand=none",
-        "-o",
-        "ProxyJump=none",
-        "-o",
-        "RemoteCommand=none",
     ]);
+    for opt in STRICT_SSH_OPTIONS {
+        command.args(["-o", opt]);
+    }
     if let Some(option) = known_hosts_option_for(identity) {
         command.args(["-o", &option]);
     }

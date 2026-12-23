@@ -60,7 +60,7 @@ export function floorEvidence(solo = false): Record<string, unknown> {
         ? {}
         : {
             control_plane: {
-              omnigent_host: "station",
+              host: "station",
               exposure: "tailscale-serve",
             },
             tracing: {

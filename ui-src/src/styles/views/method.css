@@ -1,4 +1,175 @@
 /* Method. Skill shelves, heatmap and coordinator sheets. */
+.method-benchmarks {
+  display: grid;
+  gap: 0.75rem;
+}
+.bench-body {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.85rem;
+}
+.bench-head-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+.bench-lead {
+  margin: 0;
+  color: var(--ink-soft, var(--ink-muted));
+  font: 400 var(--text-sm)/1.45 var(--sans);
+}
+.bench-live {
+  font: 500 var(--text-xs)/1.3 var(--sans);
+  color: var(--ink-muted);
+}
+.bench-before,
+.bench-running,
+.bench-after {
+  display: grid;
+  gap: 0.75rem;
+}
+.bench-inputs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(14rem, 100%), 1fr));
+  gap: 0.75rem;
+}
+.bench-field {
+  display: grid;
+  gap: 0.3rem;
+}
+.bench-field input,
+.bench-readonly {
+  min-height: 2.1rem;
+  padding: 0.35rem 0.6rem;
+  border: 1px solid var(--control-edge);
+  border-radius: var(--r-control);
+  background: var(--card);
+  color: var(--ink);
+  font: 400 var(--text-xs)/1.35 var(--mono);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.bench-task-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--hair);
+  border-radius: var(--r-panel);
+  background: var(--surface-raised);
+}
+.bench-task-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.6rem 0.75rem;
+  border-top: 1px solid var(--hair);
+}
+.bench-task-row:first-child {
+  border-top: none;
+}
+.bench-task-title {
+  display: grid;
+  gap: 0.15rem;
+  min-width: 0;
+}
+.bench-task-title strong {
+  font: 500 var(--text-sm)/1.3 var(--sans);
+  color: var(--ink);
+}
+.bench-swap {
+  flex: none;
+}
+.bench-limits {
+  margin: 0;
+}
+.bench-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+.bench-verdict-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.bench-headline {
+  margin: 0;
+  font: 600 var(--text-base, 1.05rem)/1.25 var(--sans);
+  color: var(--ink);
+}
+.bench-verdict-copy {
+  margin: 0.25rem 0 0;
+  color: var(--ink-soft, var(--ink-muted));
+  font: 400 var(--text-sm)/1.4 var(--sans);
+}
+.bench-history-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.bench-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--hair);
+  border-radius: var(--r-panel);
+  background: var(--surface-raised);
+}
+.bench-table {
+  width: 100%;
+  border-collapse: collapse;
+  font: 400 var(--text-xs)/1.4 var(--sans);
+}
+.bench-table th,
+.bench-table td {
+  text-align: left;
+  padding: 0.55rem 0.7rem;
+  border-top: 1px solid var(--hair);
+  vertical-align: middle;
+}
+.bench-table thead th {
+  border-top: none;
+  font-weight: 600;
+  color: var(--ink-muted);
+  background: var(--raised);
+}
+.bench-table .num {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.bench-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  white-space: nowrap;
+  color: var(--ink);
+}
+.bench-status.good {
+  color: var(--good);
+}
+.bench-status.warn {
+  color: var(--warn);
+}
+.bench-status.bad {
+  color: var(--bad);
+}
+.bench-details {
+  border-top: 1px solid var(--hair);
+  padding-top: 0.5rem;
+  display: grid;
+  gap: 0.5rem;
+}
+.bench-details summary {
+  cursor: pointer;
+  font: 500 var(--text-xs)/1.3 var(--sans);
+  color: var(--ink-muted);
+}
 .exp-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(22rem, 100%), 1fr));
@@ -10,10 +181,10 @@
   display: grid;
   gap: 0.55rem;
   align-content: start;
-  padding: 0.85rem;
-  background: var(--raised);
-  border: 1px solid var(--rule);
-  border-radius: var(--r-control);
+  padding: var(--card-pad);
+  background: var(--surface-raised);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-panel);
   min-width: 0;
 }
 .exp-card-head,
@@ -27,7 +198,7 @@
 .exp-card-head h3,
 .ph-card-head h3 {
   margin: 0;
-  font: 500 0.92rem/1.25 var(--sans);
+  font: 600 var(--text-sm)/1.25 var(--sans);
   color: var(--ink);
 }
 .exp-svg {
@@ -38,11 +209,11 @@
 }
 .exp-svg-label {
   fill: var(--ink-soft, var(--ink-muted));
-  font: 500 12px/1 var(--sans);
+  font: 500 var(--text-xs)/1 var(--sans);
 }
 .exp-svg-stat {
   fill: var(--ink);
-  font: 500 12px/1 var(--mono);
+  font: 500 var(--text-xs)/1 var(--sans);
   font-variant-numeric: tabular-nums;
 }
 .exp-track {
@@ -79,11 +250,11 @@
 .exp-runner-field :is(select, input) {
   min-height: 2rem;
   padding: 0.3rem 0.55rem;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--control-edge);
   border-radius: var(--r-control);
   background: var(--card);
   color: var(--ink);
-  font: 400 12.5px/1.3 var(--mono);
+  font: 400 var(--text-xs)/1.3 var(--mono);
 }
 .exp-actions {
   display: flex;
@@ -127,7 +298,7 @@
   align-items: baseline;
   justify-content: space-between;
   padding-bottom: 0.15rem;
-  font: 500 0.78rem var(--sans);
+  font: 500 var(--text-xs) var(--sans);
 }
 .shelf-tiles {
   display: flex;
@@ -142,7 +313,7 @@
   border: 1px solid transparent;
   background: var(--paper-2);
   box-shadow: none;
-  font: 0.75rem/1.35 var(--mono);
+  font: var(--text-xs)/1.35 var(--mono);
   text-align: start;
   white-space: normal;
   overflow-wrap: anywhere;
@@ -151,7 +322,7 @@
   justify-self: start;
   min-height: 1.5rem;
   padding: 2px 8px;
-  font-size: 0.75rem;
+  font-size: var(--text-xs);
 }
 .skill.heat-1 {
   background: color-mix(
@@ -177,7 +348,7 @@
 .skill.heat-4 {
   background: color-mix(
     in srgb,
-    var(--heat, var(--ink-muted)) 78%,
+    var(--heat, var(--ink-muted)) 95%,
     var(--card)
   );
   color: var(--paper);
@@ -193,6 +364,8 @@
 .dia.fan {
   min-width: 460px;
 }
+/* SVG user units, not screen pixels: each value offsets its diagram's
+   viewBox scale so labels render at the 12-13px steps of the type scale. */
 .dia.fan .node-title {
   font-size: 15px;
 }
@@ -225,7 +398,7 @@
 .mate-body h3 {
   margin-top: 0.2rem;
   color: var(--ink-muted);
-  font: 500 12px/16px var(--sans);
+  font: 500 var(--text-xs)/16px var(--sans);
 }
 @media (max-width: 860px) {
   .shelves {
@@ -235,26 +408,43 @@
 
 .retro-ledger {
   display: grid;
-  gap: 0.55rem;
-  padding: 0.6rem 0.8rem;
+  gap: 0.65rem;
+  padding: var(--card-pad);
   min-width: 0;
 }
 .retro-findings {
   width: 100%;
+  border-collapse: collapse;
+  font: 400 var(--text-sm) / 20px var(--sans);
   font-variant-numeric: tabular-nums;
 }
 .retro-findings th {
+  padding: 4px 8px 6px 0;
+  border-bottom: 1px solid var(--border-subtle);
   text-align: left;
   color: var(--ink-muted);
-  font-weight: 500;
+  font: 500 var(--text-xs) / 16px var(--sans);
+}
+.retro-findings td {
+  padding: 6px 8px 6px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.retro-findings tr:last-child > td {
+  border-bottom: 0;
 }
 button.link {
+  min-height: 0;
   border: 0;
   background: none;
   padding: 0;
   color: var(--accent);
   text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  text-underline-offset: 3px;
   cursor: pointer;
+}
+button.link:hover {
+  text-decoration-color: currentColor;
 }
 
 /* Method: attribution chips grouped by kind. */
@@ -269,7 +459,7 @@ button.link {
   gap: 8px;
 }
 .chip-group-label {
-  font: 500 11.5px/16px var(--sans);
+  font: 500 var(--text-xs)/16px var(--sans);
   color: var(--ink-muted);
 }
 
@@ -306,7 +496,7 @@ button.search-sessions {
   border-left: 1px solid var(--hair);
 }
 .tier-col h3 {
-  font: 500 0.82rem var(--sans);
+  font: 500 var(--text-xs) var(--sans);
 }
 .tier-tag {
   display: inline-block;
@@ -315,7 +505,8 @@ button.search-sessions {
   border-radius: 4px;
   background: var(--ink);
   color: var(--paper);
-  font: 500 0.75rem/1.5 var(--mono);
+  font: 500 var(--text-xs)/1.5 var(--sans);
+  font-variant-numeric: tabular-nums;
 }
 .tier-body {
   display: grid;
@@ -328,10 +519,10 @@ button.search-sessions {
   height: 15rem;
 }
 .memory .tier-name {
-  font-size: 13px;
+  font-size: var(--text-sm);
 }
 .memory .tier-note {
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 .sess {
   display: grid;
@@ -352,7 +543,7 @@ button.search-sessions {
 .sess h3 {
   padding: 0.2rem 0.6rem;
   color: var(--ink);
-  font: 500 0.9375rem var(--sans);
+  font: 500 var(--text-sm) var(--sans);
   letter-spacing: -0.015em;
 }
 .slug {
@@ -360,7 +551,7 @@ button.search-sessions {
   align-items: center;
   gap: 0.4rem;
   min-width: 0;
-  font: 0.75rem var(--mono);
+  font: var(--text-xs) var(--mono);
 }
 .sess .slug {
   padding: 0.2rem 0.6rem;
@@ -377,7 +568,7 @@ button.search-sessions {
   margin-left: auto;
   min-height: 1.35rem;
   padding: 0 0.45rem;
-  font: 500 12px var(--sans);
+  font: 500 var(--text-xs) var(--sans);
 }
 /* Beside an inspector, pair the tiers; on a phone, stack them. */
 @container memory-pane (max-width: 62rem) {
@@ -401,6 +592,38 @@ button.search-sessions {
     border-left: 0;
     border-top: 1px solid var(--hair);
   }
+}
+
+/* Method: compact triage summary strip above sheets. */
+.method-triage {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.9rem;
+  padding: 0.5rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: var(--r-panel);
+  background: var(--surface);
+}
+.triage-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.triage-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  min-height: 0;
+  color: inherit;
+  cursor: pointer;
+}
+.health-scope {
+  padding: 0.45rem 0 0;
+}
+.mates-scope {
+  grid-column: 1 / -1;
 }
 
 /* Method: guarded actions sit apart from the tabs and status. */
@@ -447,12 +670,12 @@ button.search-sessions {
   font-weight: 500;
 }
 .health-reading > span {
-  font-size: 0.86rem;
+  font-size: var(--text-xs);
 }
 .health-reading p {
   grid-column: 2 / -1;
   color: var(--ink-muted);
-  font-size: 0.86rem;
+  font-size: var(--text-xs);
 }
 @media (prefers-reduced-motion: no-preference) {
   .health-pop {
@@ -478,7 +701,7 @@ button.search-sessions {
   text-align: center;
 }
 .method-empty > h3 {
-  font: 500 16px/21px var(--sans);
+  font: 500 var(--text-lg)/21px var(--sans);
 }
 .method-empty > p {
   max-width: 28rem;
@@ -490,7 +713,7 @@ button.search-sessions {
 .method-empty details p {
   margin-top: 0.4rem;
   color: var(--ink-muted);
-  font-size: 0.86rem;
+  font-size: var(--text-xs);
 }
 .method-empty .run-action {
   justify-items: center;

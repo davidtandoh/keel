@@ -12,6 +12,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+#[cfg(feature = "ui")]
+include!("support/fixture_disk.rs");
+
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn workspace() -> PathBuf {
@@ -185,14 +188,24 @@ fn response_json(response: &str) -> Value {
 #[test]
 #[cfg(feature = "ui")]
 fn ui_serves_live_read_only_routes_and_stops_on_eof() {
-    let root = workspace();
+    let root = workspace().canonicalize().unwrap();
+    fs::create_dir(root.join("bin")).unwrap();
+    confine_disk_probes(&root.join("bin"));
     let forbidden = keel(&root)
         .args(["ui", "--bind", "0.0.0.0:0"])
         .output()
         .unwrap();
     assert!(!forbidden.status.success());
     assert!(String::from_utf8_lossy(&forbidden.stderr).contains("loopback"));
-    let (mut server, addr) = start_server(&mut keel(&root), &[]);
+    let mut server_cmd = keel(&root);
+    server_cmd.env(
+        "PATH",
+        format!(
+            "{}:/usr/bin:/bin:/usr/sbin:/sbin",
+            root.join("bin").display()
+        ),
+    );
+    let (mut server, addr) = start_server(&mut server_cmd, &[]);
     let get = |path: &str| get(addr, path);
     let get_json = |path: &str| response_json(&get(path));
     let start = std::time::Instant::now();
@@ -343,7 +356,7 @@ hosts:
   station:
     profile: station
     connection: {kind: local}
-    capabilities: [core, omnigent, tailnet-serve]
+    capabilities: [core, control-plane, tailnet-serve]
   worker:
     profile: linux-worker
     connection: {kind: ssh, identity: worker.example}
@@ -351,7 +364,7 @@ hosts:
     profile: linux-worker
     connection: {kind: ssh, identity: offline.example}
 topology:
-  control_plane: {omnigent_host: station, exposure: tailscale-serve}
+  control_plane: {host: station, exposure: tailscale-serve}
   tracing: {primary_host: station, retention_max_gb: 12, export_from: [worker]}
 glass: {adapter: omnigent}
 schedules:
@@ -366,6 +379,7 @@ fn ui_probes_hosts_in_parallel_and_serves_fast_routes_during_inspection() {
 
     let root = workspace().canonicalize().unwrap();
     fs::create_dir(root.join("bin")).unwrap();
+    confine_disk_probes(&root.join("bin"));
     fs::write(root.join("fleet.yaml"), UI_FLEET).unwrap();
     let ssh = root.join("bin/ssh");
     fs::write(
@@ -479,6 +493,7 @@ fn overview_reports_manifest_topology_versions_and_schedule_targets() {
 
     let root = workspace().canonicalize().unwrap();
     fs::create_dir(root.join("bin")).unwrap();
+    confine_disk_probes(&root.join("bin"));
     fs::create_dir(root.join("home/.codex")).unwrap();
     let projects: String = (0..10)
         .map(|n| format!("[projects.\"/missing/project-{n}\"]\n"))
@@ -725,7 +740,7 @@ fn ui_method_and_quota_cache_without_delaying_the_shell() {
         "## Local outline\nPRIVATE_BODY",
     )
     .unwrap();
-    let quota = root.join("bin/quota-axi");
+    let quota = root.join("bin/quota-adapter");
     fs::write(&quota, r#"#!/bin/sh
 set -eu
 [ "$*" = '--json --no-credential-refresh' ]
@@ -740,7 +755,8 @@ exit 1
     let mut command = keel(&root);
     command
         .env("PATH", root.join("bin"))
-        .env("KEEL_QUOTA_PROBE_MODE", "cli_only");
+        .env("KEEL_QUOTA_PROBE_MODE", "cli_only")
+        .env("KEEL_QUOTA_CMD", "quota-adapter");
     let (mut server, addr) = start_server(&mut command, &[]);
     let pending = std::thread::spawn(move || get(addr, "/api/quota"));
     let deadline = Instant::now() + Duration::from_secs(2);

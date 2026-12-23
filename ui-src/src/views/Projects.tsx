@@ -1,5 +1,5 @@
 // Workspace 5: the workshop bench, one dense card per repository.
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { plural, runTone, shellWord, stamp, words } from "../format";
 import { harnessName } from "../vocab";
 import {
@@ -14,6 +14,9 @@ import {
 import { useConsole, type Console } from "../console/store";
 import { BrandMark } from "../components/BrandMark";
 import { ChipGroup } from "../components/ChipGroup";
+import { ContextHubPanel } from "../components/ContextHubPanel";
+import { PatchLoopsPanel } from "../components/PatchLoopsPanel";
+import { OnDemandContextPanel } from "../components/OnDemandContextPanel";
 import { DomainIcon } from "../components/icons";
 import {
   Banner,
@@ -28,6 +31,33 @@ import {
 } from "../components/kit";
 import { RunAction } from "../components/RunAction";
 import { StatusIcon } from "../components/TraceStatus";
+import { persist, stored } from "../model";
+import { worktreeScan } from "../lib/worktrees";
+import { WorktreesPanel } from "./Worktrees";
+
+/** The Projects tab: repos (the bench) or worktrees & changes (P3-2). */
+export type ProjectsTab = "repos" | "worktrees";
+export const PROJECTS_TAB_KEY = "keel.projects.tab";
+const TAB_EVENT = "keel:projects-tab";
+const asTab = (value: unknown): ProjectsTab =>
+  value === "worktrees" ? "worktrees" : "repos";
+// The last tab asked for in this page, so navigation works even when
+// storage is denied and Projects mounts after the request.
+let requestedTab: ProjectsTab | null = null;
+const readTab = (): ProjectsTab =>
+  requestedTab ?? asTab(stored(PROJECTS_TAB_KEY, "repos"));
+
+/** Open Projects on its Worktrees tab (from a worker's details). */
+export function showWorktrees(c: Console) {
+  requestedTab = "worktrees";
+  // Persisting is optional; the event carries the destination itself.
+  persist(PROJECTS_TAB_KEY, "worktrees");
+  window.dispatchEvent(
+    new CustomEvent<ProjectsTab>(TAB_EVENT, { detail: "worktrees" }),
+  );
+  c.close();
+  c.show("projects");
+}
 
 function catalogInitCommand(repo: unknown, apply: boolean): string {
   const target = shellWord(String(repo || "."));
@@ -96,10 +126,7 @@ function proposalWords(project: Api, proposal: Api): [string, string] {
           "Add a line that starts with Context hub: to AGENTS.md or CLAUDE.md.",
         ];
   if (proposal.kind === "stage_0")
-    return [
-      "Set up the project basics",
-      "Agents work better with a short instructions file, one check script, structure tests and a lockfile.",
-    ];
+    return ["Set up the project basics", `${proposal.detail}.`];
   if (proposal.kind === "docs")
     return ["Fix the project docs", `Found ${proposal.detail}.`];
   return [proposal.title, proposal.detail];
@@ -271,7 +298,7 @@ export function openProject(c: Console, project: Api) {
                 <h4>{title}</h4>
                 <InfoTip
                   label={`About: ${title}`}
-                  text={`${proposal.title}. Priority P${proposal.priority}, ${words(proposal.kind)}. Suggested skill: ${proposal.suggested_skill}.`}
+                  text={`${proposal.title}. Priority P${proposal.priority}, ${words(proposal.kind)}.${proposal.suggested_skill ? ` Suggested skill: ${proposal.suggested_skill}.` : ""}`}
                 />
                 <span className="hint">
                   {urgency[proposal.priority] ?? "When you can"}
@@ -553,7 +580,10 @@ function NoProjects({ c }: { c: Console }) {
   );
 }
 
-/** Projects inside the selected factory, or every project when none is selected. */
+/**
+ * Projects inside the selected factory, or every project when none is selected.
+ * The API reports linked worktrees too; the Worktrees tab covers those.
+ */
 export function scopedProjects(c: Console): Api[] {
   const scope = c.e.factories.find((factory) => factory.id === c.factory);
   const paths: string[] = [
@@ -562,16 +592,7 @@ export function scopedProjects(c: Console): Api[] {
   ].filter(Boolean);
   return (c.e.projects?.projects ?? []).filter((project: Api) => {
     const pathStr = String(project.path ?? "");
-    const nameStr = String(project.name ?? "");
-    if (
-      project.kind !== "context_hub" &&
-      (/(^|\/)(keel-workers|\.treehouse|\.no-mistakes\/worktrees)(\/|$)/.test(
-        pathStr,
-      ) ||
-        /(^|\/)(keel-workers|wt-[^/]+)$/.test(nameStr))
-    ) {
-      return false;
-    }
+    if (project.is_linked_worktree === true) return false;
     return (
       !scope ||
       paths.some(
@@ -586,12 +607,29 @@ export function scopedProjects(c: Console): Api[] {
 
 export function ProjectsView() {
   const c = useConsole();
+  const [tab, setTabState] = useState<ProjectsTab>(readTab);
+  useEffect(() => {
+    const sync = (event: Event) =>
+      setTabState(
+        event instanceof CustomEvent ? asTab(event.detail) : readTab(),
+      );
+    window.addEventListener(TAB_EVENT, sync);
+    return () => window.removeEventListener(TAB_EVENT, sync);
+  }, []);
+  const setTab = (next: ProjectsTab) => {
+    requestedTab = next;
+    persist(PROJECTS_TAB_KEY, next);
+    setTabState(next);
+  };
   const [kind, setKind] = useState("all");
   const [lifecycle, setLifecycle] = useState("all");
   const [inactive, setInactive] = useState(false);
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
   const all = scopedProjects(c);
+  // Worktrees honour the factory filter exactly as Repos do.
+  const worktreeScope = c.factory ? all : undefined;
+  const worktreeCount = worktreeScan(c.e, worktreeScope).total;
   const matches = (filter: string) => (project: Api) =>
     filter === "all" ||
     (filter === "attention"
@@ -639,7 +677,40 @@ export function ProjectsView() {
               text="The workshop bench: every repo in your workspace, how ready it is for agents, and what to fix first."
             />
           </span>
-          {all.length > 0 && (
+          <ChipGroup
+            role="tablist"
+            aria-label="Projects view"
+            className="proj-tabs"
+          >
+            {(
+              [
+                ["repos", "Repos", all.length],
+                ["worktrees", "Worktrees", worktreeCount],
+              ] as const
+            ).map(([value, label, count]) => (
+              <button
+                key={value}
+                type="button"
+                role="tab"
+                id={`proj-tab-${value}`}
+                aria-controls={`proj-panel-${value}`}
+                aria-selected={tab === value}
+                tabIndex={tab === value ? 0 : -1}
+                onClick={() => setTab(value)}
+                onKeyDown={(event) => {
+                  if (event.key !== "ArrowRight" && event.key !== "ArrowLeft")
+                    return;
+                  event.preventDefault();
+                  const next = value === "repos" ? "worktrees" : "repos";
+                  setTab(next);
+                  document.getElementById(`proj-tab-${next}`)?.focus();
+                }}
+              >
+                {label} · {count}
+              </button>
+            ))}
+          </ChipGroup>
+          {tab === "repos" && all.length > 0 && (
             <>
               <ChipGroup role="group" aria-label="Filter projects">
                 {FILTERS.map(([value, label]) => {
@@ -695,7 +766,23 @@ export function ProjectsView() {
             </>
           )}
         </header>
-        <div className="bench scroll">
+        {tab === "worktrees" && (
+          <div
+            className="bench-worktrees scroll"
+            role="tabpanel"
+            id="proj-panel-worktrees"
+            aria-labelledby="proj-tab-worktrees"
+          >
+            <WorktreesPanel c={c} scope={worktreeScope} />
+          </div>
+        )}
+        <div
+          className="bench scroll"
+          role="tabpanel"
+          id="proj-panel-repos"
+          aria-labelledby="proj-tab-repos"
+          hidden={tab !== "repos"}
+        >
           {shown.map((project) => (
             <ProjectCard
               key={project.path ?? project.name}
@@ -709,6 +796,9 @@ export function ProjectsView() {
           )}
         </div>
       </article>
+      <ContextHubPanel active={c.view === "projects"} />
+      <PatchLoopsPanel active={c.view === "projects"} />
+      <OnDemandContextPanel active={c.view === "projects"} />
     </section>
   );
 }

@@ -38,7 +38,7 @@ impl Fixture {
         fs::write(
             self.0.join("fleet.yaml"),
             format!(
-                "schema_version: '2'\nrung: 3\nhosts:\n  station:\n    profile: station\n    connection: {{kind: local}}\n    resources: {{spotlight_exclude_managed_dirs: true}}\ntopology:\n  control_plane: {{omnigent_host: station, exposure: localhost}}\nagent_profiles:\n  - {{id: claude-work, harness: claude, label: Work, config_dir: '~/.claude-work'}}\n  - {{id: codex-work, harness: codex, label: Codex Work, config_dir: '~/.codex-work'}}\nfront_door: {{adapter: grok-bot, enabled: true}}\n{method_line}"
+                "schema_version: '2'\nrung: 3\nhosts:\n  station:\n    profile: station\n    connection: {{kind: local}}\n    resources: {{spotlight_exclude_managed_dirs: true}}\ntopology:\n  control_plane: {{host: station, exposure: localhost}}\nagent_profiles:\n  - {{id: claude-work, harness: claude, label: Work, config_dir: '~/.claude-work', sync_method: true}}\n  - {{id: codex-work, harness: codex, label: Codex Work, config_dir: '~/.codex-work', sync_method: true}}\nfront_door: {{adapter: external-relay, enabled: true}}\n{method_line}"
             ),
         )
         .unwrap();
@@ -89,7 +89,7 @@ fn fleet_sync_previews_then_applies_without_touching_credentials() {
     fs::create_dir_all(fixture.0.join("pak/global-instructions")).unwrap();
     fs::write(
         fixture.0.join("pak/global-instructions/core.md"),
-        "# Agent Kit global rules\n",
+        "# Shared global rules\n",
     )
     .unwrap();
     let home = fixture.0.join("home");
@@ -138,12 +138,12 @@ fn fleet_sync_previews_then_applies_without_touching_credentials() {
     assert!(
         fs::read_to_string(home.join(".claude-work/CLAUDE.md"))
             .unwrap()
-            .contains("# Agent Kit global rules")
+            .contains("# Shared global rules")
     );
     assert!(
         fs::read_to_string(home.join(".codex-work/AGENTS.md"))
             .unwrap()
-            .contains("agent-kit:codex-global:begin")
+            .contains("keel:method:codex-global:begin")
     );
     if cfg!(target_os = "macos") {
         assert!(home.join(".npm/.metadata_never_index").is_file());
@@ -327,7 +327,7 @@ impl Drop for Server {
 fn front_door_reads_only_aggregate_outbox_and_rejects_post() {
     let fixture = Fixture::new();
     fixture.fleet(false);
-    let state = fixture.0.join("home/.local/state/firstmate-grokbot-relay");
+    let state = fixture.0.join("home/.local/state/external-relay");
     fs::create_dir_all(&state).unwrap();
     let db = state.join("outbox.db");
     let sql = format!(
@@ -383,10 +383,105 @@ fn front_door_reads_only_aggregate_outbox_and_rejects_post() {
             .ends_with('Z')
     );
     assert!(!actual_schema.to_string().contains("SECRET BODY"));
-    let neutral = fixture.0.join("home/.local/state/external-relay");
-    fs::rename(state, neutral).unwrap();
-    let report = fixture.json(&["front-door", "status", "--config", "fleet.yaml", "--json"]);
+    // Another state directory works when configured.
+    fs::rename(state, fixture.0.join("home/relay-state")).unwrap();
+    let report = front_door(&fixture, &[("KEEL_FRONT_DOOR_STATE_DIR", "~/relay-state")]);
     assert_eq!(report["outbox"], actual_schema["outbox"]);
+}
+
+fn front_door(fixture: &Fixture, env: &[(&str, &str)]) -> Value {
+    let output = fixture
+        .command()
+        .args(["front-door", "status", "--config", "fleet.yaml", "--json"])
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn front_door_liveness_needs_published_evidence_not_a_process_name() {
+    let fixture = Fixture::new();
+    fixture.fleet(false);
+    let state = fixture.0.join("home/.local/state/external-relay");
+    fs::create_dir_all(&state).unwrap();
+    // An unrelated process with a relay-like script name is not evidence.
+    let script = fixture.0.join("relay.py");
+    fs::write(&script, "input()\n").unwrap();
+    let mut process = Command::new("python3")
+        .arg(&script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let live = |env: &[(&str, &str)]| {
+        let report = front_door(&fixture, env);
+        assert_eq!(report["status"], "available", "{report}");
+        report["relay_process_live"] == true
+    };
+    let status = state.join("status.json");
+    let record = format!("{{\"pid\": {}}}", process.id());
+    let unpublished = live(&[]);
+    fs::write(&status, &record).unwrap();
+    let published = live(&[]);
+    // The PID started after this record was written, so it was reused.
+    fs::File::options()
+        .write(true)
+        .open(&status)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+    let reused = live(&[]);
+    let custom = fixture.0.join("home/custom.json");
+    fs::write(&custom, &record).unwrap();
+    let configured = live(&[("KEEL_FRONT_DOOR_STATUS_FILE", "~/custom.json")]);
+    drop(process.stdin.take());
+    process.wait().unwrap();
+    let exited = live(&[("KEEL_FRONT_DOOR_STATUS_FILE", "~/custom.json")]);
+    fs::write(&custom, "not json").unwrap();
+    let malformed = live(&[("KEEL_FRONT_DOOR_STATUS_FILE", "~/custom.json")]);
+    assert_eq!(
+        [
+            unpublished,
+            published,
+            reused,
+            configured,
+            exited,
+            malformed
+        ],
+        [false, true, false, true, false, false]
+    );
+}
+
+#[test]
+fn front_door_health_endpoint_is_loopback_only() {
+    let fixture = Fixture::new();
+    fixture.fleet(false);
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/health", server.local_addr().unwrap());
+    let reply = std::thread::spawn(move || {
+        let (mut stream, _) = server.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        line
+    });
+    let up = front_door(&fixture, &[("KEEL_FRONT_DOOR_HEALTH_URL", url.as_str())]);
+    assert_eq!(up["relay_process_live"], true, "{up}");
+    assert!(reply.join().unwrap().starts_with("GET /health "));
+    let down = front_door(&fixture, &[("KEEL_FRONT_DOOR_HEALTH_URL", url.as_str())]);
+    assert_eq!(down["relay_process_live"], false);
+    let remote = front_door(
+        &fixture,
+        &[("KEEL_FRONT_DOOR_HEALTH_URL", "https://relay.example/health")],
+    );
+    assert_eq!(remote["status"], "unavailable");
 }
 
 #[test]

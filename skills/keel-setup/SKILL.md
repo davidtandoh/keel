@@ -11,7 +11,7 @@ credentials in the operator's secret provider.
 ## 1. Preview local onboarding
 
 1. Run `keel --version`. If the binary is missing, follow the
-   [build instructions](../../README.md#build-and-run).
+   [build instructions](../../README.md#build-from-source).
 2. For a new workspace with no manifest, use the
    [discovery path](../../docs/context.md) to preview local projects and
    tools. For a profile, knowledge base and registration instructions,

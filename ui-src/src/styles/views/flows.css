@@ -5,8 +5,8 @@
   padding: 0.45rem 0.6rem;
 }
 .turn.is-current {
-  border-color: var(--accent);
-  box-shadow: inset 0 0 0 1px var(--accent);
+  border-color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--ink);
 }
 .turn pre {
   max-height: 13rem;
@@ -49,7 +49,7 @@
   align-items: center;
   gap: 0.25rem;
   color: var(--ink-muted);
-  font-size: 0.72rem;
+  font-size: var(--text-xs);
 }
 .trace-kpis dd {
   margin: 0;
@@ -138,7 +138,7 @@
   line-clamp: 3;
   overflow: hidden;
   color: var(--ink);
-  font: 500 0.9rem/1.35 var(--sans);
+  font: 500 var(--text-sm)/1.35 var(--sans);
 }
 .trace-row-facts {
   grid-column: 2;
@@ -147,7 +147,7 @@
   flex-wrap: wrap;
   gap: 0 0.6rem;
   color: var(--ink-muted);
-  font: 0.86rem/1.4 var(--sans);
+  font: var(--text-xs)/1.4 var(--sans);
   font-variant-numeric: tabular-nums;
 }
 .harness-icon {
@@ -158,7 +158,7 @@
   border: 1px solid var(--rule);
   border-radius: var(--r-chip);
   color: var(--ink-soft);
-  font: 500 0.86rem/1 var(--sans);
+  font: 500 var(--text-xs)/1 var(--sans);
 }
 
 /* Pipeline canvas dashed ring for unconfigured parts. */
@@ -242,7 +242,7 @@
 }
 .conduit .hop.warn .slab,
 .conduit .hop.bad .slab {
-  stroke: color-mix(in srgb, currentColor 55%, var(--card));
+  stroke: color-mix(in srgb, currentColor 28%, var(--rule));
 }
 .conduit .hop.off .slab {
   fill: var(--card);
@@ -262,14 +262,19 @@
   stroke: var(--rule);
 }
 .conduit .node-title {
-  font: 600 13px var(--sans);
+  font: 600 var(--text-sm) var(--sans);
 }
 .conduit .node-status,
 .conduit .node-caption {
-  font: 500 12.7px var(--sans);
+  font: 500 var(--text-sm) var(--sans);
 }
 .conduit .node-caption {
   font-weight: 400;
+}
+/* A healthy part reads in quiet ink beside its green tick, so only a part
+   that needs attention carries colour in its words. */
+.conduit .hop.good .node-status {
+  fill: var(--ink-soft);
 }
 .conduit-health,
 .conduit-status {
@@ -279,7 +284,7 @@
 }
 .conduit-health {
   color: var(--ink-soft);
-  font-size: 0.9rem;
+  font-size: var(--text-sm);
 }
 
 /* Pipeline part inspector. */
@@ -349,7 +354,7 @@ ul.conduit-issues {
 .trace-detail-head h3 {
   flex: 1 1 9rem;
   min-width: 0;
-  font: 500 1.05rem/1.35 var(--sans);
+  font: 500 var(--text-md)/1.35 var(--sans);
   text-wrap: wrap;
   overflow-wrap: anywhere;
 }
@@ -358,7 +363,7 @@ ul.conduit-issues {
   flex-wrap: wrap;
   gap: 0.15rem 0.9rem;
   color: var(--ink-muted);
-  font-size: 0.86rem;
+  font-size: var(--text-xs);
 }
 .trace-empty {
   display: grid;
@@ -370,7 +375,7 @@ ul.conduit-issues {
   text-align: center;
 }
 .trace-empty h3 {
-  font: 500 1.15rem/1.35 var(--sans);
+  font: 500 var(--text-lg)/1.35 var(--sans);
 }
 .trace-empty p {
   margin: 0;
@@ -446,7 +451,8 @@ ul.conduit-issues {
 .trace-axis {
   padding: 0.4rem 0.35rem;
   color: var(--ink-muted);
-  font: 0.7rem var(--mono);
+  font: var(--text-xs) var(--sans);
+  font-variant-numeric: tabular-nums;
 }
 .trace-axis > div {
   display: flex;
@@ -497,7 +503,7 @@ ul.conduit-issues {
   outline-offset: -2px;
 }
 .trace-step-name {
-  font-size: 0.75rem;
+  font-size: var(--text-xs);
   display: flex;
   align-items: center;
   gap: 0.35rem;
@@ -505,7 +511,7 @@ ul.conduit-issues {
 }
 .trace-step-name small {
   color: var(--step-color);
-  font-size: 0.7rem;
+  font-size: var(--text-xs);
 }
 .trace-step-name > span {
   overflow-wrap: normal;
@@ -519,7 +525,7 @@ ul.conduit-issues {
 }
 .trace-lane > .mono {
   text-align: right;
-  font-size: 0.75rem;
+  font-size: var(--text-xs);
 }
 .trace-track {
   width: 100%;
@@ -566,7 +572,7 @@ ul.conduit-issues {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 0.35rem;
-  font-size: 0.8rem;
+  font-size: var(--text-xs);
 }
 .trace-step-detail dt {
   color: var(--ink-muted);
@@ -576,5 +582,5 @@ ul.conduit-issues {
 }
 .trace-step-detail p {
   white-space: pre-wrap;
-  font-size: 0.75rem;
+  font-size: var(--text-xs);
 }

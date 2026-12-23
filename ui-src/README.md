@@ -11,7 +11,8 @@ Fleet API ─► console/store ─► instrument strip + workspace bar
                   │
                   ├─► nine workspaces ─► stage engine (WebGL, canvas, SVG)
                   ├─► inspector drawer ─► Plan / Confirm
-                  └─► WorkerDock ─► TerminalSurface ─► session backend
+                  ├─► Overview ─► milestones and worker activity
+                  └─► WorkerDock chips ─► Workers detail ─► WorkerPane
 ```
 
 The evidence store feeds shared surfaces. Views load optional details
@@ -19,6 +20,12 @@ through the bounded API client. **Machines → Fleet freshness** reads
 `GET /api/fleet-freshness` on open and refresh. It shows recorded checks
 across all workers, independent of live roster filters. See the
 [export contract](../docs/specs/09-fleet-freshness.md) for limits.
+
+On other pages, each pinned worker opens its detail on Workers. The dock
+and detail share `WorkerPane`. A pinned pane stays mounted across page changes
+so it can report a pending nudge and clear the mark after acknowledgement.
+Workers also offers milestones under ⋯ when the selected factory has any.
+Open **Details → Continue in your terminal** to copy a resume command.
 
 Studio reads existing API contracts. The dock opens read-only. Terminal
 input requires local consent and a server `mode_change` grant. Disconnects
@@ -90,8 +97,17 @@ motion clock drives all animation; it stops for reduced motion and for a hidden
 page, and still paints one frame so data changes stay visible.
 
 Keys `1` to `9` open the workspaces, and `#/<view>` links open one directly.
-`R` refreshes, `⌘K` or `/` opens search,
-and `Esc` closes the drawer. The console opens in the dark theme; the choice
+`R` refreshes, `⌘K` or `/` opens search, and `Esc` closes the drawer.
+Press `?` to see the Workers shortcuts. Fields keep their own keys.
+
+On Workers, `/` focuses the active filter. Machine and Harness limit the
+worker counts. Failed scans stay visible under All and do not count as workers.
+Use `j` and `k` to move through visible rows. Use `n` and `N` to cycle through
+Needs you in either direction. Both wrap at the ends. Below 1100 px, press
+`Enter` to open the full-width detail. In the detail, `R` focuses Nudge when
+available, `T` opens the confirmation dialog, and `Esc` returns to the row.
+
+The console opens in the dark theme; the choice
 persists in local storage. `src/styles.css` imports the modules in cascade order:
 `tokens.css`, `base.css`, `chrome.css`, `stage.css`, the modules in `styles/views/`,
 then `motion.css`. Keep the shared drawer and narrow-screen grids in

@@ -92,6 +92,17 @@ converged stack shared by Omnigent and KiroCrew:
 - **Persistent Worker Dock:** Resizable bottom or right dock (plus fullscreen
   pop-out) keeping the active fleet tab visible. Supports pinning **1 to 4
   workers** side-by-side in split/watch layout.
+- **Workers detail pane (Workers redesign W3):** On **Workers**,
+  selecting a row opens that worker in a detail pane. At `1100px` and wider,
+  the pane sits beside the full-height list. Below `1100px`, the pane is a
+  full-width view, and **‹ Workers** returns focus to the originating row.
+  The detail pane and the Worker Dock render the same `WorkerPane`: identity
+  header, decision, control line, nudge receipt, folded activity, and a
+  **Details** disclosure for identifiers, lease details and terminal attach.
+  While a detail is open, the dock is hidden on **Workers** and pinned workers
+  appear as a **Pinned · n** switcher in the detail header. On other pages,
+  the dock is the pinned-workers tray. A row selection does not pin a worker;
+  **Pin** and **Take control** do.
 - **`⌘K` Command Palette:** Fuzzy-jump to any host, repository, worker, failing
   check, or dry-run-first `Plan → Confirm` command in two keystrokes.
 - **Real-time Push:** Server-Sent Events (`/api/events`) stream fleet status,
@@ -165,7 +176,94 @@ Browsers connect **only** to `keel ui`:
    - Re-locks terminal stdin (`Watch Mode`), writes `worker.takeover.end`, and
      optionally accepts a one-line continuation instruction or resumes loop
      ticks.
-4. **Lightweight Nudge / Interrupt:** Separate guarded action (`POST /api/workers/{worker_id}/nudge`) for sending a single prompt or `SIGINT` without entering full TTY takeover; also emits a receipt.
+4. **Lightweight Nudge:** Separate guarded action
+   (`POST /api/workers/{worker_id}/nudge`, body
+   `{"text": "…", "client_message_id": "…"}`) that types one prompt into the
+   worker's session without entering full TTY takeover. Amended for issue 223:
+   - Only the strict local operator session (loopback host, origin, cookie and
+     `X-Keel-Token`) may nudge. A tailnet bearer token, a read-only server or
+     an unauthenticated caller is refused, and a refusal writes no receipt.
+   - `text` is trimmed, non-empty, at most 4,000 UTF-8 bytes, and contains no
+     control character other than newline. It reaches the backend on stdin
+     (`tmux load-buffer -` then a bracketed `paste-buffer`), never on a
+     command line, locally or over plain SSH with no remote daemon.
+   - `client_message_id` (1–128 of `A-Z a-z 0-9 - _ . :`) makes retries
+     idempotent per worker: a repeat returns the recorded receipt and never
+     sends again. Reusing it for different text is a `409`.
+   - The receipt carries `message_id`, `worker_id`, `host`, `backend`,
+     `transport` (`local` | `ssh`), `status`, `evidence`, `sent_utc`,
+     `confirmed_utc` and an optional short `reason`. `delivered` needs
+     `backend_ack` or `activity_match` (a later event carrying the
+     `message_id`, or a new user event whose whole text equals the message).
+     `sent` means the write succeeded (`write_only`). `failed` means nothing
+     was written (`none`). `unknown` means the outcome cannot be established;
+     `sent` and `unknown` become `delivered` only on positive evidence, which
+     a retry with the same `client_message_id` checks. An event with another
+     message ID cannot confirm delivery through matching text.
+   - Each nudge appends a write-ahead `unknown` line and then its final
+     receipt to `~/.keel/nudges/receipts.jsonl` (owner-only, bounded at
+     4 MiB). The prompt is kept only as a SHA-256 digest of its
+     whitespace-normalized text plus its byte length.
+   - `/api/auth/session` lists `nudge_hosts` for the authenticated operator:
+     hosts whose `session_backend` is `auto` or `tmux`. Studio shows Nudge only
+     for those hosts.
+5. **Work summaries in the Activity feed:** Consecutive tool, thought,
+   status and error events between conversation events (`user`, assistant
+   `output`) fold into one collapsed native `<details>` line,
+   `{n} events · Worked for {duration}` (`1 event` when singular). The
+   duration is omitted when any timestamp is missing or out of order. A run
+   containing a failed result shows the word `error` and the failed glyph on
+   its summary line. Expansion is kept per run while the dock is open and
+   resets for another worker. The Conversation and Tools filters retain the
+   shared worker detail behavior: matching events render unfolded.
+6. **Structured decisions (amended for issue 222):** A decision item in
+   `GET /api/decisions` may carry optional fields. Old clients ignore them.
+   A card without them renders as before.
+   - `priority`: `p0` (the work is stopped until a person answers, shown as
+     **Urgent**), `p1` or `p2` (**Soon**), `p3` (**Can wait**). Without it,
+     the word comes from `severity`.
+   - `context`: a short plain-language paragraph. It replaces the derived
+     `why` line on the card.
+   - `recommendation`: `{option_id?, text}`. It marks at most one option.
+     An `option_id` that names no option is dropped. Without options, `text`
+     shows as quiet `Recommended: …` text.
+   - `options`: at most six (keys A–F), unique by `id`, each
+     `{id, label, detail?, kind, action_id?, action_params?, reply_text?}`.
+     `kind: action` opens the existing Plan → Confirm path, so a cancelled
+     plan sends nothing. `kind: reply` sends `reply_text` through the nudge
+     sender (item 4). Studio offers reply options only when it can deliver
+     to that worker's host.
+   - `allow_free_text`: Studio shows one `Answer or details…` field only
+     when this is `true` and reply delivery is available. An answer is
+     trimmed, non-empty and at most 2,000 UTF-8 bytes. It is sent as a
+     nudge and shows the nudge receipt states.
+   - `worker_ref` `{host, worker_id}`, `about`, `evidence`
+     `{derived_from, complete}` and `asked_utc` (normalized to UTC; an
+     unparseable value is dropped).
+   - Keel declares options only for decisions it owns. A pending MCP
+     proposal offers Approve (recommended) and Dismiss at `p2`. A milestone
+     loop that awaits a person is `p0`.
+   - A worker in `needs_captain` becomes a `keel_worker` question
+     (`worker:{host}:{pid}`, `p0`) when the cached roster is fresh and no
+     other decision names that worker. Keel reads only the lifecycle state
+     and the structured `current_action`. It never parses choices from
+     terminal text, so the question sets `evidence.complete: false` and has
+     no options. Partial evidence always removes options.
+   - The queue sorts by priority (a missing priority ranks as `urgent` → `p0`,
+     `warning` → `p1`, other → `p3`), then the oldest `asked_utc` (undated
+     last), then `id`. The Overview banner, the rail badge, Decisions and the
+     Worker Dock read one queue. An answer record
+     `{decision_id, selected_option_id?, text?, later?, answered_utc,
+     delivery?}` is shared by every card for that decision. An answer never
+     resolves a decision; only an action receipt or the worker's own state
+     does.
+   - Keys A–F pick an option and Enter runs it while focus is in the card
+     and not in a text field. Option rows are a `radiogroup`, `Recommended`
+     is text, key hints are `aria-hidden` with `aria-keyshortcuts` on each
+     row, and the receipt is `aria-live="polite"`.
+   - The `keel_decisions` MCP projection adds only typed values: `priority`,
+     `asked_utc`, `option_kinds`, `has_recommendation`, `allow_free_text`
+     and `evidence` with allowlisted sources. It copies no decision text.
 
 ---
 
@@ -213,3 +311,33 @@ Browsers connect **only** to `keel ui`:
    Rust trait, SSH/Tailscale loopback proxy, and `/api/workers/{id}/terminal`.
 4. **Slice 1D — Audited Takeover & Loop Pause:** Implement `takeover`,
    `handback`, `nudge` endpoints, receipt logging, and `keel loop` pause lock.
+
+
+### PR 226/227 consolidation
+
+The consolidation retains the shared `WorkerPane` introduced by PR 262.
+`ActivityFeed` uses its existing `activityRuns` grouping and duration rules.
+Conversation and Tools remain unfolded filters. Expansion persists across
+polls, filters and view switches for the same worker. The renderer uses neutral
+surfaces and hairlines, plain labels and 6px status dots instead of colored
+row fills or label pills.
+
+PR 237 already supplied the structured decision cards and shared nudge sender.
+The backend now emits their field names through flattened `Structured` values.
+The JSON serialization, UTC normalization, partial-evidence and MCP projection
+tests in `decisions.rs` and `mcp.rs` verify that boundary. The fresh-roster test
+in `ui.rs` covers worker questions without another live probe.
+
+The nudge tests cover local and SSH receipts, idempotent replay after a crash,
+input refusal, literal stdin delivery and message-ID correlation. The separate
+nudge route replaces the old 501 stub. Worker-control tests still reject a
+nudge on the takeover/handback handler; the operator-auth tests cover the new
+route. Existing takeover and emergency-stop assertions remain unchanged.
+
+`ActivityFeed.test.tsx` covers independent expansion and refresh persistence.
+`activityRuns.test.ts` retains grouping, timestamps, duration and error coverage.
+`UpliftPhase2.test.tsx` covers receipt states, retry IDs and worker changes.
+`worker-dock-nudge.spec.ts`, `workers-detail.spec.ts` and
+`workers-decision.spec.ts` cover keyboard behavior and both themes. The latter
+two retain PR 262's detail and decision checks. PR 227's duplicate UI and contrast
+fixture changes are excluded.

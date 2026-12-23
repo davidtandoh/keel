@@ -1,6 +1,6 @@
 # 33 · Retro vocabulary, 1-click Pin to Eval, and skill-to-trace attribution
 
-Status — Implemented
+Status — Approved
 
 Decision record — ADR-0034
 
@@ -25,5 +25,44 @@ The internal `backpass` name is opaque to first-time readers, `backpass dataset`
 
 ## Verification
 
-- `cargo test --locked --test spec33_retro_ratchet` passes (`keel retro` + `keel backpass` parity, 5-harness dataset export, `retro.pin_trace` deduplication & symlink refusal, `GET /api/retro` attribution).
-- `ui-src` `npm run typecheck`, `npm test`, and `npm run build` pass with zero errors.
+- Verify CLI parity, dataset export, pin deduplication and symlink refusal with `tests/spec33_retro_ratchet.rs`.
+- Verify the Studio changes with its typecheck, tests and build.
+
+## Daily digest extension addendum
+
+The extension is owner-approved for the January v1 cut on 2026-12-20. Existing aliases remain unchanged in this work.
+
+The digest accepts either a UTC calendar date or a rolling 24-hour window.
+It replaces one dated Markdown and JSON result in the Keel state directory.
+With no date argument it uses the previous complete UTC day, including for
+scheduled runs. Explicit current or future dates are marked partial. Rolling
+windows use a separate `-window-24h` filename suffix.
+Reports record timezone, source status and covered and missing hosts. Missing
+or unreadable evidence is unknown coverage, never proof of zero activity.
+Trace reads must expose truncation or exhaust pagination, including beyond
+50 traces. Local hygiene is explicitly labelled “this host only”.
+
+Scheduled Retro jobs invoke the resolved absolute Keel executable with
+`retro digest`. Renderers warn and skip kinds without an implemented provider.
+Validation covers empty, unreadable and truncated evidence, 51 traces,
+per-day replacement, and render-only launchd and systemd output.
+
+The implementation uses a bounded local inventory and the existing authenticated
+MLflow reader, plus local harness sessions as a separate source.
+Local trace inventory bounds are 512 directory entries, 256 accumulated traces,
+and the existing byte and span budgets. MLflow pages at up to 100 rows per
+request, with a ten-page and 1,000-row bound. Remaining pages are reported as
+truncation. Unknown timestamps also make coverage
+partial. Loop receipts use file modification time; the frozen-finding ledger
+is a current snapshot rather than a dated event stream. Remote hosts remain
+unknown without per-host verification. No SSH host collection is attempted.
+
+Offline acceptance tests live in `tests/retro_digest.rs`, the Retro scheduler
+case in `tests/ops_lifecycle.rs`, and Setup Hub schedule tests. These tests do
+not install or load scheduled units.
+
+Validation results belong in the implementation handoff.
+
+## Reopened for the January v1 cut
+
+The owner approved reopening this specification on 2026-12-20 for the January v1 cut: daily Retro digest coverage, time windows, source diagnostics and schedule correctness. Set the status back to Implemented when this work merges.

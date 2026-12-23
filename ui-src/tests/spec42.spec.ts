@@ -102,7 +102,7 @@ const WORKSPACES: {
   { view: "workers", marks: ["claude", "codex", "monogram"], icons: [] },
   { view: "flows", marks: ["claude", "codex", "mlflow"], icons: [] },
   { view: "decisions", marks: ["codex", "macos"], icons: ["lock"] },
-  { view: "method", marks: ["firstmate"], icons: ["l1", "experiment"] },
+  { view: "method", marks: ["coordinator"], icons: ["l1", "experiment"] },
   {
     view: "method",
     press: "Memory",
@@ -271,8 +271,11 @@ test("a project shows worktree, catalog and evaluation icons in its details", as
 test("a decision marks its machines, agent and next step", async ({ page }) => {
   await open(page, "decisions", "light");
   const queue = page.locator("#decisions");
+  // P2-2: the source and machines are quiet text with their marks.
   await expect(
-    queue.locator(".pill", { hasText: "Target" }).locator("svg"),
+    queue
+      .locator(".decision-source-part", { hasText: "Target" })
+      .locator("svg"),
   ).toHaveAttribute("data-brand", "macos");
   await expect(
     queue.locator(".pill", { hasText: "Urgent" }).locator("svg"),

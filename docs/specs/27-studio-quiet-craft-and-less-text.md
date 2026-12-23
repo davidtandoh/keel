@@ -25,6 +25,21 @@ Keel Studio views (`Overview`, `Method`, `Flows`, `Matrix`, `Projects`, `Workers
 
 - Align Light Mode to warm stone (`--paper: #f5f5f4`, `--card: #ffffff`, `--ink: #181d16`, `--rule: rgba(24, 29, 22, 0.12)`) and Dark Mode to warm charcoal (`--paper: #10120f`, `--card: #181a17`, `--ink: #f1f0ec`), keeping valid six-digit `--gl-*` hex tokens for `Floor.tsx`.
 
+### 4. Theme contrast gate (#224)
+
+- Run the [contrast matrix](../../ui-src/src/styles/contrast-gate.test.ts) in
+  `pnpm test`. Check Light and Dark. System selects one of these themes.
+- Require a contrast ratio of at least 4.5:1 for text. Require at least 3:1
+  for field edges, keyboard focus indicators, state glyphs and machine marks.
+  Composite translucent colours over their actual backgrounds. Include the
+  machine wash and the selected and tinted surfaces in the matrix.
+- Pair each new colour in `tokens.css` with its surfaces or record an explicit
+  exemption and reason. Check scoped aliases against the same roles.
+  Compound shadows are not standalone colours.
+- Keep a readable state label or text alternative alongside each indicator.
+  The menu bar distinguishes governor bands by symbol. The report prints
+  the band beside its dot.
+
 ## Verification
 
 - `pnpm run typecheck`, `pnpm exec vitest run` (covering `<InfoTip>` and `ActivityTimeline`), `pnpm run build`, and `pnpm exec playwright test` all pass under `keel/ui-src`.

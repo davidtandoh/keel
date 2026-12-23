@@ -1,4 +1,10 @@
-import { useRef, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   Check,
   CircleAlert,
@@ -10,6 +16,7 @@ import {
   ActivityTimeline,
   timelineStatus,
 } from "../components/ActivityTimeline";
+import { StagePipeline } from "../components/StagePipeline";
 import { AddMachineModal } from "../components/AddMachineModal";
 import { BrandMark } from "../components/BrandMark";
 import { DomainIcon, type DomainIconName } from "../components/icons";
@@ -18,34 +25,39 @@ import { HostMark, hostOs } from "../components/PeerHealth";
 import { RunAction } from "../components/RunAction";
 import { StartWorker } from "../components/StartWorker";
 import {
-  actionableDecisionGroups,
-  decisionItems,
-  noticeDecisionGroups,
   openDoctor,
   openGovernor,
   openHost,
   openHostRecovery,
+  workerDecision,
 } from "../console/inspectors";
 import {
   HARNESS_TOOLS,
-  declaredHosts,
-  dispatchState,
-  extraDecisionMcpProposals,
-  hardware,
-  inFactory,
-  incompleteDecisionCoverage,
+  escalates,
   pendingMcpProposals,
-  providers,
   spawnWords,
   type Api,
   type Gauge,
 } from "../console/model";
+import {
+  bars,
+  checksStep,
+  fleetSnapshot,
+  needsYouQueue,
+  gaugeStates,
+  NOT_REPORTED,
+  QUOTA_BAD,
+  QUOTA_WARN,
+  type ChecksStep,
+  type ReadyCheck,
+} from "../console/headline";
 import { useConsole, type Console } from "../console/store";
 import { GIB, MIB, plural } from "../format";
 import {
   isWorker,
   persist,
   stored,
+  workerKey,
   workerLifecycle,
   workerState,
   type Worker,
@@ -53,8 +65,16 @@ import {
 import { lvl } from "../stage/stageEngine";
 import { harnessName, roleNames } from "../vocab";
 
+// Only affirmative health is suppressed; observed warnings remain visible.
+const QuietHealth = createContext(false);
+function useHealthTone(tone: string) {
+  const quiet = useContext(QuietHealth);
+  return quiet && tone === "good" ? "" : tone;
+}
+
 /** One status icon per tone. The word beside it carries the meaning. */
 function StatusIcon({ tone }: { tone: string }) {
+  tone = useHealthTone(tone);
   const Icon =
     { good: CircleCheck, warn: CircleAlert, bad: CircleX }[tone] ??
     CircleDashed;
@@ -67,25 +87,6 @@ function StatusIcon({ tone }: { tone: string }) {
   );
 }
 
-// The shell API keys metadata by ID. A declared host list can also supply IDs
-// with their metadata while status and network probes are still loading.
-function hostMetadata(shell: Api): Record<string, Api> {
-  const hosts = shell?.hosts;
-  if (!Array.isArray(hosts)) return hosts ?? shell?.hosts_meta ?? {};
-  return Object.fromEntries(
-    hosts.map((host: Api) => {
-      const id = typeof host === "string" ? host : host.id;
-      return [
-        id,
-        {
-          ...shell.hosts_meta?.[id],
-          ...(typeof host === "string" ? {} : host),
-        },
-      ];
-    }),
-  );
-}
-
 interface NetworkReading {
   timestamp?: number;
   stale: boolean;
@@ -93,6 +94,7 @@ interface NetworkReading {
   relay?: number;
   mtu?: boolean;
   ipv6?: boolean;
+  failed?: string[];
 }
 
 // Match the Network view's receipt age and clock-skew tolerances.
@@ -111,10 +113,20 @@ function networkReading(sample: Api, now: number): NetworkReading {
     timestamp - now > MAX_CLOCK_SKEW_S
   )
     return { timestamp, stale: Boolean(sample), direct: false };
+  const failed = [
+    "gateway",
+    "gateway_mtu",
+    "ipv4",
+    "dns",
+    "https4",
+    "udp",
+  ].filter((key) => sample[key] === false);
   return {
     timestamp,
+    failed,
     stale: false,
     direct:
+      !failed.length &&
       sample.tailnet_running !== false &&
       sample.direct > 0 &&
       sample.relay === 0 &&
@@ -128,6 +140,8 @@ function networkReading(sample: Api, now: number): NetworkReading {
 function meshSummary(hosts: NetworkReading[]) {
   if (!hosts.length)
     return { value: "Not reported", note: "No network checks yet", tone: "" };
+  const failed = [...new Set(hosts.flatMap((h) => h.failed ?? []))];
+  const missing = hosts.filter((h) => h.timestamp == null).length;
   const direct = hosts.filter((host) => host.direct).length;
   const relayed = hosts.filter((host) => (host.relay ?? 0) > 0).length;
   const stale = hosts.filter((host) => host.stale).length;
@@ -145,39 +159,34 @@ function meshSummary(hosts: NetworkReading[]) {
     note:
       [
         mtuFailed ? "Packet size check failed" : mtuOk ? "Packet size OK" : "",
+        failed
+          .filter((key) => key !== "gateway_mtu")
+          .map((key) => `${key} failed`)
+          .join(", "),
+        missing ? `${missing} not reported` : "",
         relayed ? `${relayed} relayed` : "",
         stale ? `${plural(stale, "old reading")}` : "",
       ]
         .filter(Boolean)
         .join(" · ") || "Open Network for details",
-    tone: mtuFailed
-      ? "bad"
-      : stale || relayed
-        ? "warn"
-        : direct === hosts.length && mtuOk
-          ? "good"
-          : "",
+    tone:
+      failed.length || mtuFailed
+        ? "bad"
+        : stale || relayed || missing
+          ? "warn"
+          : direct === hosts.length && mtuOk
+            ? "good"
+            : "",
   };
 }
 
-const bars = [
-  ["ram", "RAM"],
-  ["swap", "Swap"],
-  ["disk", "Disk"],
-] as const;
-const gaugeStates: Record<string, string> = {
-  good: "OK",
-  warn: "Caution",
-  bad: "Critical",
-};
-const NOT_REPORTED = "Not reported";
 const units = (bytes: number, divisor: number) =>
   Number((bytes / divisor).toFixed(1));
 
 function pressureGauge(gauges: Gauge[]) {
   return (
-    gauges.find((g) => g.tone === "bad") ??
-    gauges.find((g) => g.tone === "warn")
+    gauges.find((g) => escalates(g) && g.tone === "bad") ??
+    gauges.find(escalates)
   );
 }
 
@@ -189,13 +198,17 @@ function recoveryLabel(gauge?: Gauge) {
 
 function hostBadge(report: Api, pressure?: Gauge, network?: NetworkReading) {
   if (report?.error && !report.data) return ["Offline", "bad"];
+  if (!report?.data) return ["Unknown", "pending"];
+  if (report?.stale) return ["Old reading", "warn"];
+  if (network?.failed?.length) return ["Network check failed", "bad"];
   if (pressure)
     return [
       pressure.key === "disk" ? "Disk low" : pressure.word,
       pressure.tone,
     ];
   if ((network?.relay ?? 0) > 0) return ["Relay", "warn"];
-  if (network?.direct) return ["Direct", "good"];
+  // A direct path is the normal case: a quiet label, not a status colour.
+  if (network?.direct) return ["Direct", ""];
   return report?.data ? ["Online", ""] : ["Unknown", "pending"];
 }
 
@@ -217,8 +230,12 @@ function HostCard({
   count,
   onClick,
   onRecover,
+  stopped = false,
+  workersUnknown = false,
 }: {
   id: string;
+  stopped?: boolean;
+  workersUnknown?: boolean;
   meta: Api;
   report: Api;
   network?: NetworkReading;
@@ -232,9 +249,17 @@ function HostCard({
 }) {
   const metrics = report?.data?.metrics;
   const pressure = pressureGauge(gauges);
-  const [badge, badgeTone] = hostBadge(report, pressure, network);
+  const [badge, rawBadgeTone] = stopped
+    ? ["Stopped", "bad"]
+    : metrics?.active_memory_pressure === true && !pressure
+      ? ["Memory pressure", "warn"]
+      : hostBadge(report, pressure, network);
+  const badgeTone = useHealthTone(rawBadgeTone);
   const pressured =
-    Boolean(report?.data) && (badgeTone === "bad" || badgeTone === "warn");
+    Boolean(report?.data) &&
+    !stopped &&
+    (Boolean(pressure) || metrics?.active_memory_pressure === true);
+  const reviewSwap = gauges.some((g) => g.key === "swap" && g.tone === "warn");
   const roles: string[] = (meta.roles ?? []).map(
     (role: string) => roleNames[role] ?? role,
   );
@@ -252,7 +277,9 @@ function HostCard({
         ? NOT_REPORTED
         : `${units(metrics.free_disk_bytes, GIB)}G free`,
   };
-  const workers = count ?? metrics?.active_workers;
+  const workers = workersUnknown
+    ? undefined
+    : (count ?? metrics?.active_workers);
   return (
     <article
       className="ov-host"
@@ -260,6 +287,7 @@ function HostCard({
       tabIndex={0}
       onClick={onClick}
       onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
           onClick();
@@ -293,7 +321,12 @@ function HostCard({
               <span className="ov-track" aria-hidden="true">
                 <i className={`ov-fill ${lvl(gauge?.ratio ?? 0)} ${tone}`} />
               </span>
-              <span>{gaugeStates[gauge?.tone ?? ""]}</span>
+              <span>
+                {gauge?.diagnostic && gauge.tone === "warn"
+                  ? gauge.word
+                  : (gaugeStates[gauge?.tone ?? ""] ??
+                    (!meta.resources ? "Limits not configured" : undefined))}
+              </span>
               <strong>{values[key]}</strong>
             </div>
           );
@@ -314,7 +347,7 @@ function HostCard({
               : plural(workers, "worker"),
           ].join(" · ")}
         </span>
-        {pressured && onRecover && (
+        {(pressured || reviewSwap) && onRecover && (
           <button
             type="button"
             className="ov-recover-btn"
@@ -324,81 +357,17 @@ function HostCard({
             }}
           >
             {pressure && <DomainIcon name="cleanup" />}
-            {recoveryLabel(pressure)}
+            {metrics?.active_memory_pressure === true && !pressure
+              ? "Free up memory"
+              : pressured
+                ? recoveryLabel(pressure)
+                : "Review swap"}
           </button>
         )}
         {network && <span>{networkCheck(network)}</span>}
       </div>
     </article>
   );
-}
-
-// Keep connectivity independent of capacity. The local governor owns
-// admission, even when a single gauge (for example cold swap) disagrees.
-function machineReading(
-  id: string,
-  meta: Api,
-  report: Api,
-  governor: Api | null,
-) {
-  const online = Boolean(report?.data);
-  const offline = !online && Boolean(report?.error);
-  const gauges =
-    report?.data?.metrics && meta.resources
-      ? hardware(report, meta, governor)
-      : [];
-  const measured =
-    gauges.length > 0 &&
-    gauges.every((g) => g.tone !== "pending") &&
-    (!report.diagnostic_status || report.diagnostic_status === "measured") &&
-    !report.stale;
-  const state = offline
-    ? "RED"
-    : (governor?.state ??
-      (gauges.some((g) => g.tone === "bad")
-        ? "RED"
-        : gauges.some((g) => g.tone === "warn")
-          ? "YELLOW"
-          : measured
-            ? "GREEN"
-            : null));
-  return { id, meta, report, gauges, online, offline, measured, state };
-}
-
-function verdict(
-  checking: boolean,
-  setup: boolean,
-  waiting: number,
-  affected: number,
-  lowQuota: string[],
-  incomplete: boolean,
-) {
-  if (checking) return { title: "Checking your machines…" };
-  if (setup) return { title: "Let's set up this machine", action: "Setup" };
-  if (waiting)
-    return {
-      title: waiting === 1 ? "1 thing needs you" : `${waiting} things need you`,
-      action: "Review",
-    };
-  if (affected)
-    return {
-      title:
-        affected === 1
-          ? "1 machine needs attention"
-          : `${affected} machines need attention`,
-      action: "View machine",
-    };
-  if (lowQuota.length)
-    return {
-      title:
-        lowQuota.length === 1
-          ? `${lowQuota[0]} quota is low`
-          : `${lowQuota.length} provider quotas are low`,
-      action: "Check quota",
-    };
-  if (incomplete)
-    return { title: "Some checks are unavailable", action: "View details" };
-  return { title: "All clear" };
 }
 
 interface SparkSegment {
@@ -413,6 +382,7 @@ function KpiSparkBar({
   segments: SparkSegment[];
   total?: number;
 }) {
+  const quiet = useContext(QuietHealth);
   const active = segments.filter((seg) => seg.value > 0);
   const activeSum = active.reduce((acc, seg) => acc + seg.value, 0);
   const denom = Math.max(total ?? 0, activeSum);
@@ -464,7 +434,7 @@ function KpiSparkBar({
               width={rect.segW}
               height="6"
               rx="3"
-              className={`ov-spark-fill ${rect.tone}`}
+              className={`ov-spark-fill ${quiet && rect.tone === "good" ? "muted" : rect.tone}`}
             />
           ),
       )}
@@ -473,13 +443,12 @@ function KpiSparkBar({
 }
 
 // Remaining percent at which a provider reads as low, then nearly out.
-const QUOTA_WARN = 35;
-const QUOTA_BAD = 15;
 function QuotaMiniBars({
   items,
 }: {
   items: { percent: number; tone: string }[];
 }) {
+  const quiet = useContext(QuietHealth);
   const shown = items;
   const w = 64;
   const gap = 2;
@@ -499,11 +468,13 @@ function QuotaMiniBars({
         const fillW =
           item.percent <= 0 ? 0 : Math.max(2, Math.round(ratio * slotW));
         const tone =
-          item.percent <= QUOTA_BAD
-            ? "bad"
-            : item.percent <= QUOTA_WARN || item.tone === "warn"
-              ? "warn"
-              : "good";
+          quiet || item.tone === "muted"
+            ? "muted"
+            : item.percent <= QUOTA_BAD
+              ? "bad"
+              : item.percent <= QUOTA_WARN || item.tone === "warn"
+                ? "warn"
+                : "good";
         return (
           <g key={idx}>
             <rect
@@ -548,6 +519,7 @@ function SummaryCell({
   visual?: ReactNode;
   onClick: () => void;
 }) {
+  tone = useHealthTone(tone);
   return (
     <button type="button" className="ov-cell" onClick={onClick}>
       <span className="ov-label">
@@ -580,53 +552,6 @@ function pendingProposals(e: Console["e"]) {
   );
 }
 
-interface ReadyCheck {
-  label: string;
-  tone: string;
-  word: string;
-}
-
-/** Readiness as pass, warn or fail rows, from the last local probe. */
-function readyChecks(
-  machine: ReturnType<typeof machineReading> | undefined,
-  toolMatrix: Api,
-): ReadyCheck[] {
-  if (!machine) return [];
-  if (!machine.online)
-    return [
-      machine.offline
-        ? { label: "Machine", tone: "bad", word: "Offline" }
-        : { label: "Machine", tone: "", word: NOT_REPORTED },
-    ];
-  const probed = HARNESS_TOOLS.some(
-    (tool) => toolMatrix?.[tool]?.hosts?.[machine.id],
-  );
-  const agents = HARNESS_TOOLS.filter(
-    (tool) => toolMatrix?.[tool]?.hosts?.[machine.id]?.present,
-  );
-  return [
-    { label: "Machine", tone: "good", word: "Online" },
-    ...bars.map(([key, label]) => {
-      const gauge = machine.gauges.find((g) => g.key === key);
-      const word = gaugeStates[gauge?.tone ?? ""];
-      return {
-        label,
-        tone: word ? (gauge?.tone ?? "") : "",
-        word: word ?? NOT_REPORTED,
-      };
-    }),
-    ...(probed
-      ? [
-          {
-            label: "Agents",
-            tone: agents.length ? "good" : "warn",
-            word: agents.map(harnessName).join(", ") || "None installed",
-          },
-        ]
-      : []),
-  ];
-}
-
 const steps: {
   title: string;
   icon: DomainIconName;
@@ -643,7 +568,7 @@ const steps: {
     title: "Check it's ready",
     icon: "check",
     note: "Looks at memory, disk and the agents you have installed.",
-    done: "The checks are done.",
+    done: "",
   },
   {
     title: "See your first agent",
@@ -655,8 +580,13 @@ const steps: {
 
 /** One small drawing per step: a config sheet, a checklist, an agent card. */
 function StepArt({ step }: { step: number }) {
+  const quiet = useContext(QuietHealth);
   return (
-    <svg className="ov-art" viewBox="0 0 132 60" aria-hidden="true">
+    <svg
+      className={quiet ? "ov-art quiet-health" : "ov-art"}
+      viewBox="0 0 132 60"
+      aria-hidden="true"
+    >
       <rect className="art-sheet" x="1" y="1" width="130" height="58" rx="8" />
       {step === 0 && (
         <>
@@ -761,16 +691,21 @@ function Setup({
   stepDone,
   current,
   checks,
+  checksStatus,
   blockerSummary,
   onCreateConfig,
   onDetails,
   recoverLabel,
   onRecover,
   hide,
+  stopped = false,
 }: {
+  stopped?: boolean;
   stepDone: [boolean, boolean, boolean];
   current: number;
   checks: ReadyCheck[];
+  /** Step 2's note and status once the checks have run, from the headline. */
+  checksStatus?: ChecksStep;
   blockerSummary?: string;
   onCreateConfig: () => void;
   onDetails: () => void;
@@ -778,6 +713,7 @@ function Setup({
   onRecover?: () => void;
   hide: () => void;
 }) {
+  const quiet = useContext(QuietHealth);
   const completedCount = stepDone.filter(Boolean).length;
   const actions = [
     <RunAction
@@ -804,7 +740,13 @@ function Setup({
         </button>
       )}
     </div>,
-    <StartWorker key="worker" />,
+    stopped ? (
+      <p key="worker" className="warn">
+        New work held by emergency stop.
+      </p>
+    ) : (
+      <StartWorker key="worker" />
+    ),
   ];
   return (
     <section className="ov-onboard" aria-label="First-run onboarding">
@@ -817,10 +759,12 @@ function Setup({
       <ol>
         {steps.map(({ title, icon, note, done: doneNote }, index) => {
           const done = stepDone[index];
+          const ran = index === 1 ? checksStatus : undefined;
+          const status = done ? "Complete" : ran?.status;
           return (
             <li
               key={title}
-              className={done ? "is-done" : undefined}
+              className={done && !quiet ? "is-done" : undefined}
               aria-current={index === current ? "step" : undefined}
             >
               <StepArt step={index} />
@@ -828,18 +772,26 @@ function Setup({
                 {done ? <Check size={14} /> : index + 1}
               </span>
               <strong>
-                {done && <span className="sr-only">Complete · </span>}
+                {status && <span className="sr-only">{status} · </span>}
                 <DomainIcon name={icon} className="inline-icon" />
                 {title}
               </strong>
-              <p className="hint">{done ? doneNote : note}</p>
+              <p className="hint">{ran ? ran.note : done ? doneNote : note}</p>
               {index === 1 && stepDone[0] && checks.length > 0 && (
                 <dl className="ov-checks" aria-label="Doctor results">
                   {checks.map(({ label, tone, word }) => (
                     <div key={label}>
                       <StatusIcon tone={tone} />
                       <dt>{label}</dt>
-                      <dd className={tone || "pending"}>{word}</dd>
+                      <dd
+                        className={
+                          quiet && tone === "good"
+                            ? "pending"
+                            : tone || "pending"
+                        }
+                      >
+                        {word}
+                      </dd>
                     </div>
                   ))}
                 </dl>
@@ -862,86 +814,95 @@ function Setup({
 
 function OverviewContent({ c }: { c: Console }) {
   const { e } = c;
-  const meta = hostMetadata(e.shell);
-  const ids = declaredHosts(meta);
-  const reports = new Map<string, Api>(
-    (Array.isArray(e.status?.hosts) ? e.status.hosts : []).map((h: Api) => [
-      h.id,
-      h,
-    ]),
-  );
-  const machines = ids.map((id) =>
-    machineReading(
-      id,
-      meta[id],
-      reports.get(id),
-      meta[id].connection_kind === "local" || ids.length === 1
-        ? e.governor
-        : null,
-    ),
-  );
-  const online = machines.filter((m) => m.online).length;
-  const offline = machines.filter((m) => m.offline).length;
-  const red = machines.filter((m) => m.state === "RED");
+  const snapshot = fleetSnapshot(c);
+  const {
+    ids,
+    machines,
+    online,
+    offline,
+    red,
+    yellow,
+    pressure,
+    knownMachines,
+    knownCapacity,
+    machinesChecking,
+    checking,
+    config,
+    roster,
+    rosterKnown,
+    queueKnown,
+    waiting,
+    urgent,
+    notices,
+    gaps,
+    quota,
+    quotaLow,
+    quotaOut,
+    checks,
+    headline: result,
+  } = snapshot;
+  const queue = needsYouQueue(c);
+  const stopped = result.state === "stopped";
+  const quiet =
+    stopped ||
+    snapshot.dispatch.status !== "open" ||
+    c.connected === false ||
+    queue.stale ||
+    e.workers?.stale ||
+    e.status?.stale ||
+    e.governor?.stale ||
+    machines.some((m) => m.report?.stale);
+  const workersStale = Boolean(e.workers?.stale);
+  const reviewQueue = () =>
+    c.show(
+      queue.decisionCount > 0
+        ? "decisions"
+        : queue.workerOnly.length
+          ? "workers"
+          : "decisions",
+    );
   const redOnline = machines.filter((m) => m.online && m.state === "RED");
-  const yellow = machines.filter((m) => m.state === "YELLOW");
-  // A machine can still need attention while local admission remains open.
-  const pressure = machines.filter(
-    (m) =>
-      m.state !== "RED" &&
-      m.state !== "YELLOW" &&
-      m.gauges.some((g) => g.tone === "warn" || g.tone === "bad"),
-  );
-  const affected = red[0] ?? yellow[0] ?? pressure[0];
-  const knownMachines =
-    ids.length > 0 &&
-    online + offline === ids.length &&
-    !e.status?.stale &&
-    machines.every((m) => !m.report?.stale);
-  const knownCapacity =
-    knownMachines &&
-    ["GREEN", "YELLOW", "RED"].includes(e.governor?.state) &&
-    !e.governor?.stale &&
-    machines.every((m) => m.measured);
-  const machinesChecking = e.probing || e.machinesChecking;
-  const checking = Boolean(
-    e.overviewChecking ||
-    machinesChecking ||
-    e.workersChecking ||
-    c.decisionsChecking,
-  );
-  const config = e.shell?.meta?.config_loaded;
-  const roster: unknown[] | undefined = Array.isArray(e.workers?.workers)
-    ? e.workers.workers
-    : undefined;
+  const affected =
+    red[0] ??
+    yellow[0] ??
+    pressure[0] ??
+    machines.find((m) => snapshot.flaggedHosts.has(m.id));
   const unavailable = new Set<string>(e.workers?.hosts_unavailable ?? []);
+  const workerCoverage = e.workers?.stale
+    ? "Stale roster"
+    : e.workers?.partial || unavailable.size
+      ? "Partial scan"
+      : "";
   const counts = new Map<string, number>();
   const validWorkers: Worker[] = [];
   let active = 0;
   let waitingWorkers = 0;
   let idleWorkers = 0;
   let needsCaptain = 0;
-  let waitingOnly = 0;
   let unknownWorkers = 0;
   let hasLifecycle = false;
-  let rosterKnown = Boolean(roster) && !unavailable.size && !e.workers?.stale;
+  const queueItems = needsYouQueue(c).items;
   for (const worker of roster ?? []) {
-    if (!isWorker(worker)) {
-      rosterKnown = false;
-      continue;
-    }
+    if (!isWorker(worker)) continue;
     validWorkers.push(worker);
     counts.set(worker.host, (counts.get(worker.host) ?? 0) + 1);
     const tl = timelineStatus(worker);
     if (tl === "working") active++;
     else if (tl === "waiting") waitingWorkers++;
     else idleWorkers++;
+    const matched = workerDecision(
+      queueItems,
+      worker,
+      c.leases?.[workerKey(worker)]?.milestone,
+      e.loops,
+    );
     if (typeof worker.lifecycle === "string") {
       hasLifecycle = true;
       const lc = workerLifecycle(worker);
-      if (lc === "needs_captain") needsCaptain++;
-      else if (lc === "waiting") waitingOnly++;
+      if (lc === "needs_captain" || matched) needsCaptain++;
       else if (lc === "unknown") unknownWorkers++;
+    } else if (matched || workerState(worker) === "Needs you") {
+      needsCaptain++;
     } else if (workerState(worker) === "Unknown") {
       unknownWorkers++;
     }
@@ -954,88 +915,29 @@ function OverviewContent({ c }: { c: Console }) {
   if (lifecycleCounts && !hasLifecycle) {
     if (typeof lifecycleCounts.needs_captain === "number")
       needsCaptain = lifecycleCounts.needs_captain;
-    if (typeof lifecycleCounts.waiting === "number")
-      waitingOnly = lifecycleCounts.waiting;
     if (typeof lifecycleCounts.unknown === "number")
       unknownWorkers = lifecycleCounts.unknown;
   }
 
-  const queueKnown = Array.isArray(e.decisions?.items) && !e.decisions.stale;
-  const groups = queueKnown ? actionableDecisionGroups(c) : [];
-  const extraMcpCount = queueKnown
-    ? extraDecisionMcpProposals(e.decisions, decisionItems(c)).filter(
-        (item) => !c.factory || inFactory(e, c.factory, item),
-      ).length
-    : 0;
-  const waiting = groups.reduce((sum, g) => sum + g.count, 0) + extraMcpCount;
-  const urgent = groups.reduce(
-    (sum, g) => sum + (g.severity === "urgent" ? g.count : 0),
-    0,
-  );
-  const notices = queueKnown
-    ? noticeDecisionGroups(c).reduce((sum, g) => sum + g.count, 0)
-    : 0;
   const proposals = pendingProposals(e);
-  const gaps = notices > 0 || incompleteDecisionCoverage(e.decisions);
   const unavailableCount = c.unavailable ?? 0;
   const queueUnavailable =
-    !c.decisionsChecking && !queueKnown && unavailableCount > 0;
+    !c.decisionsChecking &&
+    ((!queueKnown && unavailableCount > 0) || queue.stale) &&
+    !waiting;
   const queueChecking =
     c.decisionsChecking || (!queueKnown && unavailableCount === 0);
-  const dispatch = dispatchState(e.control);
-  const incomplete =
-    config !== true ||
-    !knownCapacity ||
-    !rosterKnown ||
-    !queueKnown ||
-    gaps ||
-    c.unavailable > 0 ||
-    dispatch.status !== "open" ||
-    e.control?.revoke_l3;
-  const quota = providers(e).filter((p) => p.percent != null);
-  const order: Record<string, number> = {
-    codex: 0,
-    claude: 1,
-    agy: 2,
-    antigravity: 2,
-    cursor: 3,
-    kiro: 4,
-    "kiro-cli": 4,
-  };
-  quota.sort(
-    (a, b) =>
-      (order[a.id] ?? 5) - (order[b.id] ?? 5) || a.label.localeCompare(b.label),
-  );
-
-  const quotaLow = quota.filter((p) => (p.percent ?? 0) <= QUOTA_WARN);
-  const quotaOut = quota.some((p) => (p.percent ?? 0) <= QUOTA_BAD);
-
-  const result = verdict(
-    checking,
-    config === false,
-    waiting,
-    red.length + yellow.length + pressure.length,
-    quotaLow.map((p) => p.label),
-    incomplete,
-  );
-
   // The verdict that asks for action leads the page as an alert card.
-  const attention =
-    checking || config === false
-      ? ""
-      : waiting
-        ? urgent
-          ? "bad"
-          : "warn"
-        : affected
-          ? red.length
-            ? "bad"
-            : "warn"
-          : quotaLow.length
-            ? quotaOut
-              ? "bad"
-              : "warn"
-            : "";
+  const attention = [
+    "stopped",
+    "restricted",
+    "needs-you",
+    "attention",
+    "quota",
+    "setup-incomplete",
+  ].includes(result.state)
+    ? result.tone
+    : "";
 
   const now = Date.now() / 1000;
   const network = new Map<string, NetworkReading>(
@@ -1044,16 +946,20 @@ function OverviewContent({ c }: { c: Console }) {
       networkReading(h.data?.latest, now),
     ]),
   );
-  const readings = Array.from(network.values());
-  const latest = readings.reduce(
-    (max, h) => (h.stale ? max : Math.max(max, h.timestamp ?? 0)),
-    Date.parse(e.decisions?.generated_utc) / 1000 || 0,
+  const readings = ids.map(
+    (id) => network.get(id) ?? networkReading(null, now),
   );
+  const decisionTime = Date.parse(e.decisions?.generated_utc);
   const subline = [
     !machinesChecking && knownMachines && `${plural(online, "machine")} online`,
-    !e.workersChecking && rosterKnown && `${plural(active, "agent")} working`,
-    latest > 0 &&
-      `updated ${new Date(latest * 1000).toISOString().slice(11, 16)}`,
+    !e.workersChecking &&
+      roster &&
+      validWorkers.length === roster.length &&
+      `${plural(active, "agent")} working`,
+    Number.isFinite(decisionTime) &&
+      `decisions ${new Date(decisionTime).toISOString().slice(11, 16)} UTC`,
+    (queue.stale || workersStale || e.status?.stale) && "stale readings",
+    c.connected === false && "snapshot (disconnected)",
   ]
     .filter(Boolean)
     .join(" · ");
@@ -1081,18 +987,28 @@ function OverviewContent({ c }: { c: Console }) {
   };
   const [addMachineOpen, setAddMachineOpen] = useState(false);
   const setupRef = useRef<HTMLDivElement>(null);
+  const checksRan = Boolean(config === true && online > 0 && knownCapacity);
+  const checksStatus = checksRan ? checksStep(checks, result) : undefined;
   const stepDone: [boolean, boolean, boolean] = [
     config === true,
-    Boolean(config === true && online > 0 && knownCapacity && red.length === 0),
+    Boolean(checksStatus?.complete),
     Boolean(roster && roster.length > 0),
   ];
-  const rawCurrent = stepDone.findIndex((done) => !done);
+  // Open decisions do not hold the walkthrough on step 2; the step still
+  // reports them instead of claiming completion.
+  const rawCurrent = [
+    stepDone[0],
+    checksRan && red.length === 0 && !stopped,
+    stepDone[2],
+  ].findIndex((done) => !done);
   const current = rawCurrent === -1 ? 3 : rawCurrent;
-  const recoveryTarget = redOnline[0] ?? yellow[0] ?? pressure[0];
+  const recoveryTarget = stopped
+    ? undefined
+    : (redOnline[0] ?? yellow[0] ?? pressure[0]);
   const targetGauge = pressureGauge(recoveryTarget?.gauges ?? []);
   const recoverLabel = recoveryLabel(targetGauge);
   const blockerParts: string[] = [];
-  if (redOnline.length > 0) {
+  if (!stopped && redOnline.length > 0) {
     const primaryRed = redOnline[0];
     const redGauge = targetGauge?.tone === "bad" ? targetGauge : undefined;
     blockerParts.push(
@@ -1124,10 +1040,11 @@ function OverviewContent({ c }: { c: Console }) {
     else c.show("machines");
   };
   const primary = () => {
-    if (config === false) {
+    if (stopped || result.state === "restricted") openGovernor(c);
+    else if (config === false) {
       setSetup(true);
       setupRef.current?.focus();
-    } else if (waiting) c.show("decisions");
+    } else if (waiting) reviewQueue();
     else if (affected) openHost(c, affected.id);
     else if (quotaLow.length) c.show("machines");
     else details();
@@ -1165,7 +1082,7 @@ function OverviewContent({ c }: { c: Console }) {
                   : "Nothing waiting"
         }
         tone={
-          queueChecking || queueUnavailable
+          queueChecking || queueUnavailable || queue.stale
             ? ""
             : urgent
               ? "bad"
@@ -1179,7 +1096,7 @@ function OverviewContent({ c }: { c: Console }) {
           <KpiSparkBar
             total={Math.max(1, waiting + notices)}
             segments={
-              queueChecking || queueUnavailable
+              queueChecking || queueUnavailable || queue.stale
                 ? [{ value: 1, tone: "muted" }]
                 : waiting + notices > 0
                   ? [
@@ -1195,14 +1112,25 @@ function OverviewContent({ c }: { c: Console }) {
           />
         }
         note={
-          notices
-            ? plural(notices, "coverage notice")
-            : urgent
-              ? plural(urgent, "urgent item")
-              : "Approvals, sign-ins and held jobs"
+          queue.stale
+            ? "Stale decisions · refresh to verify"
+            : notices
+              ? plural(notices, "coverage notice")
+              : urgent
+                ? plural(urgent, "urgent item")
+                : "Approvals, sign-ins and held jobs"
         }
-        onClick={() => c.show("decisions")}
+        onClick={reviewQueue}
       />
+      {queue.workerOnly.length > 0 && queue.decisionCount > 0 && (
+        <button
+          type="button"
+          className="ov-proposals-link"
+          onClick={() => c.show("workers")}
+        >
+          {plural(queue.workerOnly.length, "worker")} needs input → Workers
+        </button>
+      )}
       {proposals > 0 && (
         <button
           type="button"
@@ -1215,7 +1143,7 @@ function OverviewContent({ c }: { c: Console }) {
     </div>
   );
   return (
-    <>
+    <QuietHealth.Provider value={quiet}>
       <header
         className={attention ? `ov-head ov-attention ${attention}` : "ov-head"}
       >
@@ -1230,17 +1158,23 @@ function OverviewContent({ c }: { c: Console }) {
           </button>
         )}
       </header>
+      {(stopped || result.state === "restricted") && (
+        <p className={stopped ? "bad" : "warn"} role="status">
+          {e.control?.reason ||
+            e.governor?.reasons?.[0] ||
+            "Dispatch restricted"}{" "}
+          · From this console · <code>keel stop --clear</code>
+        </p>
+      )}
       <div ref={setupRef} tabIndex={-1}>
         {showSetup ? (
           <Setup
+            stopped={stopped}
             stepDone={stepDone}
             current={current}
             blockerSummary={blockerSummary}
-            checks={readyChecks(
-              machines.find((m) => m.meta.connection_kind === "local") ??
-                machines[0],
-              e.toolMatrix,
-            )}
+            checks={checks}
+            checksStatus={checksStatus}
             onCreateConfig={() =>
               c.e.session?.interactive === true
                 ? c.plan("fleet.init", { profile: "laptop" })
@@ -1302,32 +1236,36 @@ function OverviewContent({ c }: { c: Console }) {
               label="Capacity"
               icon="cpu"
               value={
-                capacityPending
-                  ? machinesChecking
-                    ? "Checking…"
-                    : NOT_REPORTED
-                  : capacityUnavailable
-                    ? "Unavailable"
-                    : redOnline.length && offline
-                      ? `${redOnline.length} can't take work · ${offline} offline`
-                      : redOnline.length
-                        ? `${redOnline.length} can't take work`
-                        : offline && yellow.length
-                          ? `${yellow.length} under pressure · ${offline} offline`
-                          : offline
-                            ? `${offline} offline`
-                            : yellow.length
-                              ? `${yellow.length} under pressure`
-                              : "Ready"
+                stopped
+                  ? "Stopped"
+                  : capacityPending
+                    ? machinesChecking
+                      ? "Checking…"
+                      : NOT_REPORTED
+                    : capacityUnavailable
+                      ? "Unavailable"
+                      : redOnline.length && offline
+                        ? `${redOnline.length} can't take work · ${offline} offline`
+                        : redOnline.length
+                          ? `${redOnline.length} can't take work`
+                          : offline && yellow.length
+                            ? `${yellow.length} under pressure · ${offline} offline`
+                            : offline
+                              ? `${offline} offline`
+                              : yellow.length || pressure.length
+                                ? `${yellow.length + pressure.length} under pressure`
+                                : "Ready"
               }
               tone={
-                capacityPending || capacityUnavailable
-                  ? ""
-                  : red.length
-                    ? "bad"
-                    : yellow.length
-                      ? "warn"
-                      : "good"
+                stopped
+                  ? "bad"
+                  : capacityPending || capacityUnavailable
+                    ? ""
+                    : red.length
+                      ? "bad"
+                      : yellow.length || pressure.length
+                        ? "warn"
+                        : "good"
               }
               visual={
                 <KpiSparkBar
@@ -1356,9 +1294,17 @@ function OverviewContent({ c }: { c: Console }) {
                 />
               }
               note={
-                e.governor?.reasons?.[0] ||
-                spawnWords(e.governor) ||
-                "Checking local resources…"
+                stopped
+                  ? `New dispatch blocked · ${e.control?.reason || "Review stop details"}`
+                  : ids.length > 1 &&
+                      (offline ||
+                        redOnline.length ||
+                        yellow.length ||
+                        pressure.length)
+                    ? "Review affected machines for capacity details"
+                    : e.governor?.reasons?.[0] ||
+                      spawnWords(e.governor) ||
+                      "Checking local resources…"
               }
               onClick={() =>
                 e.governor ? openGovernor(c) : c.show("machines")
@@ -1373,27 +1319,25 @@ function OverviewContent({ c }: { c: Console }) {
                   : !roster
                     ? "Unavailable"
                     : validWorkers.length
-                      ? active > 0
-                        ? `${active} working`
-                        : unknownWorkers === validWorkers.length
-                          ? "Unknown"
-                          : needsCaptain > 0
-                            ? `${needsCaptain} needs you`
-                            : "0 active"
+                      ? needsCaptain > 0
+                        ? `${needsCaptain} needs you`
+                        : active > 0
+                          ? `${active} working`
+                          : unknownWorkers === validWorkers.length
+                            ? "Unknown"
+                            : needsCaptain > 0
+                              ? `${needsCaptain} needs you`
+                              : "0 active"
                       : "0 active"
               }
               tone={
                 e.workersChecking || !roster
                   ? ""
-                  : unknownWorkers > 0 && active === 0
-                    ? "bad"
-                    : needsCaptain > 0 || unknownWorkers > 0
-                      ? "warn"
-                      : active > 0
-                        ? "good"
-                        : waitingWorkers > 0
-                          ? "warn"
-                          : ""
+                  : needsCaptain > 0
+                    ? "warn"
+                    : unknownWorkers > 0
+                      ? "bad"
+                      : "" // Working and waiting (tool/model I/O) are neutral (OQ-1).
               }
               visual={
                 <KpiSparkBar
@@ -1401,8 +1345,12 @@ function OverviewContent({ c }: { c: Console }) {
                   segments={
                     validWorkers.length
                       ? [
-                          { value: active, tone: "good" },
-                          { value: waitingWorkers, tone: "warn" },
+                          { value: active, tone: "accent" },
+                          { value: needsCaptain, tone: "warn" },
+                          {
+                            value: Math.max(0, waitingWorkers - needsCaptain),
+                            tone: "muted",
+                          },
                           {
                             value: Math.max(0, idleWorkers - unknownWorkers),
                             tone: "muted",
@@ -1416,20 +1364,33 @@ function OverviewContent({ c }: { c: Console }) {
                 />
               }
               note={
-                roster
-                  ? needsCaptain > 0 ||
-                    unknownWorkers > 0 ||
-                    (hasLifecycle && waitingOnly > 0)
+                <>
+                  {workerCoverage && (
+                    <>
+                      <span>{workerCoverage}</span> ·{" "}
+                    </>
+                  )}
+                  {roster
                     ? [
                         plural(validWorkers.length, "worker"),
+                        active ? `${active} working` : "",
                         needsCaptain ? `${needsCaptain} needs you` : "",
-                        waitingOnly ? `${waitingOnly} waiting` : "",
-                        unknownWorkers ? `${unknownWorkers} unknown` : "",
+                        waitingWorkers > needsCaptain
+                          ? `${waitingWorkers - needsCaptain} waiting`
+                          : "",
+                        unknownWorkers
+                          ? `${unknownWorkers} unknown`
+                          : `${idleWorkers} idle`,
+                        workersStale ? "stale roster" : "",
+                        unavailable.size
+                          ? `${[...unavailable].join(", ")} unavailable`
+                          : "",
+                        stopped ? "New work held" : "",
                       ]
                         .filter(Boolean)
                         .join(" · ")
-                    : `${plural(validWorkers.length, "worker")} · ${idleWorkers} idle`
-                  : "Worker scan pending"
+                    : "Worker scan pending"}
+                </>
               }
               onClick={() => c.show("workers")}
             />
@@ -1445,7 +1406,7 @@ function OverviewContent({ c }: { c: Console }) {
                     segments={[
                       {
                         value: readings.filter((r) => r.direct).length,
-                        tone: "good",
+                        tone: mesh.tone === "good" ? "good" : "muted",
                       },
                       {
                         value: readings.filter((r) => (r.relay ?? 0) > 0)
@@ -1473,14 +1434,21 @@ function OverviewContent({ c }: { c: Console }) {
                       ? `${quotaLow[0].label} quota low`
                       : quotaLow.length > 1
                         ? `${quotaLow.length} providers low`
-                        : "Available"
+                        : quota.every(
+                              (p) => p.row.stale || p.status === "stale",
+                            )
+                          ? "Old readings"
+                          : "Available"
                 }
                 tone={
                   !quota.length
                     ? ""
                     : quotaOut
                       ? "bad"
-                      : quotaLow.length
+                      : quotaLow.length ||
+                          quota.every(
+                            (p) => p.row.stale || p.status === "stale",
+                          )
                         ? "warn"
                         : "good"
                 }
@@ -1489,7 +1457,10 @@ function OverviewContent({ c }: { c: Console }) {
                     <QuotaMiniBars
                       items={quota.map((p) => ({
                         percent: p.percent ?? 0,
-                        tone: p.tone,
+                        tone:
+                          p.row.stale || p.status === "stale"
+                            ? "muted"
+                            : p.tone,
                       }))}
                     />
                   )
@@ -1542,6 +1513,11 @@ function OverviewContent({ c }: { c: Console }) {
             </button>
           )}
           {ids.length >= 2 && (
+            <button type="button" onClick={() => c.plan("fleet.sync")}>
+              Sync fleet
+            </button>
+          )}
+          {ids.length >= 2 && (
             <button type="button" onClick={() => c.show("floor")}>
               Open Floor
             </button>
@@ -1552,13 +1528,18 @@ function OverviewContent({ c }: { c: Console }) {
             <HostCard
               key={machine.id}
               {...machine}
+              stopped={
+                stopped &&
+                (machine.meta.connection_kind === "local" || ids.length === 1)
+              }
+              workersUnknown={workersStale || unavailable.has(machine.id)}
               network={network.get(machine.id)}
               os={hostOs(e, machine.id)}
               agents={HARNESS_TOOLS.filter(
                 (tool) => e.toolMatrix?.[tool]?.hosts?.[machine.id]?.present,
               )}
               count={
-                roster && !unavailable.has(machine.id)
+                roster && !e.workers?.stale && !unavailable.has(machine.id)
                   ? (counts.get(machine.id) ?? 0)
                   : undefined
               }
@@ -1573,6 +1554,15 @@ function OverviewContent({ c }: { c: Console }) {
           )}
         </div>
       </section>
+      <StagePipeline c={c} quietHealth={quiet} />
+      {(workersStale || unavailable.size > 0) && (
+        <p className="warn">
+          {workersStale ? "Stale worker activity. " : ""}
+          {unavailable.size > 0
+            ? `Workers unavailable on: ${[...unavailable].join(", ")}`
+            : ""}
+        </p>
+      )}
       {!showSetup && (roster || e.workersChecking) && (
         <ActivityTimeline
           workers={validWorkers}
@@ -1587,7 +1577,7 @@ function OverviewContent({ c }: { c: Console }) {
         interactive={e.session?.interactive === true}
         onAdded={() => c.refresh(true)}
       />
-    </>
+    </QuietHealth.Provider>
   );
 }
 

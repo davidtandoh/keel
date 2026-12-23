@@ -64,6 +64,13 @@ pub struct RepoRef {
     pub commit: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HiddenChecks {
+    pub commit: String,
+    pub paths: Vec<String>,
+}
+
 /// Runner settings for one frozen task. Relative paths start at the descriptor's directory.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -80,6 +87,12 @@ pub struct CaseRunnerSpec {
     pub max_attempt_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenger_command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_checks: Option<HiddenChecks>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub components: Option<BTreeMap<String, PathBuf>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -200,6 +213,31 @@ impl CaseRunnerSpec {
             ensure!(
                 agent[0].starts_with(['/', '.']) || !agent[0].contains('/'),
                 "agent_command needs an absolute path, a bare name or a ./ path"
+            );
+        }
+        if let Some(challenger) = &self.challenger_command {
+            program(challenger, "challenger_command")?;
+            worktree_path(&challenger[0])?;
+            ensure!(
+                challenger[0].starts_with(['/', '.']) || !challenger[0].contains('/'),
+                "challenger_command needs an absolute path, a bare name or a ./ path"
+            );
+        }
+        if let Some(hidden) = &self.hidden_checks {
+            ensure!(
+                matches!(hidden.commit.len(), 40 | 64)
+                    && hidden.commit.bytes().all(|b| b.is_ascii_hexdigit()),
+                "hidden_checks needs a full commit SHA"
+            );
+            ensure!(
+                !hidden.paths.is_empty() && hidden.paths.len() <= 32,
+                "hidden_checks must list 1 to 32 paths"
+            );
+        }
+        if let Some(setup) = &self.setup {
+            ensure!(
+                matches!(setup.as_str(), "isolated" | "current"),
+                "setup must be 'isolated' or 'current'"
             );
         }
         seconds(
@@ -385,11 +423,11 @@ impl Component {
 
 // ------------------------------------------------------------------ processes
 
-struct Finished {
+pub(crate) struct Finished {
     /// None when the deadline expired and the process group was killed.
-    status: Option<ExitStatus>,
+    pub(crate) status: Option<ExitStatus>,
     elapsed: Duration,
-    stdout: Vec<u8>,
+    pub(crate) stdout: Vec<u8>,
     stderr: Vec<u8>,
 }
 
@@ -444,7 +482,7 @@ fn search_path() -> std::ffi::OsString {
 }
 
 /// Git with no hooks, user configuration, prompts or network protocols.
-fn git(repo: &Path, args: &[&std::ffi::OsStr]) -> Result<Finished> {
+pub(crate) fn git(repo: &Path, args: &[&std::ffi::OsStr]) -> Result<Finished> {
     let mut command = Command::new("git");
     command
         .env_clear()
@@ -590,6 +628,7 @@ pub enum Failure {
     VerifierTimeout,
     VerifierFailed,
     VerifierChanged,
+    CostCap,
     AgentError,
 }
 

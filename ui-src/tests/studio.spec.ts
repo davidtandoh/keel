@@ -1,4 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
+import { pinFromRow, workerDetail } from "./fixtures/workers";
 // Workspaces open with the number keys 1 to 9.
 const WORKSPACES = [
   { id: "overview", label: "Overview" },
@@ -71,7 +72,7 @@ const evidence: Record<string, unknown> = {
       {
         slot: "secrets",
         layer: "guardrails",
-        choice: "kunchen-axi",
+        choice: "review-gate",
         status: "contract-only",
       },
       {
@@ -285,7 +286,8 @@ for (const theme of ["dark", "light"])
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
     const rail = page.getByRole("complementary", { name: "Keel navigation" });
     await expect(rail.getByRole("link", { name: "Keel" })).toBeVisible();
-    await expect(rail.locator("summary .rail-state")).toHaveText("GREEN");
+    // The rail footer reads the shared fleet headline, never a bare GREEN.
+    await expect(rail.locator("summary .rail-state")).toHaveText("All clear");
     await expect(rail.getByText("Fleet")).toBeVisible();
     for (const workspace of WORKSPACES) {
       await rail.getByRole("button", { name: workspace.label }).click();
@@ -427,13 +429,13 @@ test("the console opens in Obsidian Dark by default", async ({ page }) => {
 test("keyboard palette, split dock and persisted theme", async ({ page }) => {
   await page.goto("/");
   await show(page, "Workers");
-  const watch = page.getByRole("button", { name: "Watch", exact: true });
-  await watch.first().click();
-  await watch.first().click();
+  const rows = page.locator(".worker-row");
+  await pinFromRow(page, rows.first());
+  await pinFromRow(page, rows.nth(1));
   const dock = page.getByRole("complementary", { name: "Watching 2 agents" });
   await expect(dock).toBeVisible();
-  await expect(dock.getByText("Watching", { exact: true })).toHaveCount(2);
-  await page.getByRole("button", { name: "Toggle theme" }).click();
+  await expect(dock.getByText("Agent driving", { exact: true })).toHaveCount(2);
+  await page.getByRole("combobox", { name: "Theme" }).selectOption("light");
   await page.reload();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
   await expect(dock).toBeVisible();
@@ -445,6 +447,8 @@ test("keyboard palette, split dock and persisted theme", async ({ page }) => {
   await expect(
     page.getByRole("heading", { name: "Projects", exact: true }),
   ).toBeVisible();
+  await expect(dock.locator(".tray-chip")).toHaveCount(2);
+  await show(page, "Workers");
   await page.getByRole("button", { name: "Minimize", exact: true }).click();
   await expect(
     page.getByRole("button", { name: "Restore dock" }),
@@ -467,10 +471,7 @@ test("terminal renders under strict CSP with input locked", async ({
   });
   await page.goto("/");
   await show(page, "Workers");
-  await page
-    .getByRole("button", { name: "Watch", exact: true })
-    .first()
-    .click();
+  await page.locator(".worker-row").first().click();
   await page.getByRole("tab", { name: "Terminal", exact: true }).click();
   await expect(page.locator(".xterm-rows")).toContainText(
     "Watch terminal ready",
@@ -525,25 +526,18 @@ test("CLI reservation requires milestone + confirmation on loop workers and rele
   );
   await page.goto("/");
   await show(page, "Workers");
-  const roster = page
-    .getByRole("table")
-    .filter({ has: page.getByRole("columnheader", { name: "Agent" }) });
-  await expect(roster.getByRole("columnheader")).toHaveText([
-    "Status",
-    "Agent",
-    "Doing now",
-    "Age",
-    "Action",
-  ]);
+  const roster = page.locator("#workers .worker-table");
+  await expect(roster.getByRole("columnheader")).toHaveCount(0);
   await expect(
-    roster.getByRole("button", { name: "Take control" }),
+    roster.getByRole("button", { name: /^(Watch|Watching|Take control)$/ }),
   ).toHaveCount(0);
   await roster
-    .getByRole("button", { name: /Codex · node-1 · feature\/sample/ })
+    .getByRole("row", { name: /feature\/sample/ })
+    .locator(".worker-summary")
     .click();
-  const drawer = page.locator("#drawer");
-  await expect(drawer.getByText("PID 41", { exact: true })).toBeVisible();
-  await drawer.getByRole("button", { name: "Take control" }).click();
+  await expect(page.locator("#drawer")).not.toHaveClass(/is-open/);
+  const pane = workerDetail(page);
+  await pane.getByRole("button", { name: "Take control" }).click();
   const dialog = page.getByRole("dialog", { name: "Take control?" });
   await expect(dialog).toBeVisible();
   await expect(
@@ -553,28 +547,31 @@ test("CLI reservation requires milestone + confirmation on loop workers and rele
   await page.getByRole("tab", { name: "Terminal", exact: true }).click();
   const keyboard = page.locator(".xterm-helper-textarea");
   await expect(keyboard).toHaveAttribute("readonly", "");
-  await page
-    .getByRole("complementary", { name: "Watching 1 agent" })
-    .getByRole("button", { name: "Take control" })
-    .click();
+  await pane.getByRole("button", { name: "Take control" }).click();
   await expect(dialog.getByText("Add a task ID to continue.")).toBeVisible();
   await dialog.getByLabel("Task ID").fill("m1-feature");
   await dialog
     .getByLabel("Why are you taking over?")
     .fill("Inspect blocked command");
   await dialog.getByRole("button", { name: "Take control" }).click();
-  const dock = page.getByRole("complementary", {
-    name: /^Watching \d+ agents?$/,
-  });
-  await expect(dock.locator(".mode-line")).toContainText("You're in control");
-  await expect(dock.locator(".mode-line button")).toHaveCount(1);
+  await expect(pane.locator(".mode-line")).toContainText("You're in control");
+  await expect(pane.locator(".mode-line button")).toHaveCount(1);
   await expect(
-    dock.getByRole("button", { name: "Watch", exact: true }),
+    pane.getByRole("button", { name: "Watch", exact: true }),
   ).toHaveCount(0);
   await expect(keyboard).toHaveAttribute("readonly", "");
-  await expect(dock.getByRole("note", { name: "CLI attach" })).toBeVisible();
-  await dock.getByRole("button", { name: "Hand back" }).click();
-  await expect(dock.locator(".mode-line")).toContainText("Watching");
+  await expect(pane.locator(".mode-line")).toContainText(
+    "Continue in your own terminal",
+  );
+  await expect(pane.locator(".mode-line")).not.toContainText(
+    /lease|Server granted/i,
+  );
+  await expect(pane.getByRole("note", { name: "CLI attach" })).toBeHidden();
+  await pane.getByText("Details", { exact: true }).click();
+  await pane.getByText("Continue in your terminal", { exact: true }).click();
+  await expect(pane.getByRole("note", { name: "CLI attach" })).toBeVisible();
+  await pane.getByRole("button", { name: "Hand back" }).click();
+  await expect(pane.locator(".mode-line")).toContainText("Agent driving");
 });
 
 test("mechanisms respond to the keyboard and open inspectors", async ({
@@ -628,16 +625,17 @@ test("low CPU activity remains Working and filters by host", async ({
   );
   await page.goto("/");
   await show(page, "Workers");
-  await page.getByRole("button", { name: "Working only", exact: true }).click();
-  await expect(page.locator("#workers tbody tr")).toHaveCount(1);
+  await page.getByRole("button", { name: /^Working · / }).click();
+  await expect(page.locator("#workers tbody tr.worker-row")).toHaveCount(1);
   await expect(page.locator("#workers tbody")).toContainText("Working");
-  await page.getByRole("button", { name: "node-2", exact: true }).click();
+  await page.getByRole("combobox", { name: "Machine" }).selectOption("node-2");
   await expect(page.locator("#workers table")).toHaveCount(0);
+  await expect(page.getByText("No workers match these filters")).toBeVisible();
   await expect(
-    page.getByText("No active workers matching current filter"),
+    page.getByRole("button", { name: "Clear filters" }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "Working only" }).click();
-  await expect(page.locator("#workers tbody tr")).toHaveCount(1);
+  await page.getByRole("button", { name: /^All · / }).click();
+  await expect(page.locator("#workers tbody tr.worker-row")).toHaveCount(1);
 });
 for (const demo of [false, true]) {
   test(`Pop out keeps the selected ${demo ? "demo" : "live"} worker on reload`, async ({
@@ -656,19 +654,18 @@ for (const demo of [false, true]) {
       });
     });
     await page.goto("/#/workers");
-    await page
-      .getByRole("row", { name: /node-2/ })
-      .getByRole("button", { name: "Watch", exact: true })
-      .click();
+    await pinFromRow(page, page.getByRole("row", { name: /node-2/ }));
     const opened = page.waitForEvent("popup");
+    await page.getByLabel("More dock actions").click();
     await page.getByRole("button", { name: "Pop out" }).click();
     const popup = await opened;
     const dock = popup.getByRole("complementary", { name: "Watching 1 agent" });
     await expect(popup).toHaveURL(/\/#dock(?:\/\d+)?$/);
-    await expect(dock).toContainText("node-2 / 42");
+    const pane = dock.getByRole("article", { name: /· node-2$/ });
+    await expect(pane.locator(".pane-facts")).toContainText("PID42");
     await popup.waitForLoadState("networkidle");
     await popup.reload({ waitUntil: "networkidle" });
-    await expect(dock).toContainText("node-2 / 42");
+    await expect(pane.locator(".pane-facts")).toContainText("PID42");
     await expect(popup.getByRole("main")).toBeHidden();
     await popup.close();
   });
@@ -688,10 +685,7 @@ test("four pinned panes persist through tab navigation", async ({ page }) => {
   await page.goto("/");
   await show(page, "Workers");
   for (let i = 0; i < 4; i++)
-    await page
-      .getByRole("button", { name: "Watch", exact: true })
-      .first()
-      .click();
+    await pinFromRow(page, page.locator(".worker-row").nth(i));
   await expect(page.locator(".worker-pane")).toHaveCount(4);
   await show(page, "Method");
   await expect(page.locator(".worker-pane")).toHaveCount(4);
@@ -769,16 +763,17 @@ test("configured control plane opens separately and a paused milestone leads to 
         ...(evidence.shell as object),
         topology: {
           control_plane: {
-            omnigent_host: "node-1",
+            host: "node-1",
             exposure: "tailscale-serve",
-            omnigent_url: "https://console.example.org",
+            url: "https://console.example.org",
+            label: "Fleet console",
           },
         },
       },
     }),
   );
   await page.goto("/");
-  const link = page.getByRole("link", { name: /Omnigent/ });
+  const link = page.getByRole("link", { name: /Fleet console/ });
   await expect(link).toHaveAttribute("href", "https://console.example.org");
   await expect(link).toHaveAttribute("rel", /noreferrer/);
   await expect(link).toHaveAttribute("target", "_blank");
@@ -800,9 +795,7 @@ test("compact mobile shell keeps Overview visible and controls reachable", async
   await rail.getByText("Health", { exact: true }).click();
   await expect(rail.getByRole("button", { name: /Governor/ })).toBeVisible();
   await page.keyboard.press("Escape");
-  await expect(
-    page.getByRole("button", { name: "Toggle theme" }),
-  ).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "Theme" })).toBeVisible();
 });
 
 test("Method separates zero observed uses from missing telemetry", async ({
@@ -1175,9 +1168,16 @@ test("Decisions 1-click remediation plans and confirms housekeep.safe_reclaim", 
 
   await page.goto("/");
   await show(page, "Decisions");
+  // The explanation is plain language; the raw command stays behind the
+  // disclosure until the operator asks for it.
   await expect(
-    page.getByText("Run keel housekeep on node-1 to reclaim caches."),
+    page.getByText("Clean up reclaimable files on node-1 to reclaim caches."),
   ).toBeVisible();
+  await expect(page.getByText("Run keel housekeep on node-1")).toHaveCount(0);
+  const card = page.locator(".decision-card").first();
+  await expect(
+    card.getByText("keel housekeep --host node-1 --tier safe --apply"),
+  ).toBeHidden();
   await page.getByRole("button", { name: "Delete reclaimable files" }).click();
   const drawer = page.locator("#drawer");
   await expect(drawer).toContainText("Reclaim Tier 1 caches on node-1");
@@ -1241,13 +1241,10 @@ test("Watch auto-expands minimized dock, renders rich activity cards, and suppor
   await page.goto("/");
   await show(page, "Workers");
   await expect(page.getByRole("link", { name: "Open in Rex" })).toBeVisible();
-  await page
-    .getByRole("button", { name: "Watch", exact: true })
-    .first()
-    .click();
+  await pinFromRow(page, page.locator(".worker-row").first());
 
   const dock = page.getByRole("complementary", { name: "Watching 1 agent" });
-  await expect(dock).toContainText("Live Watch Dock · Watching 1 agent");
+  await expect(dock).toContainText("Watching 1 agent");
   await expect(dock).toContainText("Check build failures");
   await expect(dock).toContainText("All checks now pass.");
 
@@ -1256,8 +1253,12 @@ test("Watch auto-expands minimized dock, renders rich activity cards, and suppor
     dock.getByRole("button", { name: "Restore dock" }),
   ).toBeVisible();
 
-  // Watching toggles the pin off. Activate the row to reopen its pane.
-  await page.getByRole("row", { name: /Watching/ }).press("Enter");
+  // Pinning an already pinned worker wakes the minimized dock.
+  await page.keyboard.press("Control+k");
+  await page
+    .getByRole("combobox", { name: "Search commands" })
+    .fill("node-1 · 41");
+  await page.keyboard.press("Enter");
   await expect(dock.getByRole("button", { name: "Minimize" })).toBeVisible();
 
   await dock.getByRole("button", { name: "Conversation", exact: true }).click();
@@ -1389,6 +1390,7 @@ test("Pressure Recovery drawer shows swap holders and plans host.tune_resources"
                   ram_total_bytes: 32 * 1024 ** 3,
                   ram_used_bytes: 16 * 1024 ** 3,
                   swap_used_bytes: 4 * 1024 ** 3,
+                  active_memory_pressure: false,
                   free_disk_bytes: 120 * 1024 ** 3,
                   swap_attribution: {
                     cause: "cold_swap",
@@ -1407,9 +1409,9 @@ test("Pressure Recovery drawer shows swap holders and plans host.tune_resources"
           ],
         },
         governor: {
-          state: "RED",
-          allow_background_spawns: false,
-          reasons: ["Swap RED"],
+          state: "GREEN",
+          allow_background_spawns: true,
+          reasons: [],
         },
         tool_matrix: {},
       },
@@ -1426,6 +1428,16 @@ test("Pressure Recovery drawer shows swap holders and plans host.tune_resources"
               estimated_reclaimable_bytes: 1024 ** 3,
               pressure_cause: "cold_swap",
               candidates: [],
+              build_outputs: [
+                {
+                  path: "/home/tester/workspace/app/target",
+                  bytes: 512 * 1024 ** 2,
+                  size_coverage: "complete",
+                  status: "idle",
+                  tier: "tier1",
+                },
+              ],
+              worktree_buckets: {},
             },
           },
         ],
@@ -1463,12 +1475,20 @@ test("Pressure Recovery drawer shows swap holders and plans host.tune_resources"
   });
 
   await page.goto("/");
-  await expect(page.getByText("1 can't take work · 1 offline")).toBeVisible();
-  await page
-    .getByRole("button", { name: "Free up memory", exact: true })
-    .click();
+  await expect(
+    page
+      .getByRole("button", { name: /^node-1\b/ })
+      .getByText("Swap high", { exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText(/can.t take work/)).toHaveCount(0);
+  await page.getByRole("button", { name: "Review swap", exact: true }).click();
   const drawer = page.locator("#drawer");
   await expect(drawer).toContainText("PID 4444 · node language-server");
+  await drawer.getByText("Review 1 build output").click();
+  await expect(
+    drawer.getByText("/home/tester/workspace/app/target"),
+  ).toBeVisible();
+  await expect(drawer).toContainText("512.0 MiB · Idle");
   await drawer
     .getByRole("button", { name: "Save pressure thresholds" })
     .click();

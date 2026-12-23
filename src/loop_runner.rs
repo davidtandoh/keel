@@ -204,7 +204,7 @@ fn commit_build(cwd: &Path, state: &loop_engine::MilestoneState) -> Result<Strin
 }
 
 fn receipt(report: &Value) -> Result<PathBuf> {
-    let dir = sessions::home()?.join(".keel/receipts");
+    let dir = keel::state_dir::for_home(&sessions::home()?)?.join("receipts");
     let _lock = managed_fs::lock_directory(&dir, true)?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     let path = dir.join(format!("loop-run-{}.json", jobs::new_id()?));

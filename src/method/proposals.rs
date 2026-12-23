@@ -86,7 +86,9 @@ pub(super) fn collect(home: Option<&Path>) -> Observation {
     let Some(home) = home else {
         return Observation::Missing;
     };
-    let Ok(path) = super::absolute(&home.join(".keel/kb-proposals.json")) else {
+    let Ok(path) = keel::state_dir::for_home(home)
+        .and_then(|state| super::absolute(&state.join("kb-proposals.json")))
+    else {
         return Observation::Invalid;
     };
     match super::regular_file(&path) {

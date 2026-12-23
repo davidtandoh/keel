@@ -71,13 +71,13 @@ it.each([
   ["the healthy score limit", { health_score: 75 }, ["Healthy", "good"]],
   [
     "a score just below the limit",
-    { health_score: 74, stage_0: { has_gate_script: false } },
-    ["Needs a check script", "warn"],
+    { health_score: 74, stage_0: { has_tests: false } },
+    ["Needs tests", "warn"],
   ],
   [
-    "a missing hub before other gaps",
+    "broken links on a repo without a hub",
     { kind: "unlinked", health_score: 40, stage_0: { broken_doc_links: 3 } },
-    ["Needs context hub", "bad"],
+    ["3 broken doc links", "bad"],
   ],
   [
     "an unfinished hub",
@@ -104,7 +104,7 @@ it("keeps checks behind Details and hides filters that match nothing", async () 
     projects: { projects: [project()] },
   });
   expect(screen.getByText("Healthy")).toBeTruthy();
-  expect(screen.queryByText("Lockfile")).toBeNull();
+  expect(screen.queryByText("README or docs")).toBeNull();
   const filters = within(
     screen.getByRole("group", { name: "Filter projects" }),
   );
@@ -112,7 +112,7 @@ it("keeps checks behind Details and hides filters that match nothing", async () 
     filters.getAllByRole("button").map((button) => button.textContent),
   ).toEqual(["All · 1", "Linked repos · 1"]);
   await user.click(screen.getByRole("button", { name: "Details for sample" }));
-  expect(screen.getByText("Lockfile")).toBeTruthy();
+  expect(screen.getByText("README or docs")).toBeTruthy();
   expect(value.open).not.toHaveBeenCalled();
 });
 
@@ -129,9 +129,9 @@ it("puts proposals in plain words and opens the catalog guide from the drawer", 
             {
               priority: 2,
               kind: "stage_0",
-              title: "Complete Stage 0 foundations",
+              title: "Add repository basics",
               detail: "Review instructions",
-              suggested_skill: "new-project",
+              suggested_skill: "repo-basics",
             },
           ],
         }),
@@ -141,11 +141,11 @@ it("puts proposals in plain words and opens the catalog guide from the drawer", 
   await user.click(screen.getByRole("button", { name: "sample" }));
   const inspector = drawer(value);
   expect(inspector.getByText("Set up the project basics")).toBeTruthy();
-  expect(inspector.queryByText(/new-project/)).toBeNull();
+  expect(inspector.queryByText(/repo-basics/)).toBeNull();
   await user.click(
     inspector.getByRole("button", { name: "About: Set up the project basics" }),
   );
-  expect(inspector.getByText(/new-project/)).toBeTruthy();
+  expect(inspector.getByText(/repo-basics/)).toBeTruthy();
   await user.click(
     inspector.getByRole("button", { name: "Create catalog entry" }),
   );
@@ -168,7 +168,10 @@ it("teaches where projects come from and looks again without an action", async (
   expect(screen.queryByRole("group", { name: "Filter projects" })).toBeNull();
   await user.click(screen.getByRole("button", { name: "Look again" }));
   expect(await screen.findByText("Updated.")).toBeTruthy();
-  expect(vi.mocked(fetch).mock.calls[0][0]).toBe("/api/projects?refresh=1");
+  // The Context Hub panel also reads its own state; order is not the contract.
+  expect(vi.mocked(fetch).mock.calls.map((call) => call[0])).toContain(
+    "/api/projects?refresh=1",
+  );
   expect(value.refresh).toHaveBeenCalled();
   expect(value.plan).not.toHaveBeenCalled();
 });
@@ -361,6 +364,29 @@ it("says in plain words that network checks have not run", async () => {
     screen.getByRole("button", { name: "Check for new results" }),
   );
   expect(value.refreshNetwork).toHaveBeenCalledTimes(1);
+});
+
+it("explains the sampler once, however many machines lack results", () => {
+  mount(
+    <NetworkView />,
+    network([
+      { id: "studio", error: REASON },
+      { id: "builder", error: REASON },
+      { id: "edge", data: { latest: sample({ direct: 1, relay: 0 }) } },
+      { id: "relay", data: { latest: sample({ direct: 0, relay: 2 }) } },
+    ]),
+    { view: "network" },
+  );
+  for (const id of ["studio", "builder"])
+    expect(
+      screen.getByRole("heading", {
+        name: `Network checks haven't run on ${id} yet`,
+      }),
+    ).toBeTruthy();
+  expect(screen.getByText(/in 24 hours · Direct$/)).toBeTruthy();
+  expect(screen.getByText(/in 24 hours · Relayed only$/)).toBeTruthy();
+  expect(screen.getAllByText(/cannot start the sampler/)).toHaveLength(1);
+  expect(screen.getAllByText(/once it is back/)).toHaveLength(1);
 });
 
 it.each([

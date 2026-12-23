@@ -36,10 +36,58 @@ pub struct TelemetryCoverage {
     pub hosts_sampled: usize,
     pub hosts_total: usize,
     pub hosts_missing: Vec<String>,
+    pub stale_hosts: Vec<String>,
+    pub incomplete_hosts: Vec<String>,
+    pub window_days: u32,
     pub sessions_scanned: usize,
     pub antigravity_limit: usize,
     pub is_partial: bool,
     pub summary: String,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure coverage summary formatter keeps every dimension explicit without a one-off struct"
+)]
+pub(crate) fn format_coverage_summary(
+    hosts_sampled: usize,
+    hosts_total: usize,
+    hosts_missing: &[String],
+    stale_hosts: &[String],
+    incomplete_hosts: &[String],
+    sessions_scanned: usize,
+    is_partial: bool,
+    no_sources: bool,
+) -> String {
+    if !is_partial {
+        return format!(
+            "{hosts_sampled}/{hosts_total} hosts sampled; {sessions_scanned} sessions scanned (complete)"
+        );
+    }
+    let mut reasons = Vec::new();
+    if !hosts_missing.is_empty() {
+        reasons.push(format!("missing: {}", hosts_missing.join(", ")));
+    }
+    if !stale_hosts.is_empty() {
+        reasons.push(format!("stale: {}", stale_hosts.join(", ")));
+    }
+    if !incomplete_hosts.is_empty() {
+        reasons.push(format!("incomplete: {}", incomplete_hosts.join(", ")));
+    }
+    if !reasons.is_empty() {
+        format!(
+            "{hosts_sampled}/{hosts_total} hosts sampled ({}); {sessions_scanned} sessions scanned (partial)",
+            reasons.join("; ")
+        )
+    } else if no_sources {
+        format!(
+            "{hosts_sampled}/{hosts_total} hosts sampled; 0 sessions scanned (no telemetry sources)"
+        )
+    } else {
+        format!(
+            "{hosts_sampled}/{hosts_total} hosts sampled; {sessions_scanned} sessions scanned (capped sample, agy limit {ANTIGRAVITY_SESSIONS})"
+        )
+    }
 }
 
 pub(super) struct LocalCollectReport {
@@ -1688,5 +1736,50 @@ mod tests {
         }
         let prose = serde_json::json!({"timestamp":"2026-01-01T00:00:00Z","type":"user","message":{"content":"Please read ship SKILL.md next"}});
         assert_eq!(session_event(&prose.to_string(), &skills), None);
+    }
+
+    #[test]
+    fn coverage_summary_formats_human_readable_prose_without_debug_syntax() {
+        let missing = vec!["beta".to_owned(), "gamma".to_owned()];
+        let stale = vec!["delta".to_owned()];
+        let incomplete = vec!["epsilon".to_owned()];
+        let summary = format_coverage_summary(1, 4, &missing, &stale, &incomplete, 42, true, false);
+        assert!(!summary.contains('['));
+        assert!(!summary.contains(']'));
+        assert!(!summary.contains('"'));
+        assert!(summary.contains("missing: beta, gamma"));
+        assert!(summary.contains("stale: delta"));
+        assert!(summary.contains("incomplete: epsilon"));
+        assert!(summary.contains("1/4 hosts sampled"));
+        assert!(summary.contains("42 sessions scanned (partial)"));
+
+        let complete = format_coverage_summary(3, 3, &[], &[], &[], 120, false, false);
+        assert_eq!(
+            complete,
+            "3/3 hosts sampled; 120 sessions scanned (complete)"
+        );
+
+        let no_sources = format_coverage_summary(1, 1, &[], &[], &[], 0, true, true);
+        assert_eq!(
+            no_sources,
+            "1/1 hosts sampled; 0 sessions scanned (no telemetry sources)"
+        );
+
+        let serialized = serde_json::to_value(TelemetryCoverage {
+            hosts_sampled: 1,
+            hosts_total: 2,
+            hosts_missing: vec!["beta".to_owned()],
+            stale_hosts: vec!["alpha".to_owned()],
+            incomplete_hosts: vec!["alpha".to_owned()],
+            window_days: 30,
+            sessions_scanned: 10,
+            antigravity_limit: ANTIGRAVITY_SESSIONS,
+            is_partial: true,
+            summary,
+        })
+        .unwrap();
+        assert_eq!(serialized["stale_hosts"], serde_json::json!(["alpha"]));
+        assert_eq!(serialized["incomplete_hosts"], serde_json::json!(["alpha"]));
+        assert_eq!(serialized["window_days"], 30);
     }
 }

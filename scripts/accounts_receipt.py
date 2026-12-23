@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -46,16 +47,17 @@ def parse_profile(spec: str) -> tuple[str, str, str | None]:
     return parts[0], parts[1], config_dir
 
 
-def probe_one(harness: str, config_dir: str | None) -> dict[str, object]:
+def probe_one(command: str, harness: str, config_dir: str | None) -> dict[str, object]:
     env = os.environ.copy()
-    env.pop("QUOTA_AXI_MAX_AGE", None)
+    # An inherited cache-age override could present old evidence as current.
+    env.pop(re.sub(r"[^A-Za-z0-9]", "_", Path(command).name).upper() + "_MAX_AGE", None)
     key = "CLAUDE_CONFIG_DIR" if harness == "claude" else "CODEX_HOME"
     env.pop(key, None)
     if config_dir:
         env[key] = str(Path.home() / config_dir[2:])
     try:
         proc = subprocess.run(
-            ["quota-axi", "--provider", harness, "--json", "--no-credential-refresh"],
+            [command, "--provider", harness, "--json", "--no-credential-refresh"],
             capture_output=True,
             text=True,
             timeout=10,
@@ -131,9 +133,17 @@ def main() -> int:
         help="Profile spec as id:claude|codex:[~/dir] (repeatable)",
     )
     parser.add_argument("--output", type=Path, default=STATE)
+    parser.add_argument(
+        "--quota-command",
+        default=os.environ.get("KEEL_QUOTA_CMD", ""),
+        help="Quota adapter executable name or path (default: $KEEL_QUOTA_CMD)",
+    )
     args = parser.parse_args()
+    if not args.quota_command:
+        # Keep the last receipt; an unconfigured probe has no evidence to write.
+        parser.error("no quota adapter: pass --quota-command or set KEEL_QUOTA_CMD")
     profiles = {
-        pid: probe_one(harness, config_dir)
+        pid: probe_one(args.quota_command, harness, config_dir)
         for pid, harness, config_dir in args.profile
     }
     payload: dict[str, object] = {

@@ -62,6 +62,11 @@ def _read_bounded_regular(path, limit):
         os.close(fd)
 
 
+def _overlaps(target, lease_path):
+    lease = _norm(lease_path)
+    return os.path.commonpath([target, lease]) in (target, lease)
+
+
 def revalidate_no_active_lease(root, target, policy):
     norm_target = _norm(target)
     state_dir = policy.get("state_dir")
@@ -78,7 +83,7 @@ def revalidate_no_active_lease(root, target, policy):
                 if rec.get("state") == "reaped":
                     continue
                 ephemeral = rec.get("ephemeral_dir")
-                if isinstance(ephemeral, str) and _norm(ephemeral) == norm_target:
+                if isinstance(ephemeral, str) and _overlaps(norm_target, ephemeral):
                     raise ValueError("active worker lease protects target")
 
     for lease_dir in policy.get("lease_dirs") or []:
@@ -102,13 +107,14 @@ def revalidate_no_active_lease(root, target, policy):
                 raise ValueError("unsafe lease entry")
             snippet = json.loads(_read_bounded_regular(lease_path, MAX_LEASE_BYTES))
             lease_target = snippet.get("path") if isinstance(snippet, dict) else None
-            if isinstance(lease_target, str) and _norm(lease_target) == norm_target:
+            if isinstance(lease_target, str) and _overlaps(norm_target, lease_target):
                 raise ValueError("active worktree lease protects target")
 
 
 def _run_git_status_bounded(target_abs, env):
     proc = subprocess.Popen(
-        ["git", "-C", target_abs, "-c", "core.fsmonitor=false", "status", "--porcelain"],
+        ["git", "-C", target_abs, "-c", "core.fsmonitor=false", "status",
+         "--porcelain", "--ignored", "--untracked-files=all"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -164,7 +170,7 @@ def _run_git_status_bounded(target_abs, env):
 
 
 def revalidate_worktree(parent_fd, target_name, target_abs, kind):
-    if kind == "dir":
+    if kind in ("dir", "scratch_dir", "build_dir"):
         return
     if kind != "clean_worktree":
         raise ValueError(f"refusing worktree reclaim with uncertain git status ({kind})")
@@ -201,17 +207,43 @@ def revalidate_worktree(parent_fd, target_name, target_abs, kind):
         os.close(dir_fd)
 
 
-def walk_tree(parent_fd, name, depth, max_depth, device, count, max_entries, apply):
+def refuse_guarded_entries(dir_fd, names, guard):
+    """Refuse a directory that holds a repository or state Keel does not understand."""
+    if any(name.lower() == ".git" for name in names) or {"HEAD", "objects", "refs"} <= set(names):
+        raise ValueError("container_with_nested_repos: nested Git repository or worktree refused")
+    known = set(guard.get("dependency_locks") or [])
+    state_names = set(guard.get("state_names") or [])
+    suffixes = tuple(guard.get("state_suffixes") or [])
+    for name in names:
+        lowered = name.lower()
+        if lowered not in known and (lowered in state_names or lowered.endswith(suffixes)):
+            raise ValueError("container_with_state_files: unrecognised state or lock entry refused")
+        if guard.get("refuse_directory_links"):
+            if not stat.S_ISLNK(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
+                continue
+            try:
+                linked = os.stat(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(linked.st_mode):
+                raise ValueError("nested_scan_incomplete: directory symlink refused")
+
+
+def walk_tree(parent_fd, name, depth, max_depth, device, count, max_entries, apply, guard=None):
     count[0] += 1
     if count[0] > max_entries or depth > max_depth:
         raise ValueError("housekeeping target exceeds bounded entry or depth limit")
     info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-    if stat.S_ISLNK(info.st_mode):
+    if stat.S_ISLNK(info.st_mode) and depth == 0:
         raise ValueError("symlink target refused")
     if info.st_dev != device:
         raise ValueError("target crosses filesystem boundary")
     is_dir = stat.S_ISDIR(info.st_mode)
-    if not is_dir and not stat.S_ISREG(info.st_mode):
+    # Internal symlinks, FIFOs and sockets are unlinked as directory entries
+    # (unlinkat never follows a link), so nothing outside the target is touched.
+    unlinkable = (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                  or stat.S_ISFIFO(info.st_mode) or stat.S_ISSOCK(info.st_mode))
+    if not is_dir and not unlinkable:
         raise ValueError("unsupported entry type in housekeeping target")
     if is_dir:
         fd = os.open(name, DIR_FLAGS, dir_fd=parent_fd)
@@ -222,8 +254,11 @@ def walk_tree(parent_fd, name, depth, max_depth, device, count, max_entries, app
                 os.fchmod(fd, stat.S_IMODE(info.st_mode) | 0o700)
             with os.scandir(fd) as children:
                 child_names = sorted(child.name for child in children)
+            if guard is not None:
+                refuse_guarded_entries(fd, child_names, guard)
             for child_name in child_names:
-                walk_tree(fd, child_name, depth + 1, max_depth, device, count, max_entries, apply)
+                walk_tree(fd, child_name, depth + 1, max_depth, device, count, max_entries, apply,
+                          guard)
         finally:
             os.close(fd)
         if apply:
@@ -247,6 +282,10 @@ def reclaim(root, target, max_entries, max_depth, apply, policy=None):
     if any(part in ("", ".", "..") for part in [*root_parts, *rel_parts]):
         raise ValueError("invalid path segment")
     policy = policy or {}
+    kind = policy.get("kind", "dir")
+    guard = policy.get("guard")
+    if kind in ("scratch_dir", "build_dir") and not isinstance(guard, dict):
+        raise ValueError("missing content guard for reclaim target")
     revalidate_no_active_lease(root, target, policy)
     with ExitStack() as stack:
         root_fd = os.open("/", DIR_FLAGS)
@@ -265,12 +304,15 @@ def reclaim(root, target, max_entries, max_depth, apply, policy=None):
             return
         if stat.S_ISLNK(info.st_mode):
             raise ValueError("symlink target refused")
-        revalidate_worktree(parent_fd, target_name, target, policy.get("kind", "dir"))
+        revalidate_worktree(parent_fd, target_name, target, kind)
         device = os.fstat(parent_fd).st_dev
-        # Phase 1: validate entire tree read-only first; any symlink aborts before any deletion.
-        walk_tree(parent_fd, target_name, 0, max_depth, device, [0], max_entries, False)
+        # Phase 1: validate the entire tree read-only first; a symlinked root,
+        # device file, or filesystem crossing aborts before any deletion.
+        walk_tree(parent_fd, target_name, 0, max_depth, device, [0], max_entries, False, guard)
         if apply:
-            walk_tree(parent_fd, target_name, 0, max_depth, device, [0], max_entries, True)
+            revalidate_no_active_lease(root, target, policy)
+            revalidate_worktree(parent_fd, target_name, target, kind)
+            walk_tree(parent_fd, target_name, 0, max_depth, device, [0], max_entries, True, guard)
 
 
 _policy = json.loads(sys.argv[6]) if len(sys.argv) > 6 else {}

@@ -12,6 +12,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 
+use crate::schema::Fleet;
 use crate::{component, input, jobs, managed_fs, sessions};
 
 const CORE_BYTES: usize = 128 * 1024;
@@ -77,6 +78,19 @@ impl Harness {
             Self::Codex => Markers::new("codex-global"),
             Self::Gemini => Markers::new("antigravity-global"),
         }
+    }
+
+    /// Digest of the managed block body that `keel method sync` would write.
+    /// Line endings are normalized, so local edits outside the block and CRLF
+    /// files do not read as drift.
+    fn block_sha256(self, source: &Source) -> Result<String> {
+        let body = source.body(self)?;
+        let lines: Vec<_> = body
+            .trim_end_matches(['\r', '\n'])
+            .split('\n')
+            .map(|line| line.trim_end_matches('\r'))
+            .collect();
+        sha256(&lines.join("\n"))
     }
 }
 
@@ -222,37 +236,69 @@ fn rule_parts(text: &str) -> Result<(RuleMetadata, &str)> {
     anyhow::bail!("missing closing frontmatter delimiter after {first:?}")
 }
 
+const MARKER_PREFIX: &str = "<!-- keel:method:";
+// Files written before the rename keep these delimiters until the next sync.
+const LEGACY_MARKER_PREFIX: &str = "<!-- agent-kit:";
+
+pub fn is_managed_marker(line: &str) -> bool {
+    line.starts_with(MARKER_PREFIX) || line.starts_with(LEGACY_MARKER_PREFIX)
+}
+
+/// Begin and end lines accepted for a managed block, current names first.
+pub fn marker_pairs(label: &str) -> [(String, String); 2] {
+    [MARKER_PREFIX, LEGACY_MARKER_PREFIX].map(|prefix| {
+        (
+            format!("{prefix}{label}:begin -->"),
+            format!("{prefix}{label}:end -->"),
+        )
+    })
+}
+
 struct Markers {
-    begin: String,
-    end: String,
+    pairs: [(String, String); 2],
 }
 
 impl Markers {
     fn new(label: &str) -> Self {
         Self {
-            begin: format!("<!-- agent-kit:{label}:begin -->"),
-            end: format!("<!-- agent-kit:{label}:end -->"),
+            pairs: marker_pairs(label),
         }
     }
 
     fn range(&self, text: &str) -> Result<Option<Range<usize>>> {
+        let mut found = None;
+        for (begin, end) in &self.pairs {
+            if let Some(range) = Self::pair_range(begin, end, text)? {
+                ensure!(
+                    found.is_none(),
+                    "malformed managed block: duplicate {begin}"
+                );
+                found = Some(range);
+            }
+        }
+        Ok(found)
+    }
+
+    fn pair_range(
+        begin_marker: &str,
+        end_marker: &str,
+        text: &str,
+    ) -> Result<Option<Range<usize>>> {
         let mut begin = None;
         let mut end = None;
         let mut offset = 0;
         for line in text.split_inclusive('\n') {
             let marker = line.trim_end_matches(['\r', '\n']);
-            if marker == self.begin {
+            if marker == begin_marker {
                 ensure!(
                     begin.is_none(),
-                    "malformed managed block: duplicate {}",
-                    self.begin
+                    "malformed managed block: duplicate {begin_marker}"
                 );
                 begin = Some(offset);
-            } else if marker == self.end {
+            } else if marker == end_marker {
                 ensure!(
                     begin.is_some() && end.is_none(),
-                    "malformed managed block: unexpected {}",
-                    self.end
+                    "malformed managed block: unexpected {end_marker}"
                 );
                 end = Some(offset + marker.len());
             }
@@ -261,7 +307,7 @@ impl Markers {
         match (begin, end) {
             (Some(begin), Some(end)) => Ok(Some(begin..end)),
             (None, None) => Ok(None),
-            _ => anyhow::bail!("malformed managed block: missing {}", self.end),
+            _ => anyhow::bail!("malformed managed block: missing {end_marker}"),
         }
     }
 
@@ -270,12 +316,9 @@ impl Markers {
             self.range(body)?.is_none(),
             "source contains a destination managed block"
         );
-        let block = format!(
-            "{}\n{}\n{}",
-            self.begin,
-            body.trim_end_matches(['\r', '\n']),
-            self.end
-        );
+        // Always write the current names, which also migrates a legacy block.
+        let (begin, end) = &self.pairs[0];
+        let block = format!("{begin}\n{}\n{end}", body.trim_end_matches(['\r', '\n']),);
         if let Some(range) = self.range(&current)? {
             current.replace_range(range, &block);
         } else {
@@ -456,6 +499,63 @@ impl Plan {
     }
 }
 
+/// The configured method kit root. `method.kit_root` wins over `method.path`.
+pub fn kit_root(fleet: &Fleet, config: &Path) -> Option<String> {
+    let method = fleet.method.as_ref()?;
+    method
+        .kit_root
+        .as_deref()
+        .or(method.path.as_deref())
+        .map(|raw| {
+            if raw.starts_with("~/") || Path::new(raw).is_absolute() {
+                raw.to_string()
+            } else {
+                config
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .join(raw)
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        })
+}
+
+/// What the account probe needs to detect method drift: accepted markers and
+/// the digest `keel method sync` would produce. Null without a configured kit
+/// and an opted-in profile. An unreadable kit leaves digests null, so the probe
+/// then checks only that a managed block exists.
+pub fn expectations(fleet: Option<&Fleet>) -> serde_json::Value {
+    let Some(fleet) = fleet.filter(|fleet| fleet.agent_profiles.iter().any(|p| p.sync_method))
+    else {
+        return serde_json::Value::Null;
+    };
+    let config = fleet
+        .config_path
+        .as_deref()
+        .unwrap_or(Path::new("fleet.yaml"));
+    let Some(root) = kit_root(fleet, config) else {
+        return serde_json::Value::Null;
+    };
+    let root = match root.strip_prefix("~/") {
+        Some(rest) => sessions::home().map(|home| home.join(rest)),
+        None => Ok(PathBuf::from(&root)),
+    };
+    let source = root
+        .ok()
+        .and_then(|root| Source::load(&root).ok().flatten());
+    let expected = |harness: Harness| {
+        serde_json::json!({
+            "markers": harness.markers().pairs,
+            "sha256": source.as_ref().and_then(|source| harness.block_sha256(source).ok()),
+        })
+    };
+    serde_json::json!({
+        "read_limit": TARGET_BYTES,
+        "claude": expected(Harness::Claude),
+        "codex": expected(Harness::Codex),
+    })
+}
+
 pub fn claude_profiles(home: &Path) -> Result<Vec<PathBuf>> {
     let entries = managed_fs::bounded_entries(home, DIRECTORY_ENTRIES + 1)?;
     ensure!(
@@ -521,7 +621,7 @@ pub fn run(options: Options, out: &mut impl Write) -> Result<ExitCode> {
         receipt_path: None,
     };
     if options.apply {
-        let receipts = home.join(".keel/receipts");
+        let receipts = keel::state_dir::for_home(&home)?.join("receipts");
         let path = receipts.join(format!("method-sync-{}.json", jobs::new_id()?));
         ensure!(
             managed_fs::regular_file(&path)?.is_none(),

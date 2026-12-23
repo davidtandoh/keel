@@ -1,8 +1,10 @@
 import { defineConfig } from "vitest/config";
+import { themeInit } from "./theme-init-plugin";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [themeInit(), react(), tailwindcss()],
   build: { outDir: "../ui-dist", emptyOutDir: true, sourcemap: false },
   preview: {
     headers: {

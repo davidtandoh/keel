@@ -15,6 +15,8 @@ pub const MAX_FACTORY_MANIFEST_BYTES: usize = 64 * 1024;
 // Bound the number of nodes before allocating a YAML value tree.
 const MAX_YAML_EVENTS: usize = 32 * 1024;
 const MAX_HOSTS: usize = 128;
+pub const MAX_HOST_TAGS: usize = 16;
+pub const MAX_REQUEST_TAGS: usize = 8;
 pub const GIB: u64 = 1024 * 1024 * 1024;
 pub const MIB: u64 = 1024 * 1024;
 
@@ -61,8 +63,12 @@ pub struct Fleet {
     pub glass: Option<Glass>,
     pub front_door: Option<FrontDoor>,
     pub voice: Option<Voice>,
+    #[serde(default)]
+    pub notifications: Option<Notifications>,
     pub secrets: Option<Secrets>,
     pub previews: Option<Previews>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup: Option<Cleanup>,
     #[serde(default)]
     #[schemars(extend("maxProperties" = 64))]
     pub source_override: BTreeMap<String, SourceOverride>,
@@ -368,6 +374,19 @@ pub struct Host {
     #[serde(rename = "coordinator_checkout", alias = "firstmate_checkout")]
     #[schemars(length(min = 2, max = 4096))]
     pub coordinator_checkout: Option<String>,
+    /// Operator-declared host tags for placement filtering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 16))]
+    #[schemars(inner(
+        length(min = 1, max = 32),
+        regex(pattern = r"^[a-z0-9][a-z0-9-]{0,31}$")
+    ))]
+    pub tags: Vec<String>,
+    /// Absolute or home-relative workspace roots on this host, in scan and clone priority order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 16))]
+    #[schemars(inner(length(min = 2, max = 4096)))]
+    pub workspace_roots: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -382,8 +401,9 @@ pub struct AgentProfile {
     #[schemars(length(min = 3, max = 128))]
     #[schemars(regex(pattern = r"^~/(?!.*\.\.)[A-Za-z0-9._/-]{1,126}$"))]
     pub config_dir: Option<String>,
-    #[serde(default = "enabled")]
-    pub sync_pak: bool,
+    /// Keep this profile in step with the configured method kit. Off by default.
+    #[serde(default, alias = "sync_pak")]
+    pub sync_method: bool,
     #[serde(default = "enabled")]
     pub trace_export: bool,
     #[serde(default = "enabled")]
@@ -534,10 +554,13 @@ pub enum Connection {
 pub enum Capability {
     Core,
     Hygiene,
-    Firstmate,
-    Omnigent,
+    #[serde(alias = "firstmate")]
+    Coordinator,
+    #[serde(alias = "omnigent")]
+    ControlPlane,
     TailnetServe,
-    SecondMate,
+    #[serde(alias = "second-mate")]
+    CoordinatorHelper,
     Collector,
     TraceStore,
     PrBoard,
@@ -556,8 +579,8 @@ impl Capability {
     fn minimum_rung(self) -> Rung {
         match self {
             Self::Core | Self::Hygiene => Rung::One,
-            Self::Firstmate
-            | Self::Omnigent
+            Self::Coordinator
+            | Self::ControlPlane
             | Self::TailnetServe
             | Self::TraceStore
             | Self::MlflowGateway => Rung::Two,
@@ -641,10 +664,21 @@ pub struct Topology {
 #[derive(Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlPlane {
-    pub omnigent_host: String,
+    /// Host that runs the control plane.
+    #[serde(alias = "omnigent_host")]
+    pub host: String,
     /// Optional private HTTPS origin for the Studio operator link.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub omnigent_url: Option<String>,
+    #[serde(alias = "omnigent_url", skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Optional display name. Studio shows "Control plane" when it is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 64))]
+    pub label: Option<String>,
+    /// Optional control-plane CLI name, checked by `keel doctor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 64))]
+    #[schemars(regex(pattern = "^[a-z0-9._-]{1,64}$"))]
+    pub adapter: Option<String>,
     pub exposure: Exposure,
 }
 
@@ -773,15 +807,24 @@ pub struct Schedule {
 
 #[derive(Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
+#[schemars(extend("enum" = ["watch-resources", "inspect-clean", "trace-retention", "backpass", "retro", "fork-sync", "ci-health", "tool-update", "state-backup", "notify-eval"]))]
 pub enum ScheduleKind {
     WatchResources,
     InspectClean,
     TraceRetention,
+    #[serde(alias = "retro")]
     Backpass,
     ForkSync,
     CiHealth,
     ToolUpdate,
     StateBackup,
+    NotifyEval,
+}
+
+impl ScheduleKind {
+    pub fn implemented(&self) -> bool {
+        !matches!(self, Self::TraceRetention | Self::ForkSync | Self::CiHealth)
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -798,6 +841,33 @@ pub struct OnBreach {
     #[serde(default)]
     pub safe_cleanup: bool,
     pub notify_target: Option<CoordinatorBridge>,
+}
+
+/// Host housekeeping settings for `keel cleanup`.
+#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Cleanup {
+    /// Extra directories to search for Git worktrees, absolute or starting with `~/`.
+    /// They only widen discovery. Approval and protection rules stay the same.
+    #[schemars(length(max = 32))]
+    #[schemars(inner(length(min = 1, max = 4096)))]
+    pub worktree_roots: Vec<String>,
+}
+
+impl Cleanup {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.worktree_roots.len() <= 32,
+            "cleanup.worktree_roots must contain at most 32 entries"
+        );
+        ensure!(
+            self.worktree_roots
+                .iter()
+                .all(|root| valid_worktree_root(root)),
+            "invalid cleanup.worktree_roots path: use an absolute or ~/ path without parent traversal"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
@@ -1155,6 +1225,18 @@ pub fn check_yaml_structure(body: &str, strict_scalars: bool) -> Result<()> {
     bail!("fleet config contains too many YAML events (limit: {MAX_YAML_EVENTS})")
 }
 
+/// Validate one Spec 54 host or placement tag (`^[a-z0-9][a-z0-9-]{0,31}$`).
+pub fn valid_host_tag(tag: &str) -> bool {
+    (1..=32).contains(&tag.len())
+        && tag
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 pub fn valid_id(id: &str) -> bool {
     id.len() <= 63
         && id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
@@ -1247,6 +1329,11 @@ pub fn valid_factory_path(path: &str) -> bool {
     (1..=4096).contains(&path.len())
         && !path.split(['/', '\\']).any(|part| part == "..")
         && !path.chars().any(char::is_control)
+}
+
+/// A scan root that means the same directory from any working directory.
+pub fn valid_worktree_root(path: &str) -> bool {
+    valid_factory_path(path) && (path.starts_with('/') || path.starts_with("~/"))
 }
 
 impl AiDlcConfig {
@@ -1605,6 +1692,32 @@ impl Fleet {
                     "host {id}: coordinator_checkout must be an absolute or ~/ path without parent traversal or control characters"
                 );
             }
+            ensure!(
+                host.tags.len() <= MAX_HOST_TAGS,
+                "host {id}: tags must contain at most {MAX_HOST_TAGS} entries"
+            );
+            let mut seen_tags = BTreeSet::new();
+            for tag in &host.tags {
+                ensure!(
+                    valid_host_tag(tag),
+                    "host {id}: invalid tag '{tag}' (expected ^[a-z0-9][a-z0-9-]{{0,31}}$)"
+                );
+                ensure!(
+                    seen_tags.insert(tag.as_str()),
+                    "host {id}: duplicate tag '{tag}'"
+                );
+            }
+            ensure!(
+                host.workspace_roots.len() <= keel::workspace_roots::MAX_ROOTS,
+                "host {id}: workspace_roots must contain at most {} entries",
+                keel::workspace_roots::MAX_ROOTS
+            );
+            for root in &host.workspace_roots {
+                ensure!(
+                    keel::workspace_roots::valid_root_entry(root),
+                    "host {id}: invalid workspace_roots entry '{root}' (use an absolute or ~/ path without parent traversal)"
+                );
+            }
             host.resources
                 .validate()
                 .with_context(|| format!("host entry {number}: invalid resources"))?;
@@ -1656,14 +1769,25 @@ impl Fleet {
             Ok(())
         };
         if let Some(control) = &self.topology.control_plane {
-            require_host(
-                &control.omnigent_host,
-                "topology.control_plane.omnigent_host",
-            )?;
-            if let Some(url) = &control.omnigent_url {
+            require_host(&control.host, "topology.control_plane.host")?;
+            if let Some(url) = &control.url {
                 ensure!(
                     url.starts_with("https://") && valid_tracing_endpoint(url),
-                    "control_plane.omnigent_url must be an HTTPS origin without credentials or path"
+                    "control_plane.url must be an HTTPS origin without credentials or path"
+                );
+            }
+            if let Some(label) = &control.label {
+                ensure!(
+                    !label.trim().is_empty()
+                        && label.chars().count() <= 64
+                        && !label.chars().any(char::is_control),
+                    "control_plane.label must contain 1 to 64 printable characters"
+                );
+            }
+            if let Some(adapter) = &control.adapter {
+                ensure!(
+                    valid_agent_profile_id(adapter),
+                    "control_plane.adapter must contain 1 to 64 characters from a-z, 0-9, dot, underscore, or hyphen"
                 );
             }
         }
@@ -1829,6 +1953,491 @@ impl Fleet {
                 );
             }
         }
+        if let Some(cleanup) = &self.cleanup {
+            cleanup.validate()?;
+        }
+        if let Some(notifications) = &self.notifications {
+            notifications.validate()?;
+        }
+        Ok(())
+    }
+}
+
+pub fn valid_notify_env_name(name: &str) -> bool {
+    name.starts_with("KEEL_NOTIFY_")
+        && (13..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationRole {
+    #[default]
+    Auto,
+    Notifier,
+    ProducerOnly,
+}
+
+#[derive(
+    Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationKind {
+    WorkerNeedsInput,
+    GuardBlocked,
+    ApprovalPending,
+    JobFinished,
+    LaneFinished,
+    HostHealthCritical,
+    HostOffline,
+    Test,
+}
+
+impl NotificationKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkerNeedsInput => "worker_needs_input",
+            Self::GuardBlocked => "guard_blocked",
+            Self::ApprovalPending => "approval_pending",
+            Self::JobFinished => "job_finished",
+            Self::LaneFinished => "lane_finished",
+            Self::HostHealthCritical => "host_health_critical",
+            Self::HostOffline => "host_offline",
+            Self::Test => "test",
+        }
+    }
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Deserialize,
+    JsonSchema,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationSeverity {
+    #[default]
+    Info,
+    Warn,
+    Critical,
+}
+
+impl NotificationSeverity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationChannelKind {
+    OsDesktop,
+    Webhook,
+    StudioUi,
+}
+
+impl NotificationChannelKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OsDesktop => "os_desktop",
+            Self::Webhook => "webhook",
+            Self::StudioUi => "studio_ui",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookPreset {
+    #[default]
+    Generic,
+    Slack,
+    Discord,
+    Ntfy,
+}
+
+impl WebhookPreset {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Generic => "generic",
+            Self::Slack => "slack",
+            Self::Discord => "discord",
+            Self::Ntfy => "ntfy",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotificationKindsConfig {
+    pub worker_needs_input: bool,
+    pub guard_blocked: bool,
+    pub approval_pending: bool,
+    pub job_finished: bool,
+    pub lane_finished: bool,
+    pub host_health_critical: bool,
+    pub host_offline: bool,
+}
+
+impl Default for NotificationKindsConfig {
+    fn default() -> Self {
+        Self {
+            worker_needs_input: true,
+            guard_blocked: true,
+            approval_pending: true,
+            job_finished: true,
+            lane_finished: true,
+            host_health_critical: true,
+            host_offline: true,
+        }
+    }
+}
+
+impl NotificationKindsConfig {
+    pub const fn enabled_for(&self, kind: NotificationKind) -> bool {
+        match kind {
+            NotificationKind::WorkerNeedsInput => self.worker_needs_input,
+            NotificationKind::GuardBlocked => self.guard_blocked,
+            NotificationKind::ApprovalPending => self.approval_pending,
+            NotificationKind::JobFinished => self.job_finished,
+            NotificationKind::LaneFinished => self.lane_finished,
+            NotificationKind::HostHealthCritical => self.host_health_critical,
+            NotificationKind::HostOffline => self.host_offline,
+            NotificationKind::Test => true,
+        }
+    }
+}
+
+fn default_quiet_start() -> String {
+    "22:00".into()
+}
+
+fn default_quiet_end() -> String {
+    "07:00".into()
+}
+
+fn default_quiet_timezone() -> String {
+    "UTC".into()
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct QuietHoursConfig {
+    pub enabled: bool,
+    #[serde(default = "default_quiet_start")]
+    #[schemars(regex(pattern = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"))]
+    pub start: String,
+    #[serde(default = "default_quiet_end")]
+    #[schemars(regex(pattern = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"))]
+    pub end: String,
+    #[serde(default = "default_quiet_timezone")]
+    #[schemars(length(min = 1, max = 64))]
+    pub timezone: String,
+    #[serde(default = "default_true")]
+    pub allow_critical: bool,
+}
+
+impl Default for QuietHoursConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start: default_quiet_start(),
+            end: default_quiet_end(),
+            timezone: default_quiet_timezone(),
+            allow_critical: true,
+        }
+    }
+}
+
+fn valid_hhmm(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() == 5
+        && b[2] == b':'
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && b[4].is_ascii_digit()
+        && ((b[0] - b'0') * 10 + (b[1] - b'0')) < 24
+        && ((b[3] - b'0') * 10 + (b[4] - b'0')) < 60
+}
+
+fn valid_timezone_name(text: &str) -> bool {
+    (1..=64).contains(&text.len())
+        && !text.contains("..")
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+' | b':'))
+}
+
+const fn default_rate_max() -> u32 {
+    10
+}
+
+const fn default_rate_window() -> u64 {
+    300
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotificationRateLimitConfig {
+    #[serde(default = "default_rate_max")]
+    #[schemars(range(min = 1, max = 1000))]
+    pub max_per_window: u32,
+    #[serde(default = "default_rate_window")]
+    #[schemars(range(min = 10, max = 86400))]
+    pub window_secs: u64,
+    #[serde(default = "default_true")]
+    pub digest_on_burst: bool,
+}
+
+impl Default for NotificationRateLimitConfig {
+    fn default() -> Self {
+        Self {
+            max_per_window: default_rate_max(),
+            window_secs: default_rate_window(),
+            digest_on_burst: true,
+        }
+    }
+}
+
+const fn default_retry_max_attempts() -> u32 {
+    3
+}
+
+const fn default_retry_base_backoff_ms() -> u64 {
+    1000
+}
+
+const fn default_retry_max_backoff_ms() -> u64 {
+    30_000
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotificationRetryConfig {
+    #[serde(default = "default_retry_max_attempts")]
+    #[schemars(range(min = 1, max = 10))]
+    pub max_attempts: u32,
+    #[serde(default = "default_retry_base_backoff_ms")]
+    #[schemars(range(min = 1, max = 60000))]
+    pub base_backoff_ms: u64,
+    #[serde(default = "default_retry_max_backoff_ms")]
+    #[schemars(range(min = 1, max = 300000))]
+    pub max_backoff_ms: u64,
+}
+
+impl Default for NotificationRetryConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: default_retry_max_attempts(),
+            base_backoff_ms: default_retry_base_backoff_ms(),
+            max_backoff_ms: default_retry_max_backoff_ms(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationChannelConfig {
+    #[schemars(length(min = 1, max = 63), regex(pattern = r"^[a-z][a-z0-9-]{0,62}$"))]
+    pub id: String,
+    pub kind: NotificationChannelKind,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub min_severity: NotificationSeverity,
+    #[serde(default)]
+    #[schemars(length(max = 16))]
+    pub kinds: Vec<NotificationKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<WebhookPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        length(min = 13, max = 64),
+        regex(pattern = r"^KEEL_NOTIFY_[A-Z0-9_]+$")
+    )]
+    pub url_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        length(min = 13, max = 64),
+        regex(pattern = r"^KEEL_NOTIFY_[A-Z0-9_]+$")
+    )]
+    pub token_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        length(min = 13, max = 64),
+        regex(pattern = r"^KEEL_NOTIFY_[A-Z0-9_]+$")
+    )]
+    pub auth_header_env: Option<String>,
+}
+
+impl NotificationChannelConfig {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            valid_id(&self.id),
+            "invalid notification channel id '{}'",
+            self.id
+        );
+        ensure!(
+            self.kinds.len() <= 16,
+            "notification channel '{}' has too many kind filters",
+            self.id
+        );
+        match self.kind {
+            NotificationChannelKind::Webhook => {
+                let url_env = self
+                    .url_env
+                    .as_deref()
+                    .with_context(|| format!("webhook channel '{}' requires url_env", self.id))?;
+                ensure!(
+                    valid_notify_env_name(url_env),
+                    "webhook channel '{}' url_env must be a KEEL_NOTIFY_* env var name, never an inline URL",
+                    self.id
+                );
+                if let Some(token_env) = self.token_env.as_deref() {
+                    ensure!(
+                        valid_notify_env_name(token_env),
+                        "webhook channel '{}' token_env must be a KEEL_NOTIFY_* env var name, never an inline token",
+                        self.id
+                    );
+                }
+                if let Some(auth_header_env) = self.auth_header_env.as_deref() {
+                    ensure!(
+                        valid_notify_env_name(auth_header_env),
+                        "webhook channel '{}' auth_header_env must be a KEEL_NOTIFY_* env var name, never an inline header value",
+                        self.id
+                    );
+                }
+            }
+            NotificationChannelKind::OsDesktop | NotificationChannelKind::StudioUi => {
+                ensure!(
+                    self.preset.is_none()
+                        && self.url_env.is_none()
+                        && self.token_env.is_none()
+                        && self.auth_header_env.is_none(),
+                    "non-webhook channel '{}' cannot set preset, url_env, token_env, or auth_header_env",
+                    self.id
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+const fn default_cooldown_secs() -> u64 {
+    300
+}
+
+pub const DEFAULT_WORKER_NEEDS_INPUT_GRACE_SECS: u64 = 20;
+
+const fn default_worker_needs_input_grace_secs() -> u64 {
+    DEFAULT_WORKER_NEEDS_INPUT_GRACE_SECS
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Notifications {
+    pub enabled: bool,
+    pub role: NotificationRole,
+    #[serde(default = "default_cooldown_secs")]
+    #[schemars(range(min = 0, max = 86400))]
+    pub cooldown_secs: u64,
+    #[serde(default = "default_worker_needs_input_grace_secs")]
+    #[schemars(range(min = 0, max = 300))]
+    pub worker_needs_input_grace_secs: u64,
+    pub notify_on_recovery: bool,
+    pub kinds: NotificationKindsConfig,
+    pub quiet_hours: QuietHoursConfig,
+    pub rate_limit: NotificationRateLimitConfig,
+    pub retry: NotificationRetryConfig,
+    #[schemars(length(max = 16))]
+    pub channels: Vec<NotificationChannelConfig>,
+}
+
+impl Default for Notifications {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            role: NotificationRole::Auto,
+            cooldown_secs: default_cooldown_secs(),
+            worker_needs_input_grace_secs: default_worker_needs_input_grace_secs(),
+            notify_on_recovery: false,
+            kinds: NotificationKindsConfig::default(),
+            quiet_hours: QuietHoursConfig::default(),
+            rate_limit: NotificationRateLimitConfig::default(),
+            retry: NotificationRetryConfig::default(),
+            channels: Vec::new(),
+        }
+    }
+}
+
+impl Notifications {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.cooldown_secs <= 86400,
+            "notifications.cooldown_secs must be 0 to 86400"
+        );
+        ensure!(
+            self.worker_needs_input_grace_secs <= 300,
+            "notifications.worker_needs_input_grace_secs must be 0 to 300"
+        );
+        ensure!(
+            valid_hhmm(&self.quiet_hours.start) && valid_hhmm(&self.quiet_hours.end),
+            "notifications.quiet_hours start/end must be HH:MM (00:00 to 23:59)"
+        );
+        ensure!(
+            valid_timezone_name(&self.quiet_hours.timezone),
+            "notifications.quiet_hours.timezone must be a safe IANA zone or UTC offset"
+        );
+        ensure!(
+            (1..=1000).contains(&self.rate_limit.max_per_window),
+            "notifications.rate_limit.max_per_window must be 1 to 1000"
+        );
+        ensure!(
+            (10..=86400).contains(&self.rate_limit.window_secs),
+            "notifications.rate_limit.window_secs must be 10 to 86400"
+        );
+        ensure!(
+            (1..=10).contains(&self.retry.max_attempts),
+            "notifications.retry.max_attempts must be 1 to 10"
+        );
+        ensure!(
+            (1..=60_000).contains(&self.retry.base_backoff_ms)
+                && (1..=300_000).contains(&self.retry.max_backoff_ms)
+                && self.retry.max_backoff_ms >= self.retry.base_backoff_ms,
+            "notifications.retry backoff bounds must be positive with max_backoff_ms >= base_backoff_ms"
+        );
+        ensure!(
+            self.channels.len() <= 16,
+            "notifications.channels must contain at most 16 entries"
+        );
+        let mut seen = BTreeSet::new();
+        for ch in &self.channels {
+            ensure!(
+                seen.insert(ch.id.as_str()),
+                "duplicate notification channel id '{}'",
+                ch.id
+            );
+            ch.validate()?;
+        }
         Ok(())
     }
 }
@@ -1932,6 +2541,37 @@ mod tests {
     const MINIMAL: &str = "schema_version: '2'\nrung: 1\nhosts:\n  laptop:\n    profile: laptop\n    connection: {kind: local}\n    capabilities: [core]\n";
 
     #[test]
+    fn cleanup_worktree_roots_accept_only_unambiguous_paths() {
+        let parse_roots = |roots: &str| parse(&format!("{MINIMAL}cleanup: {{{roots}}}\n"));
+        for good in [
+            "",
+            "worktree_roots: []",
+            "worktree_roots: ['~/pool', /data/slots]",
+        ] {
+            assert!(parse_roots(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "pool",
+            "./pool",
+            "../pool",
+            "~/a/../b",
+            "/a/..",
+            "~other/pool",
+            "~",
+            "",
+        ] {
+            assert!(
+                parse_roots(&format!("worktree_roots: ['{bad}']")).is_err(),
+                "{bad:?}"
+            );
+        }
+        let many = |count: usize| format!("worktree_roots: [{}]", vec!["/p"; count].join(","));
+        assert!(parse_roots(&many(32)).is_ok());
+        assert!(parse_roots(&many(33)).is_err());
+        assert!(parse_roots("other: true").is_err());
+    }
+
+    #[test]
     fn example_and_minimal_manifest_validate() {
         assert_eq!(parse(MINIMAL).unwrap().rung, Rung::One);
         assert_eq!(
@@ -1971,7 +2611,7 @@ mod tests {
     fn checks_rungs_host_references_and_budget_order() {
         let example = include_str!("../examples/fleet-v2.example.yaml");
         for invalid in [
-            MINIMAL.replace("[core]", "[core, firstmate]"),
+            MINIMAL.replace("[core]", "[core, coordinator]"),
             MINIMAL.replace("[core]", "[core, collector]"),
             MINIMAL.replace("kind: local", "kind: ssh, identity: worker"),
             MINIMAL.replace("profile: laptop", "profile: linux-worker"),

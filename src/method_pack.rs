@@ -19,6 +19,8 @@ use crate::{managed_fs, schema};
 const MAX_BYTES: usize = 128 * 1024;
 pub const MAX_ASSETS: usize = 128;
 pub const MAX_ID: usize = 64;
+pub const L0_BUDGET_LINES: usize = 100;
+pub const L0_BUDGET_BYTES: usize = 12_288;
 const QUIET: &str = "design-pack-quiet-craft";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -107,7 +109,7 @@ impl Pack {
             enable_quiet_craft: false,
             truncated: false,
             unseen_selected_assets: Vec::new(),
-            l0_line_budget: 100,
+            l0_line_budget: L0_BUDGET_LINES,
             estimated_l0_lines: 0,
             estimated_l0_tokens: 0,
             categories: CATEGORIES

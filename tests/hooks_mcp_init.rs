@@ -309,6 +309,7 @@ esac
     assert_eq!(
         tools,
         [
+            "keel_swap_workloads",
             "keel_status",
             "keel_doctor",
             "keel_inspect",
@@ -318,6 +319,7 @@ esac
             "keel_housekeep",
             "keel_workers",
             "keel_proposals",
+            "keel_patch_loops",
             "keel_sessions_list",
             "keel_sessions_search",
             "keel_sessions_read",
@@ -334,7 +336,12 @@ esac
             "keel_action_apply"
         ]
     );
-    let advisor = &list["result"]["tools"][4];
+    let advisor = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "keel_advise")
+        .unwrap();
     assert_eq!(advisor["annotations"]["readOnlyHint"], true);
     for tool in list["result"]["tools"].as_array().unwrap() {
         let name = tool["name"].as_str().unwrap();

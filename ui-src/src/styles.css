@@ -11,6 +11,9 @@
 @import "./styles/views/matrix.css";
 @import "./styles/views/method.css";
 @import "./styles/views/projects.css";
+@import "./styles/views/context-hub.css";
+@import "./styles/views/patch-loops.css";
+@import "./styles/views/on-demand-context.css";
 @import "./styles/views/workers.css";
 @import "./styles/views/decisions.css";
 @import "./styles/views/setup-hub.css";

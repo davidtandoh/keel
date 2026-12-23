@@ -126,7 +126,7 @@ export function Freshness({
                   </button>
                 ))}
               </div>
-              <div className="tags mono" role="status">
+              <div className="tags" role="status">
                 {shown.length} {shown.length === 1 ? "check" : "checks"}{" "}
                 {shown.length > 0 && (
                   <>

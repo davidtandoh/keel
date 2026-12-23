@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -27,6 +28,176 @@ pub struct Item {
     pub action_params: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pressure_cause: Option<&'static str>,
+    /// Additive structured fields (Spec 01). Absent fields keep today's card.
+    #[serde(flatten)]
+    pub structured: Structured,
+}
+
+/// How soon a person must answer. `p0` means the work is stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Priority {
+    P0,
+    P1,
+    P2,
+    P3,
+}
+
+impl Priority {
+    /// The rank an item without `priority` sorts at.
+    fn for_severity(severity: &str) -> Self {
+        match severity {
+            "urgent" => Self::P0,
+            "warning" => Self::P1,
+            _ => Self::P3,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Recommendation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub option_id: Option<String>,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OptionKind {
+    /// Runs through the guarded Plan -> Confirm path.
+    Action,
+    /// Sends `reply_text` to the worker through the nudge sender. Keel
+    /// declares no reply options yet; the contract and its checks exist.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "contract variant without a producer yet")
+    )]
+    Reply,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DecisionOption {
+    pub id: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub kind: OptionKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_params: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_text: Option<String>,
+}
+
+impl DecisionOption {
+    fn action(id: &str, label: &str, detail: &str, action_id: &str, params: Value) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            detail: Some(detail.into()),
+            kind: OptionKind::Action,
+            action_id: Some(action_id.into()),
+            action_params: Some(params),
+            reply_text: None,
+        }
+    }
+
+    fn valid(&self) -> bool {
+        let filled = |text: &Option<String>| text.as_deref().is_some_and(|t| !t.trim().is_empty());
+        !self.id.is_empty()
+            && !self.label.trim().is_empty()
+            && match self.kind {
+                OptionKind::Action => filled(&self.action_id),
+                OptionKind::Reply => {
+                    filled(&self.reply_text)
+                        && self
+                            .reply_text
+                            .as_deref()
+                            .is_some_and(|t| t.trim().len() <= MAX_ANSWER_BYTES)
+                }
+            }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WorkerRef {
+    pub host: String,
+    pub worker_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Evidence {
+    pub derived_from: Vec<&'static str>,
+    /// False when Keel could only derive part of the question.
+    pub complete: bool,
+}
+
+/// Optional structured decision fields. Every field is omitted when unset.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Structured {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommendation: Option<Recommendation>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<DecisionOption>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_free_text: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_ref: Option<WorkerRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Evidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked_utc: Option<String>,
+}
+
+/// Options map to keys A-F in Studio.
+pub const MAX_OPTIONS: usize = 6;
+/// A free-text or reply answer, after trimming.
+pub const MAX_ANSWER_BYTES: usize = 2000;
+const MAX_CONTEXT_CHARS: usize = 600;
+
+impl Structured {
+    /// Enforce the contract: valid unique options, at most one recommended
+    /// option, a parseable UTC timestamp, and no options at all when the
+    /// evidence is partial (fail closed).
+    pub fn normalized(mut self) -> Self {
+        let mut seen = std::collections::BTreeSet::new();
+        self.options
+            .retain(|option| option.valid() && seen.insert(option.id.clone()));
+        self.options.truncate(MAX_OPTIONS);
+        if self.evidence.as_ref().is_some_and(|e| !e.complete) {
+            self.options.clear();
+        }
+        self.recommendation =
+            self.recommendation
+                .take()
+                .filter(|rec| match rec.option_id.as_deref() {
+                    Some(id) => self.options.iter().any(|option| option.id == id),
+                    None => self.options.is_empty() && !rec.text.trim().is_empty(),
+                });
+        self.context = self
+            .context
+            .take()
+            .map(|text| {
+                jobs::redact(text.trim())
+                    .chars()
+                    .take(MAX_CONTEXT_CHARS)
+                    .collect::<String>()
+            })
+            .filter(|text| !text.is_empty());
+        self.asked_utc = self
+            .asked_utc
+            .take()
+            .and_then(|text| crate::utc::timestamp(&text))
+            .and_then(crate::utc::format_timestamp);
+        self
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -36,6 +207,8 @@ pub struct Report {
     pub urgent: usize,
     pub warnings: usize,
     pub items: Vec<Item>,
+    #[serde(skip)]
+    pub mcp_pending: Option<usize>,
     pub attention_budget: Value,
     pub pressure_coverage: Vec<PressureCoverage>,
     pub account_evidence: &'static str,
@@ -53,24 +226,14 @@ fn hold_path(fleet: Option<&Fleet>, home_override: Option<&Path>) -> Option<(Str
         Some(path) => path.to_path_buf(),
         None => sessions::home().ok()?,
     };
-    let configured = fleet.and_then(|fleet| {
-        fleet.hosts.iter().find_map(|(id, host)| {
-            if !matches!(host.connection, Connection::Local {}) {
-                return None;
-            }
-            host.coordinator_checkout
-                .as_ref()
-                .map(|path| (id.clone(), path.clone()))
-        })
-    });
     let (host, path) =
-        configured.unwrap_or_else(|| ("local".into(), "~/workspace/firstmate".into()));
+        coordinators::local_checkout(fleet, coordinators::env_checkout().as_deref())?;
     let checkout = if let Some(relative) = path.strip_prefix("~/") {
         home.join(relative)
     } else {
         PathBuf::from(path)
     };
-    Some((host, checkout.join("data/backlog.md")))
+    Some((host, coordinators::holds_file(&checkout)?))
 }
 
 fn holds(fleet: Option<&Fleet>, home_override: Option<&Path>) -> Vec<Item> {
@@ -113,18 +276,156 @@ fn holds(fleet: Option<&Fleet>, home_override: Option<&Path>) -> Vec<Item> {
                 action_id: None,
                 action_params: json!({}),
                 pressure_cause: None,
+                structured: Structured::default(),
             })
         })
         .take(20)
         .collect()
 }
 
-fn severity_rank(severity: &str) -> u8 {
-    match severity {
-        "urgent" => 0,
-        "warning" => 1,
-        _ => 2,
+/// Queue order: priority (or the severity's rank), oldest `asked_utc`
+/// first with undated items last, then `id` for stable refreshes.
+fn queue_order(left: &Item, right: &Item) -> std::cmp::Ordering {
+    let priority = |item: &Item| {
+        item.structured
+            .priority
+            .unwrap_or_else(|| Priority::for_severity(item.severity))
+    };
+    let asked = |item: &Item| {
+        item.structured
+            .asked_utc
+            .as_deref()
+            .and_then(crate::utc::timestamp)
+    };
+    priority(left)
+        .cmp(&priority(right))
+        .then_with(|| match (asked(left), asked(right)) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        })
+        .then_with(|| left.id.cmp(&right.id))
+}
+
+/// Keel owns the proposal decision, so it declares Approve and Dismiss.
+fn proposal_structured(proposal_id: &str) -> Structured {
+    let decide = |approve| json!({"proposal_id": proposal_id, "approve": approve});
+    Structured {
+        priority: Some(Priority::P2),
+        recommendation: Some(Recommendation {
+            option_id: Some("approve".into()),
+            text: "Approval is recorded only; the change is applied separately.".into(),
+        }),
+        options: vec![
+            DecisionOption::action(
+                "approve",
+                "Approve",
+                "Record approval. Apply the change separately.",
+                "mcp.proposal_decide",
+                decide(true),
+            ),
+            DecisionOption::action(
+                "dismiss",
+                "Dismiss",
+                "Close the proposal without changing anything",
+                "mcp.proposal_decide",
+                decide(false),
+            ),
+        ],
+        evidence: Some(Evidence {
+            derived_from: vec!["pending_proposal"],
+            complete: true,
+        }),
+        ..Structured::default()
     }
+    .normalized()
+}
+
+/// Worker questions for `needs_captain` workers in a roster snapshot.
+///
+/// Keel reads only the lifecycle state and the structured `current_action`.
+/// It never parses choices out of terminal text, so these items carry no
+/// options and mark their evidence as partial. Workers that an existing
+/// decision already names are skipped, so one question never counts twice.
+pub(crate) fn add_worker_questions(report: &mut Report, roster: &Value) {
+    let workers = roster["workers"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for worker in workers {
+        if worker["lifecycle"].as_str() != Some("needs_captain") {
+            continue;
+        }
+        let (Some(host), Some(pid)) = (
+            worker["host"].as_str().filter(|host| !host.is_empty()),
+            worker["pid"]
+                .as_u64()
+                .and_then(|pid| u32::try_from(pid).ok()),
+        ) else {
+            continue;
+        };
+        let worker_id = format!("{host}:{pid}");
+        let id = format!("worker:{worker_id}");
+        let named = report.items.iter().any(|item| {
+            item.id == id
+                || item
+                    .structured
+                    .worker_ref
+                    .as_ref()
+                    .is_some_and(|known| known.worker_id == worker_id)
+                || (item.action_params["pid"].as_u64() == Some(u64::from(pid))
+                    && item.action_params["host"].as_str().unwrap_or(&item.host) == host)
+        });
+        if named {
+            continue;
+        }
+        let activity = worker["current_action"]
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let mut derived_from = vec!["lifecycle"];
+        if activity.is_some() {
+            derived_from.push("structured_activity");
+        }
+        let summary = worker["summary"].as_str().unwrap_or("Worker");
+        let about = ["project", "branch"]
+            .iter()
+            .find_map(|key| worker[*key].as_str().filter(|text| !text.is_empty()))
+            .map(jobs::redact);
+        report.items.push(Item {
+            id,
+            source: "keel_worker",
+            severity: "urgent",
+            category: "product_ambiguity",
+            host: host.to_owned(),
+            title: jobs::redact(&format!("{summary} on {host} needs you")),
+            why: "The worker is waiting for a person. Keel sees no structured question, \
+                  so it offers no answer options."
+                .into(),
+            command_hint: Some("Open the worker and answer in its session.".into()),
+            action_id: None,
+            action_params: json!({"host": host, "pid": pid}),
+            pressure_cause: None,
+            structured: Structured {
+                priority: Some(Priority::P0),
+                context: activity.map(str::to_owned),
+                allow_free_text: true,
+                worker_ref: Some(WorkerRef {
+                    host: host.to_owned(),
+                    worker_id,
+                }),
+                about,
+                evidence: Some(Evidence {
+                    derived_from,
+                    complete: false,
+                }),
+                ..Structured::default()
+            }
+            .normalized(),
+        });
+    }
+    rank(report);
 }
 
 pub(crate) fn tracing_health_items(
@@ -162,6 +463,7 @@ pub(crate) fn tracing_health_items(
         action_id: None,
         action_params: json!({}),
         pressure_cause: None,
+        structured: Structured::default(),
     }]
 }
 
@@ -357,6 +659,7 @@ pub(crate) fn host_pressure_items_with_reclaim(
             action_id,
             action_params,
             pressure_cause: attribution.map(|attr| attr.cause),
+            structured: Structured::default(),
         });
     }
     items
@@ -367,22 +670,19 @@ pub fn collect(fleet: Option<&Fleet>) -> Report {
     collect_with_reports(fleet, &crate::diagnostic_reports(fleet, include_tools))
 }
 
-pub(crate) fn mcp_proposals(state_dir: &Path) -> Vec<Value> {
-    let Ok(mut rows) = crate::mcp_write::list_pending_proposals(state_dir) else {
-        return Vec::new();
-    };
-    rows.sort_by(|left, right| {
-        left["proposal_id"]
-            .as_str()
-            .unwrap_or_default()
-            .cmp(right["proposal_id"].as_str().unwrap_or_default())
-    });
-    rows.into_iter()
-        .filter_map(|row| {
-            let proposal_id = row["proposal_id"].as_str()?.to_owned();
-            let digest = row["digest"].as_str().unwrap_or(&proposal_id).to_owned();
-            let tool = row["tool"].as_str()?;
-            let args = row.get("arguments")?.as_object()?;
+pub(crate) const MCP_QUEUE_ERROR: &str =
+    "MCP proposal queue unavailable. Check for unreadable records or too many pending proposals.";
+
+pub(crate) fn mcp_proposals(state_dir: Option<&Path>) -> Result<Vec<Value>> {
+    crate::mcp_write::list_pending_proposals(state_dir.context("missing state directory")?)?
+        .into_iter()
+        .map(|row| {
+            let proposal_id = row["proposal_id"].as_str().context("missing proposal id")?;
+            let digest = row["digest"].as_str().unwrap_or(proposal_id);
+            let tool = row["tool"].as_str().context("missing proposal tool")?;
+            let args = row["arguments"]
+                .as_object()
+                .context("missing proposal arguments")?;
             let is_method = tool == "keel_propose_method_update";
             let mut out = json!({
                 "proposal_id": proposal_id,
@@ -406,7 +706,7 @@ pub(crate) fn mcp_proposals(state_dir: &Path) -> Vec<Value> {
                 };
                 out[key] = sanitized;
             }
-            Some(out)
+            Ok(out)
         })
         .collect()
 }
@@ -425,7 +725,7 @@ pub(crate) fn collect_with_reports_in(
 ) -> Report {
     let mut items = Vec::new();
     let state_dir = match home_override {
-        Some(home) => managed_fs::absolute(&home.join(".keel")).ok(),
+        Some(home) => managed_fs::absolute(&keel::state_dir::default_in(home)).ok(),
         None => jobs::state_dir().ok(),
     };
     if let Some(state) = state_dir.as_deref()
@@ -467,12 +767,15 @@ pub(crate) fn collect_with_reports_in(
                 action_id: None,
                 action_params: json!({}),
                 pressure_cause: None,
+                structured: Structured::default(),
             });
         }
     }
     items.extend(holds(fleet, home_override));
-    if let Some(state) = state_dir.as_deref() {
-        for proposal in mcp_proposals(state) {
+    let proposals = mcp_proposals(state_dir.as_deref());
+    let mcp_pending = proposals.as_ref().ok().map(Vec::len);
+    if let Ok(proposals) = proposals {
+        for proposal in proposals {
             if proposal["queue"].as_str() != Some("decisions") {
                 continue;
             }
@@ -506,8 +809,24 @@ pub(crate) fn collect_with_reports_in(
                     "approve": true,
                 }),
                 pressure_cause: None,
+                structured: proposal_structured(proposal_id),
             });
         }
+    } else {
+        items.push(Item {
+            id: "mcp_proposal_queue".into(),
+            source: "keel_mcp_proposal",
+            severity: "warning",
+            category: "circuit_breaker",
+            host: "local".into(),
+            title: "MCP proposal queue unavailable".into(),
+            why: MCP_QUEUE_ERROR.into(),
+            command_hint: None,
+            action_id: None,
+            action_params: json!({}),
+            pressure_cause: None,
+            structured: Structured::default(),
+        });
     }
     let defaults = schema::Resources::default();
     let pressure_coverage = reports
@@ -594,6 +913,21 @@ pub(crate) fn collect_with_reports_in(
                 action_id: None,
                 action_params: json!({}),
                 pressure_cause: None,
+                // Keel owns the loop, so it can say how blocked the work is.
+                structured: Structured {
+                    priority: Some(if kind == "awaiting_human" {
+                        Priority::P0
+                    } else {
+                        Priority::P1
+                    }),
+                    about: Some(format!("Milestone {id}")),
+                    evidence: Some(Evidence {
+                        derived_from: vec!["lifecycle"],
+                        complete: true,
+                    }),
+                    ..Structured::default()
+                }
+                .normalized(),
             });
         }
     }
@@ -604,6 +938,7 @@ pub(crate) fn collect_with_reports_in(
         warnings: 0,
         attention_budget: Value::Null,
         items,
+        mcp_pending,
         pressure_coverage,
         account_evidence: "unavailable",
         coordinator_evidence: "unavailable",
@@ -677,6 +1012,7 @@ pub(crate) fn add_operator_evidence(
                 action_id,
                 action_params,
                 pressure_cause: None,
+                structured: Structured::default(),
             });
         }
     }
@@ -702,6 +1038,7 @@ pub(crate) fn add_operator_evidence(
                 action_id: None,
                 action_params: json!({}),
                 pressure_cause: None,
+                structured: Structured::default(),
             });
         }
     }
@@ -736,7 +1073,7 @@ fn account_why(profile: &accounts::ProfileCheck) -> String {
         _ if profile.path_drift => {
             "Declared profile path is missing while an alternate exists.".into()
         }
-        _ if profile.pak_drifted => "Agent Kit instructions are missing or drifted.".into(),
+        _ if profile.pak_drifted => "Method instructions are missing or drifted.".into(),
         _ if !profile.trace_aligned => "Tracing configuration is not aligned.".into(),
         _ => "Profile sign-in needs operator attention.".into(),
     }
@@ -744,11 +1081,7 @@ fn account_why(profile: &accounts::ProfileCheck) -> String {
 
 fn rank(report: &mut Report) {
     let items = &mut report.items;
-    items.sort_by(|left, right| {
-        severity_rank(left.severity)
-            .cmp(&severity_rank(right.severity))
-            .then(left.id.cmp(&right.id))
-    });
+    items.sort_by(queue_order);
     let mut urgent_by_category = BTreeMap::from([
         ("credentials", 0usize),
         ("quota_spend", 0),
@@ -809,9 +1142,11 @@ mod tests {
     }
 
     #[test]
-    fn severity_order_is_stable() {
-        assert!(severity_rank("urgent") < severity_rank("warning"));
-        assert!(severity_rank("warning") < severity_rank("info"));
+    fn severity_maps_to_priority_ranks() {
+        assert_eq!(Priority::for_severity("urgent"), Priority::P0);
+        assert_eq!(Priority::for_severity("warning"), Priority::P1);
+        assert_eq!(Priority::for_severity("info"), Priority::P3);
+        assert_eq!(Priority::for_severity("other"), Priority::P3);
     }
     #[test]
     fn host_pressure_items_attribute_tmpfs_cold_and_active_swap() {
@@ -950,5 +1285,312 @@ mod tests {
         let both = tracing_health_items(Some(&both_down), None);
         assert_eq!(both.len(), 1);
         assert!(both[0].title.contains("collector and trace-store down"));
+    }
+
+    fn item(id: &str, severity: &'static str, structured: Structured) -> Item {
+        Item {
+            id: id.into(),
+            source: "keel_job",
+            severity,
+            category: "circuit_breaker",
+            host: "host-a".into(),
+            title: id.into(),
+            why: "fixture".into(),
+            command_hint: None,
+            action_id: None,
+            action_params: json!({}),
+            pressure_cause: None,
+            structured,
+        }
+    }
+
+    fn report(items: Vec<Item>) -> Report {
+        Report {
+            generated_utc: String::new(),
+            total: 0,
+            urgent: 0,
+            warnings: 0,
+            items,
+            attention_budget: Value::Null,
+            pressure_coverage: Vec::new(),
+            account_evidence: "unavailable",
+            coordinator_evidence: "unavailable",
+            mcp_pending: Some(0),
+        }
+    }
+
+    fn reply(id: &str, text: &str) -> DecisionOption {
+        DecisionOption {
+            id: id.into(),
+            label: id.into(),
+            detail: None,
+            kind: OptionKind::Reply,
+            action_id: None,
+            action_params: None,
+            reply_text: Some(text.into()),
+        }
+    }
+
+    fn act(id: &str) -> DecisionOption {
+        DecisionOption::action(id, id, "fixture", "fleet.sync_preview", json!({}))
+    }
+
+    #[test]
+    fn legacy_items_serialize_without_structured_fields() {
+        let value = serde_json::to_value(item("job:1", "warning", Structured::default())).unwrap();
+        for key in [
+            "priority",
+            "context",
+            "recommendation",
+            "options",
+            "allow_free_text",
+            "worker_ref",
+            "about",
+            "evidence",
+            "asked_utc",
+        ] {
+            assert!(value.get(key).is_none(), "{key} must be absent");
+        }
+        assert_eq!(value["severity"], "warning");
+    }
+
+    #[test]
+    fn structured_fields_serialize_flat_with_the_contract_names() {
+        let value =
+            serde_json::to_value(item("mcp_proposal:x", "warning", proposal_structured("x")))
+                .unwrap();
+        assert_eq!(value["priority"], "p2");
+        assert_eq!(value["recommendation"]["option_id"], "approve");
+        assert_eq!(value["options"][0]["kind"], "action");
+        assert_eq!(value["options"][0]["action_id"], "mcp.proposal_decide");
+        assert_eq!(
+            value["options"][1]["action_params"],
+            json!({"proposal_id": "x", "approve": false})
+        );
+        assert!(value["options"][0].get("reply_text").is_none());
+        assert_eq!(
+            value["evidence"],
+            json!({"derived_from": ["pending_proposal"], "complete": true})
+        );
+    }
+
+    #[test]
+    fn normalization_keeps_valid_unique_options_and_one_recommendation() {
+        let mut blank = act("blank");
+        blank.action_id = Some(" ".into());
+        let structured = Structured {
+            options: vec![
+                act("a"),
+                act("a"),
+                blank,
+                reply("empty", "  "),
+                reply("long", &"x".repeat(MAX_ANSWER_BYTES + 1)),
+                reply("edge", &"é".repeat(MAX_ANSWER_BYTES / 2)),
+                act("c"),
+                act("d"),
+                act("e"),
+                act("f"),
+                act("g"),
+            ],
+            recommendation: Some(Recommendation {
+                option_id: Some("g".into()),
+                text: "fixture".into(),
+            }),
+            ..Structured::default()
+        }
+        .normalized();
+        let ids: Vec<_> = structured.options.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, ["a", "edge", "c", "d", "e", "f"]);
+        // "g" was cut by the A-F bound, so it cannot stay recommended.
+        assert!(structured.recommendation.is_none());
+
+        let kept = Structured {
+            options: vec![act("a"), act("b")],
+            recommendation: Some(Recommendation {
+                option_id: Some("b".into()),
+                text: String::new(),
+            }),
+            ..Structured::default()
+        }
+        .normalized();
+        assert_eq!(kept.recommendation.unwrap().option_id.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn recommendation_text_stands_alone_only_without_options() {
+        let text = |options: Vec<DecisionOption>, text: &str| {
+            Structured {
+                options,
+                recommendation: Some(Recommendation {
+                    option_id: None,
+                    text: text.into(),
+                }),
+                ..Structured::default()
+            }
+            .normalized()
+            .recommendation
+        };
+        assert_eq!(text(Vec::new(), "Restart it").unwrap().text, "Restart it");
+        assert!(text(Vec::new(), "  ").is_none());
+        assert!(text(vec![act("a")], "Restart it").is_none());
+    }
+
+    #[test]
+    fn partial_evidence_offers_no_options() {
+        let structured = Structured {
+            options: vec![act("a"), reply("b", "yes")],
+            recommendation: Some(Recommendation {
+                option_id: Some("a".into()),
+                text: String::new(),
+            }),
+            evidence: Some(Evidence {
+                derived_from: vec!["lifecycle"],
+                complete: false,
+            }),
+            ..Structured::default()
+        }
+        .normalized();
+        assert!(structured.options.is_empty());
+        assert!(structured.recommendation.is_none());
+    }
+
+    #[test]
+    fn asked_utc_is_validated_and_normalized_to_utc() {
+        let asked = |text: &str| {
+            Structured {
+                asked_utc: Some(text.into()),
+                ..Structured::default()
+            }
+            .normalized()
+            .asked_utc
+        };
+        assert_eq!(
+            asked("2026-12-20T10:00:00+02:00").as_deref(),
+            Some("2026-12-20T08:00:00Z")
+        );
+        assert_eq!(
+            asked("2026-12-20T08:00:00Z").as_deref(),
+            Some("2026-12-20T08:00:00Z")
+        );
+        assert!(asked("yesterday").is_none());
+        assert!(asked("").is_none());
+    }
+
+    #[test]
+    fn queue_orders_by_priority_then_oldest_question_then_id() {
+        let at = |priority, asked: Option<&str>| Structured {
+            priority,
+            asked_utc: asked.map(str::to_owned),
+            ..Structured::default()
+        };
+        let mut queue = report(vec![
+            item("z-info", "info", Structured::default()),
+            item("p3", "urgent", at(Some(Priority::P3), None)),
+            item("p2", "warning", at(Some(Priority::P2), None)),
+            item("b-warning", "warning", Structured::default()),
+            item("a-warning", "warning", Structured::default()),
+            item("p1-undated", "warning", at(Some(Priority::P1), None)),
+            item(
+                "p1-new",
+                "warning",
+                at(Some(Priority::P1), Some("2026-12-20T09:00:00Z")),
+            ),
+            item(
+                "p1-old",
+                "warning",
+                at(Some(Priority::P1), Some("2026-12-20T08:00:00Z")),
+            ),
+            item("urgent", "urgent", Structured::default()),
+            item("p0", "info", at(Some(Priority::P0), None)),
+        ]);
+        rank(&mut queue);
+        let ids: Vec<_> = queue.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "p0",
+                "urgent",
+                "p1-old",
+                "p1-new",
+                "a-warning",
+                "b-warning",
+                "p1-undated",
+                "p2",
+                "p3",
+                "z-info"
+            ]
+        );
+        // Counts still follow severity, so existing badges keep their meaning.
+        assert_eq!((queue.urgent, queue.warnings), (2, 6));
+    }
+
+    #[test]
+    fn worker_questions_fail_closed_on_partial_evidence() {
+        let mut queue = report(vec![item("job:1", "warning", Structured::default())]);
+        add_worker_questions(
+            &mut queue,
+            &json!({"workers": [
+                {"host": "host-a", "pid": 41, "lifecycle": "needs_captain",
+                 "summary": "Codex worker", "project": "project-1",
+                 "current_action": "Asked: run the migration? [y/N]"},
+                {"host": "host-a", "pid": 42, "lifecycle": "needs_captain", "summary": "Claude worker"},
+                {"host": "host-b", "pid": 43, "lifecycle": "working"},
+                {"host": "", "pid": 44, "lifecycle": "needs_captain"},
+                {"host": "host-b", "pid": -1, "lifecycle": "needs_captain"},
+            ]}),
+        );
+        assert_eq!(queue.total, 3);
+        assert_eq!(queue.urgent, 2);
+        let first = &queue.items[0];
+        assert_eq!(first.id, "worker:host-a:41");
+        assert_eq!(first.source, "keel_worker");
+        let structured = &first.structured;
+        assert_eq!(structured.priority, Some(Priority::P0));
+        // Terminal text is context only; it never becomes options.
+        assert!(structured.options.is_empty());
+        assert!(structured.recommendation.is_none());
+        assert_eq!(
+            structured.context.as_deref(),
+            Some("Asked: run the migration? [y/N]")
+        );
+        assert_eq!(
+            structured.evidence,
+            Some(Evidence {
+                derived_from: vec!["lifecycle", "structured_activity"],
+                complete: false
+            })
+        );
+        assert!(structured.allow_free_text);
+        assert_eq!(structured.about.as_deref(), Some("project-1"));
+        assert_eq!(
+            structured.worker_ref,
+            Some(WorkerRef {
+                host: "host-a".into(),
+                worker_id: "host-a:41".into()
+            })
+        );
+        let second = &queue.items[1].structured;
+        assert!(second.context.is_none());
+        assert_eq!(
+            second.evidence.as_ref().unwrap().derived_from,
+            ["lifecycle"]
+        );
+    }
+
+    #[test]
+    fn worker_questions_skip_workers_an_existing_decision_names() {
+        let mut named = item("loop:m1", "urgent", Structured::default());
+        named.action_params = json!({"host": "host-a", "pid": 7});
+        let mut queue = report(vec![named]);
+        let roster = json!({"workers": [
+            {"host": "host-a", "pid": 7, "lifecycle": "needs_captain"},
+            {"host": "host-a", "pid": 8, "lifecycle": "needs_captain"},
+        ]});
+        add_worker_questions(&mut queue, &roster);
+        add_worker_questions(&mut queue, &roster);
+        let ids: Vec<_> = queue.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["loop:m1", "worker:host-a:8"]);
+        add_worker_questions(&mut queue, &json!({}));
+        assert_eq!(queue.total, 2);
     }
 }

@@ -1,6 +1,6 @@
 # 25 · Context-aware worker glass handoff and unified Studio setup hub
 
-Status — Implemented
+Status — Approved
 
 Decision record — ADR-0026
 
@@ -38,3 +38,7 @@ Decision record — ADR-0026
 ## Verification
 
 - `keel/tests/spec25_workers_glass_deploy.rs` and `keel/tests/spec25_setup_hub.rs`, Vitest component/view tests, and Playwright E2E coverage (`studio.spec.ts`).
+
+## Reopened for the January v1 cut
+
+The owner approved reopening this specification on 2026-12-20 for the January v1 cut: Setup Hub schedule rendering, target-side paths and unsupported-provider diagnostics. Set the status back to Implemented when this work merges.

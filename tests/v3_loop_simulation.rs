@@ -23,6 +23,13 @@ mod loop_engine;
 #[expect(dead_code, reason = "integration test imports the production module")]
 #[path = "../src/managed_fs.rs"]
 mod managed_fs;
+// The loop never probes a method kit, so its dependencies stay out of this test.
+mod method_sync {
+    pub fn expectations(_: Option<&crate::schema::Fleet>) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+}
+
 #[expect(dead_code, reason = "integration test imports the production module")]
 #[path = "../src/process.rs"]
 mod process;

@@ -10,12 +10,12 @@ test("a project card gives one reason and opens the catalog guide", async ({
   await serve(page);
   await page.goto("/#/projects");
   const card = page.locator(".proj", { hasText: "payments-api" });
-  await expect(card.getByText("Needs context hub")).toBeVisible();
+  await expect(card.getByText("2 broken doc links")).toBeVisible();
   await expect(page.getByText(/keel catalog init/)).toHaveCount(0);
   const neighbour = page.locator(".proj", { hasText: "docs-site" });
   const height = (await neighbour.boundingBox())!.height;
   await card.getByRole("button", { name: /^Details/ }).click();
-  await expect(card.getByText("One check script")).toBeVisible();
+  await expect(card.getByText("README or docs")).toBeVisible();
   // Opening one card must not stretch the cards beside it.
   expect((await neighbour.boundingBox())!.height).toBe(height);
   await expect(page.locator("#drawer")).not.toHaveClass(/is-open/);

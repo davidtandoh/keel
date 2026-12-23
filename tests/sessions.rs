@@ -246,7 +246,6 @@ fn mcp_exposes_and_calls_all_session_tools() {
         .map(|line| serde_json::from_slice(line).unwrap())
         .collect();
     let tools = rows[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 23);
     for name in [
         "keel_fleet_sync_plan",
         "keel_sessions_list",

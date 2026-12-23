@@ -37,8 +37,9 @@
           "minLength": 1,
           "type": "string"
         },
-        "sync_pak": {
-          "default": true,
+        "sync_method": {
+          "default": false,
+          "description": "Keep this profile in step with the configured method kit. Off by default.",
           "type": "boolean"
         },
         "trace_export": {
@@ -154,10 +155,10 @@
       "enum": [
         "core",
         "hygiene",
-        "firstmate",
-        "omnigent",
+        "coordinator",
+        "control-plane",
         "tailnet-serve",
-        "second-mate",
+        "coordinator-helper",
         "collector",
         "trace-store",
         "pr-board",
@@ -215,6 +216,24 @@
       },
       "type": "object"
     },
+    "Cleanup": {
+      "additionalProperties": false,
+      "description": "Host housekeeping settings for `keel cleanup`.",
+      "properties": {
+        "worktree_roots": {
+          "default": [],
+          "description": "Extra directories to search for Git worktrees, absolute or starting with `~/`.\nThey only widen discovery. Approval and protection rules stay the same.",
+          "items": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "Connection": {
       "oneOf": [
         {
@@ -254,13 +273,33 @@
     "ControlPlane": {
       "additionalProperties": false,
       "properties": {
+        "adapter": {
+          "description": "Optional control-plane CLI name, checked by `keel doctor`.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-z0-9._-]{1,64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "exposure": {
           "$ref": "#/$defs/Exposure"
         },
-        "omnigent_host": {
+        "host": {
+          "description": "Host that runs the control plane.",
           "type": "string"
         },
-        "omnigent_url": {
+        "label": {
+          "description": "Optional display name. Studio shows \"Control plane\" when it is absent.",
+          "maxLength": 64,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
           "description": "Optional private HTTPS origin for the Studio operator link.",
           "type": [
             "string",
@@ -269,7 +308,7 @@
         }
       },
       "required": [
-        "omnigent_host",
+        "host",
         "exposure"
       ],
       "type": "object"
@@ -526,6 +565,17 @@
             }
           ]
         },
+        "tags": {
+          "description": "Operator-declared host tags for placement filtering.",
+          "items": {
+            "maxLength": 32,
+            "minLength": 1,
+            "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+            "type": "string"
+          },
+          "maxItems": 16,
+          "type": "array"
+        },
         "tracing_endpoint": {
           "description": "HTTP OTLP base URL for this host when it is the trace store.",
           "maxLength": 512,
@@ -533,6 +583,16 @@
             "string",
             "null"
           ]
+        },
+        "workspace_roots": {
+          "description": "Absolute or home-relative workspace roots on this host, in scan and clone priority order.",
+          "items": {
+            "maxLength": 4096,
+            "minLength": 2,
+            "type": "string"
+          },
+          "maxItems": 16,
+          "type": "array"
         }
       },
       "required": [
@@ -643,6 +703,278 @@
             "string",
             "null"
           ]
+        }
+      },
+      "type": "object"
+    },
+    "NotificationChannelConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "auth_header_env": {
+          "maxLength": 64,
+          "minLength": 13,
+          "pattern": "^KEEL_NOTIFY_[A-Z0-9_]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "id": {
+          "maxLength": 63,
+          "minLength": 1,
+          "pattern": "^[a-z][a-z0-9-]{0,62}$",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/NotificationChannelKind"
+        },
+        "kinds": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/NotificationKind"
+          },
+          "maxItems": 16,
+          "type": "array"
+        },
+        "min_severity": {
+          "$ref": "#/$defs/NotificationSeverity",
+          "default": "info"
+        },
+        "preset": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WebhookPreset"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "token_env": {
+          "maxLength": 64,
+          "minLength": 13,
+          "pattern": "^KEEL_NOTIFY_[A-Z0-9_]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url_env": {
+          "maxLength": 64,
+          "minLength": 13,
+          "pattern": "^KEEL_NOTIFY_[A-Z0-9_]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "NotificationChannelKind": {
+      "enum": [
+        "os_desktop",
+        "webhook",
+        "studio_ui"
+      ],
+      "type": "string"
+    },
+    "NotificationKind": {
+      "enum": [
+        "worker_needs_input",
+        "guard_blocked",
+        "approval_pending",
+        "job_finished",
+        "lane_finished",
+        "host_health_critical",
+        "host_offline",
+        "test"
+      ],
+      "type": "string"
+    },
+    "NotificationKindsConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "approval_pending": {
+          "default": true,
+          "type": "boolean"
+        },
+        "guard_blocked": {
+          "default": true,
+          "type": "boolean"
+        },
+        "host_health_critical": {
+          "default": true,
+          "type": "boolean"
+        },
+        "host_offline": {
+          "default": true,
+          "type": "boolean"
+        },
+        "job_finished": {
+          "default": true,
+          "type": "boolean"
+        },
+        "lane_finished": {
+          "default": true,
+          "type": "boolean"
+        },
+        "worker_needs_input": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "NotificationRateLimitConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "digest_on_burst": {
+          "default": true,
+          "type": "boolean"
+        },
+        "max_per_window": {
+          "default": 10,
+          "format": "uint32",
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "window_secs": {
+          "default": 300,
+          "format": "uint64",
+          "maximum": 86400,
+          "minimum": 10,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "NotificationRetryConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "base_backoff_ms": {
+          "default": 1000,
+          "format": "uint64",
+          "maximum": 60000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_attempts": {
+          "default": 3,
+          "format": "uint32",
+          "maximum": 10,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_backoff_ms": {
+          "default": 30000,
+          "format": "uint64",
+          "maximum": 300000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "NotificationRole": {
+      "enum": [
+        "auto",
+        "notifier",
+        "producer_only"
+      ],
+      "type": "string"
+    },
+    "NotificationSeverity": {
+      "enum": [
+        "info",
+        "warn",
+        "critical"
+      ],
+      "type": "string"
+    },
+    "Notifications": {
+      "additionalProperties": false,
+      "properties": {
+        "channels": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/NotificationChannelConfig"
+          },
+          "maxItems": 16,
+          "type": "array"
+        },
+        "cooldown_secs": {
+          "default": 300,
+          "format": "uint64",
+          "maximum": 86400,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "kinds": {
+          "$ref": "#/$defs/NotificationKindsConfig",
+          "default": {
+            "approval_pending": true,
+            "guard_blocked": true,
+            "host_health_critical": true,
+            "host_offline": true,
+            "job_finished": true,
+            "lane_finished": true,
+            "worker_needs_input": true
+          }
+        },
+        "notify_on_recovery": {
+          "default": false,
+          "type": "boolean"
+        },
+        "quiet_hours": {
+          "$ref": "#/$defs/QuietHoursConfig",
+          "default": {
+            "allow_critical": true,
+            "enabled": false,
+            "end": "07:00",
+            "start": "22:00",
+            "timezone": "UTC"
+          }
+        },
+        "rate_limit": {
+          "$ref": "#/$defs/NotificationRateLimitConfig",
+          "default": {
+            "digest_on_burst": true,
+            "max_per_window": 10,
+            "window_secs": 300
+          }
+        },
+        "retry": {
+          "$ref": "#/$defs/NotificationRetryConfig",
+          "default": {
+            "base_backoff_ms": 1000,
+            "max_attempts": 3,
+            "max_backoff_ms": 30000
+          }
+        },
+        "role": {
+          "$ref": "#/$defs/NotificationRole",
+          "default": "auto"
+        },
+        "worker_needs_input_grace_secs": {
+          "default": 20,
+          "format": "uint64",
+          "maximum": 300,
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "type": "object"
@@ -822,6 +1154,36 @@
         "label",
         "repos"
       ],
+      "type": "object"
+    },
+    "QuietHoursConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "allow_critical": {
+          "default": true,
+          "type": "boolean"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "end": {
+          "default": "07:00",
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+          "type": "string"
+        },
+        "start": {
+          "default": "22:00",
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+          "type": "string"
+        },
+        "timezone": {
+          "default": "UTC",
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
       "type": "object"
     },
     "Quota": {
@@ -1028,10 +1390,12 @@
         "inspect-clean",
         "trace-retention",
         "backpass",
+        "retro",
         "fork-sync",
         "ci-health",
         "tool-update",
-        "state-backup"
+        "state-backup",
+        "notify-eval"
       ],
       "type": "string"
     },
@@ -1417,6 +1781,15 @@
       ],
       "type": "string"
     },
+    "WebhookPreset": {
+      "enum": [
+        "generic",
+        "slack",
+        "discord",
+        "ntfy"
+      ],
+      "type": "string"
+    },
     "Workload": {
       "enum": [
         "light",
@@ -1448,6 +1821,16 @@
         }
       ],
       "default": null
+    },
+    "cleanup": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Cleanup"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "factories": {
       "default": [],
@@ -1521,6 +1904,17 @@
       "anyOf": [
         {
           "$ref": "#/$defs/Method"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "notifications": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Notifications"
         },
         {
           "type": "null"

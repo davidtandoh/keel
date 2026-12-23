@@ -1,35 +1,42 @@
 /* Keel v6 quiet craft control plane. Light is warm stone (#f5f5f4) with
    ink (#181d16). Dark is warm charcoal (#10120f) with crisp graphite.
-   Hairlines separate surfaces. Only machines and the active setup step lift.
+   Hairlines separate surfaces. Cards and panels stay flat (Spec 42).
    Colour is reserved for status, flow type, drift and anomalies. */
 
 :root {
   --paper: #f5f5f4;
-  --rail: #efefed;
+  --rail: #f0f0ee;
   --card: #ffffff;
-  --raised: #f7f7f6;
-  --paper-2: #efefed;
-  --paper-3: #e7e7e4;
-  --surface-top: #f7f7f6;
+  --raised: #fafaf9;
+  --paper-2: #f0f0ee;
+  --paper-3: #e8e8e5;
+  --surface-top: #f4f4f2;
   --ink: #181d16;
   --ink-soft: #4e534b;
-  --ink-muted: #686d64;
-  --rule: rgba(24, 29, 22, 0.12);
-  --hair: rgba(24, 29, 22, 0.08);
-  --hairline: rgba(24, 29, 22, 0.12);
-  --accent: #1f4e9c;
-  --accent-tint: #e8eef8;
+  --ink-muted: #646960;
+  --rule: rgba(24, 29, 22, 0.1);
+  --hair: rgba(24, 29, 22, 0.06);
+  --hairline: rgba(24, 29, 22, 0.1);
+  /* Accent is for links, focus rings and working marks only. Primary
+     actions are ink; selection is a neutral wash with a firmer edge. */
+  --accent: #2c56b8;
+  --select-edge: rgba(24, 29, 22, 0.34);
+  /* Form-field edges: 3:1 against every surface (WCAG 1.4.11). */
+  --control-edge: #797e74;
+  --accent-tint: #ededea;
   --accent-warm: #c15f3c;
   --on-accent: #ffffff;
   --brass: #a8792e;
   --brass-hi: #c99a4a;
   --copper: #c15f3c;
   --status-good: #157343;
-  --status-warn: #945600;
-  --status-bad: #c4322b;
-  --good-tint: #e6f4ec;
-  --warn-tint: #f6ead7;
-  --bad-tint: #fbe8e7;
+  --status-warn: #a6500a;
+  /* Dots, glyphs and meters: brighter than the 4.5:1 text colour. */
+  --status-warn-mark: #c1710a;
+  --status-bad: #c4281f;
+  --good-tint: #ecf6f0;
+  --warn-tint: #fbf1e6;
+  --bad-tint: #fceeed;
   --flow-trace: #157343;
   --flow-raw: #c15f3c;
   --flow-ssh: #181d16;
@@ -38,7 +45,7 @@
   --layer-delivery: #1f4e9c;
   --layer-knowledge: #6a4fa0;
   --layer-visibility: #13756d;
-  --layer-guardrails: #c15f3c;
+  --layer-guardrails: #ac4f30;
   --layer-runtime: #6b6458;
   --layer-delivery-tint: #e8eef8;
   --layer-knowledge-tint: #efeaf6;
@@ -76,6 +83,14 @@
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   --press: 160ms;
   --move: 200ms;
+  /* One small type scale. 12px is the floor for meaningful text; only the
+     brand-mark lettering (logo art) sits below it. */
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+  --text-2xl: 24px;
   --mono: ui-monospace, Menlo, Consolas, monospace;
   --sans:
     -apple-system, BlinkMacSystemFont, "Helvetica Neue", system-ui, sans-serif;
@@ -83,7 +98,11 @@
   --r-key: 4px;
   --r-field: 6px;
   --r-panel: 12px;
-  --r-control: 7px;
+  --r-control: 8px;
+  /* Shared air inside decision, project and machine cards. */
+  --card-pad: 16px 18px;
+  /* Reading width for sparse pages, so content never floats on blank paper. */
+  --page-width: 1120px;
   --r-chip: 5px;
   --r-pill: 999px;
   --ease-hover: cubic-bezier(0.4, 0, 0.2, 1);
@@ -94,13 +113,9 @@
   --duration-smooth: 300ms;
   /* Flat surfaces. Shadow tokens that are composed into comma lists use a
      transparent zero shadow, because `none` is invalid inside a list. */
-  --lift: 0 1px 2px rgb(0 0 0 / 0.04), 0 6px 16px -10px rgb(0 0 0 / 0.12);
-  --card-lift-hover:
-    0 2px 6px rgb(24 29 22 / 0.06), 0 12px 26px -12px rgb(24 29 22 / 0.15),
-    inset 0 1px 0 rgb(255 255 255 / 0.85);
   --modal-specular: inset 0 1px 0 rgb(255 255 255 / 0.9);
-  --glide-pill-bg: color-mix(in srgb, var(--accent) 12%, var(--card));
-  --glide-pill-border: color-mix(in srgb, var(--accent) 42%, var(--rule));
+  --glide-pill-bg: var(--accent-tint);
+  --glide-pill-border: var(--select-edge);
   --surface-sheen: none;
   --control-sheen: none;
   --card-specular: 0 0 #0000;
@@ -111,8 +126,27 @@
   --overlay-shadow:
     0 0 0 1px rgba(25, 24, 22, 0.06), 0 12px 32px rgba(25, 24, 22, 0.1),
     0 2px 6px rgba(25, 24, 22, 0.05);
-  --scrim: rgba(25, 24, 22, 0.28);
+  --scrim: rgba(25, 24, 22, 0.32);
+  /* Machine group tints (P2-5, D6): a stable secondary cue per machine.
+     Low chroma on purpose: a 6px dot plus a barely-there wash, never a
+     stripe and never alone. Saturated hues read as status. */
+  --group-0: oklch(0.6 0.05 25);
+  --group-1: oklch(0.6 0.05 70);
+  --group-2: oklch(0.6 0.05 130);
+  --group-3: oklch(0.6 0.05 180);
+  --group-4: oklch(0.6 0.05 230);
+  --group-5: oklch(0.6 0.05 270);
+  --group-6: oklch(0.6 0.05 310);
+  --group-7: oklch(0.6 0.05 350);
+  --group-tint: 5%;
   --terminal-paper: #10120f;
+  /* Semantic surface aliases: one elevation ladder for every view.
+     Page (--paper) < surface (cards, sheets) < raised (nested blocks,
+     hover). Borders: --border for card edges, --border-subtle inside them. */
+  --surface: var(--card);
+  --surface-raised: var(--raised);
+  --border: var(--rule);
+  --border-subtle: var(--hair);
   color-scheme: light;
   font: 87.5%/1.45 var(--sans);
   background: var(--paper);
@@ -123,13 +157,9 @@
 }
 
 :root[data-theme="dark"] {
-  --lift: inset 0 1px 0 rgb(241 240 236 / 0.04);
-  --card-lift-hover:
-    0 4px 12px rgb(0 0 0 / 0.36), 0 16px 32px -12px rgb(0 0 0 / 0.56),
-    inset 0 1px 0 rgb(241 240 236 / 0.12);
   --modal-specular: inset 0 1px 0 rgb(241 240 236 / 0.11);
-  --glide-pill-bg: color-mix(in srgb, var(--accent) 18%, var(--raised));
-  --glide-pill-border: color-mix(in srgb, var(--accent) 48%, var(--rule));
+  --glide-pill-bg: var(--accent-tint);
+  --glide-pill-border: var(--select-edge);
   --paper: #10120f;
   --rail: #131512;
   --card: #181a17;
@@ -140,22 +170,25 @@
   --ink: #f1f0ec;
   --ink-soft: #a8a9a3;
   --ink-muted: #92948d;
-  --rule: rgba(241, 240, 236, 0.11);
-  --hair: rgba(241, 240, 236, 0.07);
-  --hairline: rgba(241, 240, 236, 0.11);
-  --accent: #6ea0f5;
-  --accent-tint: #1a2436;
+  --rule: rgba(241, 240, 236, 0.1);
+  --hair: rgba(241, 240, 236, 0.06);
+  --hairline: rgba(241, 240, 236, 0.1);
+  --accent: #8fb4ff;
+  --select-edge: rgba(241, 240, 236, 0.36);
+  --control-edge: #73776e;
+  --accent-tint: #262925;
   --accent-warm: #e0825f;
   --on-accent: #10120f;
   --brass: #d0a050;
   --brass-hi: #e6bd72;
   --copper: #e0825f;
-  --status-good: #34c759;
-  --status-warn: #e0a12b;
-  --status-bad: #f05438;
-  --good-tint: rgba(52, 199, 89, 0.14);
-  --warn-tint: rgba(224, 161, 43, 0.16);
-  --bad-tint: rgba(240, 84, 56, 0.16);
+  --status-good: #3fcf6b;
+  --status-warn: #eaa83a;
+  --status-warn-mark: #eaa83a;
+  --status-bad: #ff7a66;
+  --good-tint: rgba(63, 207, 107, 0.11);
+  --warn-tint: rgba(234, 168, 58, 0.11);
+  --bad-tint: rgba(255, 122, 102, 0.12);
   --flow-trace: #34c759;
   --flow-raw: #e0825f;
   --flow-ssh: #f1f0ec;
@@ -202,6 +235,17 @@
     0 0 0 1px rgba(241, 240, 236, 0.09), 0 16px 40px rgba(0, 0, 0, 0.52),
     0 2px 6px rgba(0, 0, 0, 0.32);
   --scrim: rgba(0, 0, 0, 0.56);
+  --group-0: oklch(0.72 0.04 25);
+  --group-1: oklch(0.72 0.04 70);
+  --group-2: oklch(0.72 0.04 130);
+  --group-3: oklch(0.72 0.04 180);
+  --group-4: oklch(0.72 0.04 230);
+  --group-5: oklch(0.72 0.04 270);
+  --group-6: oklch(0.72 0.04 310);
+  --group-7: oklch(0.72 0.04 350);
+  /* Lighter hues read stronger on charcoal: the dark wash sits at the low
+     end of the 3–6% band so amber or red machines never read as status. */
+  --group-tint: 3%;
   color-scheme: dark;
 }
 
@@ -231,4 +275,28 @@
 }
 .shelf.warn .skill {
   --heat: var(--status-warn);
+}
+.group-0 {
+  --group: var(--group-0);
+}
+.group-1 {
+  --group: var(--group-1);
+}
+.group-2 {
+  --group: var(--group-2);
+}
+.group-3 {
+  --group: var(--group-3);
+}
+.group-4 {
+  --group: var(--group-4);
+}
+.group-5 {
+  --group: var(--group-5);
+}
+.group-6 {
+  --group: var(--group-6);
+}
+.group-7 {
+  --group: var(--group-7);
 }

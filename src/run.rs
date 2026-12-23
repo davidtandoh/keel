@@ -109,6 +109,9 @@ pub fn admit(state: &Path, config: Option<&Path>, policy: Policy) -> Result<(Fil
     let system = probe::local_snapshot(resources.yellow_max_background_workers > 0);
     let fallback = probe::Metrics::default();
     let report = crate::governor_report(&system, &fallback, resources);
+    // This display report reads the default control directory. If a stop clears
+    // before the locked check below, its earlier RED can conservatively hold this
+    // attempt. Retry after resume. The explicit state path still gates spawn.
     let lock = control::lock_private_directory(state)?;
     check_stop(state)?;
     if !policy.permits(&report) {

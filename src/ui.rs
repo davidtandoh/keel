@@ -302,7 +302,7 @@ pub(crate) fn host_metadata(fleet: Option<&schema::Fleet>, topology: &schema::To
             let model = host.model;
             let resources = model.map_or(&defaults, |model| &model.resources);
             let mut roles = Vec::new();
-            if topology.control_plane.as_ref().is_some_and(|plane| plane.omnigent_host == host.id) {
+            if topology.control_plane.as_ref().is_some_and(|plane| plane.host == host.id) {
                 roles.push("control_plane");
             }
             if let Some(tracing) = &topology.tracing {
@@ -317,6 +317,8 @@ pub(crate) fn host_metadata(fleet: Option<&schema::Fleet>, topology: &schema::To
                 "profile": model.map(|model| model.profile),
                 "connection_kind": if host.local { "local" } else { "ssh" },
                 "capabilities": model.map(|model| &model.capabilities).into_iter().flatten().collect::<Vec<_>>(),
+                "tags": model.map(|model| model.tags.as_slice()).unwrap_or(&[]),
+                "workspace_roots": model.map(|model| model.workspace_roots.as_slice()).unwrap_or(&[]),
                 "resources": resources,
                 "swap_red_bytes": resources.critical_swap_bytes(),
                 "cold_swap_ceiling_bytes": resources.cold_swap_ceiling_mb.map(|mb| u64::from(mb) * schema::MIB),
@@ -443,10 +445,24 @@ fn shell(fleet: Option<&schema::Fleet>) -> Value {
     let topology_defaults = schema::Topology::default();
     let topology = fleet.map_or(&topology_defaults, |fleet| &fleet.topology);
     let rung = fleet.map(|fleet| fleet.rung);
+    let notifications_enabled = fleet
+        .and_then(|f| f.notifications.as_ref())
+        .is_some_and(|n| n.enabled);
+    let notifications_studio_enabled =
+        fleet
+            .and_then(|f| f.notifications.as_ref())
+            .is_some_and(|n| {
+                n.enabled
+                    && n.channels.iter().any(|ch| {
+                        ch.enabled && ch.kind == schema::NotificationChannelKind::StudioUi
+                    })
+            });
     json!({
         "meta": {
             "version": env!("CARGO_PKG_VERSION"), "config_loaded": fleet.is_some(),
-            "rung": rung
+            "rung": rung,
+            "notifications_enabled": notifications_enabled,
+            "notifications_studio_enabled": notifications_studio_enabled
         },
         "hosts_meta": host_metadata(fleet, topology),
         "topology": topology,
@@ -455,7 +471,11 @@ fn shell(fleet: Option<&schema::Fleet>) -> Value {
     })
 }
 
-fn status(fleet: Option<&schema::Fleet>, diagnostics: &Diagnostics) -> Value {
+fn status(
+    fleet: Option<&schema::Fleet>,
+    diagnostics: &Diagnostics,
+    control: &control::ControlState,
+) -> Value {
     let status = &diagnostics.reports;
     let host = local_host(fleet);
     let defaults = schema::Resources::default();
@@ -467,11 +487,30 @@ fn status(fleet: Option<&schema::Fleet>, diagnostics: &Diagnostics) -> Value {
     };
     let mut value = json!({
         "status": {"hosts": status},
-        "governor": governor::evaluate(metrics, policy),
+        "governor": governor::effective_admission(
+            control, governor::evaluate(metrics, policy)),
         "tool_matrix": tool_matrix(status)
     });
     if let Some(rows) = value["status"]["hosts"].as_array_mut() {
-        for row in rows {
+        for (index, (row, report)) in rows.iter_mut().zip(status).enumerate() {
+            if let ProbeResult::Available { data } = &report.result {
+                let host_policy = row["id"]
+                    .as_str()
+                    .and_then(|id| fleet.and_then(|fleet| fleet.hosts.get(id)))
+                    .map_or(&defaults, |host| &host.resources);
+                let mut report = governor::evaluate(&data.metrics, host_policy);
+                // The first report is this machine. Its control state says
+                // nothing about a stop on another host.
+                if index == 0 {
+                    report = governor::effective_admission(control, report);
+                }
+                row["governor"] = json!({
+                    "state": report.state,
+                    "reasons": report.reasons,
+                    "idle_swap_candidate": report.idle_swap_candidate,
+                    "allow_background_spawns": report.allow_background_spawns,
+                });
+            }
             if let Some(peer) = row["id"]
                 .as_str()
                 .and_then(|id| diagnostics.peer_health.get(id))
@@ -543,6 +582,8 @@ struct Snapshots {
     inspect: Mutex<Option<Arc<Snapshot>>>,
     method: Mutex<Option<Arc<Snapshot>>>,
     retro: Mutex<Option<Arc<Snapshot>>>,
+    patch_loops: Mutex<Option<Arc<Snapshot>>>,
+    on_demand_context: Mutex<Option<Arc<Snapshot>>>,
     method_evidence: Mutex<Option<Arc<Snapshot>>>,
     housekeep: Mutex<Option<Arc<Snapshot>>>,
     housekeep_hosts: Mutex<BTreeMap<String, Arc<Snapshot>>>,
@@ -561,6 +602,13 @@ struct Snapshots {
 }
 
 impl Snapshots {
+    fn admission_control(&self) -> control::ControlState {
+        #[cfg(test)]
+        let home = self.test_home.as_deref();
+        #[cfg(not(test))]
+        let home = None;
+        control::admission_state_in(home)
+    }
     fn slo(&self, state: &Path, manifest: &Manifest, refresh: bool) -> Result<Value> {
         let value = progressive_ttl(&self.slo, manifest, refresh, METHOD_QUOTA_TTL, |fleet| {
             slo_status::collect(state, fleet.and_then(|fleet| fleet.config_path.as_deref()))
@@ -582,9 +630,11 @@ impl Snapshots {
     }
 
     fn doctor(&self, manifest: &Manifest, refresh: bool) -> Result<Value> {
-        progressive_ttl(&self.doctor, manifest, refresh, STATUS_TTL, |fleet| {
+        let mut report = progressive_ttl(&self.doctor, manifest, refresh, STATUS_TTL, |fleet| {
             crate::doctor_json(fleet.and_then(|f| f.config_path.as_deref()))
-        })
+        })?;
+        refresh_doctor_admission(&mut report, &self.admission_control());
+        Ok(report)
     }
 
     fn factories(&self, manifest: &Manifest, refresh: bool) -> Result<Value> {
@@ -617,21 +667,30 @@ impl Snapshots {
         {
             return Ok(snapshot.response(true));
         }
-        match crate::worker_roster(manifest.fleet(), None) {
-            Ok(roster) => {
-                let value = json!(roster);
-                let snapshot = Arc::new(Snapshot {
-                    manifest_digest: manifest.digest().map(str::to_owned),
-                    source: manifest.source().map(str::to_owned),
-                    completed: Instant::now(),
-                    value,
-                    probe_duration_ms: elapsed_ms(start),
-                });
-                *guard = Some(Arc::clone(&snapshot));
-                Ok(snapshot.response(false))
-            }
-            Err(_) => Ok(json!({"status": "unavailable"})),
+        let previous = guard
+            .as_ref()
+            .filter(|s| s.same_manifest(manifest))
+            .map(|s| &s.value);
+        let mut value =
+            keel::workers::studio_roster(crate::worker_roster(manifest.fleet(), None), previous);
+        if value["status"] == "unavailable" {
+            *guard = None;
+            return Ok(value);
         }
+        if value["stale"] != true
+            && let Ok(observed_utc) = jobs::now()
+        {
+            value["observed_utc"] = json!(observed_utc);
+        }
+        let snapshot = Arc::new(Snapshot {
+            manifest_digest: manifest.digest().map(str::to_owned),
+            source: manifest.source().map(str::to_owned),
+            completed: Instant::now(),
+            value,
+            probe_duration_ms: elapsed_ms(start),
+        });
+        *guard = Some(Arc::clone(&snapshot));
+        Ok(snapshot.response(false))
     }
 
     fn front_door(&self, manifest: &Manifest, refresh: bool) -> Result<Value> {
@@ -694,6 +753,13 @@ impl Snapshots {
             accounts.as_ref().map(|snapshot| &snapshot.value),
             coordinators.as_ref().map(|snapshot| &snapshot.value),
         );
+        // Worker questions come from the cached roster only; a busy or stale
+        // roster adds nothing rather than probing again.
+        if let Ok(guard) = self.workers.try_lock()
+            && let Some(roster) = guard.as_ref().filter(|s| s.fresh(manifest, STATUS_TTL))
+        {
+            decisions::add_worker_questions(&mut report, &roster.value);
+        }
         let housekeep_reclaim = self.cached_housekeep_reclaim(manifest);
         if !housekeep_reclaim.is_empty() {
             for item in &mut report.items {
@@ -715,17 +781,12 @@ impl Snapshots {
         value["probe_duration_ms"] = json!(snapshot.probe_duration_ms);
         #[cfg(test)]
         let state_dir = match self.test_home.as_deref() {
-            Some(home) => Some(home.join(".keel")),
+            Some(home) => Some(keel::state_dir::default_in(home)),
             None => jobs::state_dir().ok(),
         };
         #[cfg(not(test))]
         let state_dir = jobs::state_dir().ok();
-        value["mcp_proposals"] = json!(
-            state_dir
-                .as_deref()
-                .map(decisions::mcp_proposals)
-                .unwrap_or_default()
-        );
+        add_mcp_proposals(&mut value, state_dir.as_deref());
         if let Some(items) = value["items"].as_array_mut() {
             for row in report
                 .pressure_coverage
@@ -811,12 +872,46 @@ impl Snapshots {
         Ok(value)
     }
 
+    fn patch_loops(&self, manifest: &Manifest, refresh: bool) -> Result<Value> {
+        progressive_ttl(&self.patch_loops, manifest, refresh, STATUS_TTL, |_fleet| {
+            let as_of_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| {
+                    i64::try_from(d.as_secs())
+                        .unwrap_or(0)
+                        .saturating_mul(1_000)
+                })
+                .unwrap_or(0);
+            let report = keel::patch_loop::collect_report(
+                None,
+                as_of_ms,
+                &keel::patch_loop::PatchLoopConfig::default(),
+            );
+            json!(report)
+        })
+    }
+
+    fn on_demand_context(&self, manifest: &Manifest, refresh: bool) -> Result<Value> {
+        progressive_ttl(
+            &self.on_demand_context,
+            manifest,
+            refresh,
+            STATUS_TTL,
+            |_fleet| {
+                let dir = std::env::var_os("KEEL_EVIDENCE_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from);
+                keel::on_demand_context::load_summary(dir.as_deref())
+            },
+        )
+    }
+
     fn housekeep(&self, manifest: &Manifest, refresh: bool) -> Result<Value> {
-        progressive_ttl(&self.housekeep, manifest, refresh, STATUS_TTL, |_| {
+        progressive_ttl(&self.housekeep, manifest, refresh, STATUS_TTL, |fleet| {
             let override_path = std::env::var_os("KEEL_HOUSEKEEP_SNAPSHOT")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from);
-            load_housekeep_snapshot(override_path.as_deref())
+            load_housekeep_snapshot(override_path.as_deref(), fleet)
         })
     }
 
@@ -987,6 +1082,7 @@ impl Snapshots {
             return Ok(json!({"status": "pending"}));
         };
         let mut report = snapshot.response(cached);
+        advise::refresh_control(&mut report, &self.admission_control());
         if report["fleet_health"].is_object()
             && let Some(quota) = fresh_operator_evidence(&self.quota, manifest)
         {
@@ -1009,7 +1105,7 @@ impl Snapshots {
             &Manifest(None),
             refresh,
             METHOD_QUOTA_TTL,
-            |_| projects::discover(None).unwrap_or_else(|_| json!({"status":"unavailable"})),
+            |_| projects::report(None).unwrap_or_else(|_| json!({"status":"unavailable"})),
         )
     }
 
@@ -1020,7 +1116,9 @@ impl Snapshots {
         let (inspect, _) = self.inspect_until(manifest, refresh, deadline)?;
         let mut overview = shell(manifest.fleet());
         overview["meta"]["probe_duration_ms"] = json!(elapsed_ms(start));
-        if let Value::Object(fields) = status(manifest.fleet(), &reports.value) {
+        if let Value::Object(fields) =
+            status(manifest.fleet(), &reports.value, &self.admission_control())
+        {
             for (key, value) in fields {
                 overview[key] = value;
             }
@@ -1028,6 +1126,55 @@ impl Snapshots {
         overview["inspect"] = inspect.value["inspect"].clone();
         Ok(overview)
     }
+}
+
+fn refresh_doctor_admission(report: &mut Value, control: &control::ControlState) {
+    let already_failed = report["outcome"] == "fail";
+    let Some(checks) = report["checks"].as_array_mut() else {
+        return;
+    };
+    if let Some(check) = checks.iter_mut().find(|check| check["id"] == "governor") {
+        if !check["governor"].is_object() {
+            return;
+        }
+        governor::refresh_serialized_admission(&mut check["governor"], control);
+        let admission = &check["governor"];
+        let green = admission["state"] == "GREEN";
+        let reasons = admission["reasons"]
+            .as_array()
+            .map(|reasons| {
+                reasons
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let state = match admission["state"].as_str() {
+            Some("GREEN") => "GREEN",
+            Some("YELLOW") => "Yellow",
+            _ => "Red",
+        };
+        check["detail"] = if green {
+            json!("GREEN")
+        } else {
+            json!(format!("{}: {}", state, reasons))
+        };
+        check["outcome"] = json!(if green { "pass" } else { "warn" });
+        check["fix_hint"] = if green {
+            Value::Null
+        } else {
+            json!("Run `keel governor status --json` to check worker admission.")
+        };
+    }
+    let outcome = if already_failed || checks.iter().any(|check| check["outcome"] == "fail") {
+        "fail"
+    } else if checks.iter().any(|check| check["outcome"] == "warn") {
+        "warn"
+    } else {
+        "pass"
+    };
+    report["outcome"] = json!(outcome);
 }
 
 const MAX_EVIDENCE_BYTES: usize = 256 * 1024;
@@ -1063,16 +1210,19 @@ fn sorted_json_files(dir: &Path, max_files: usize) -> Vec<PathBuf> {
     paths
 }
 
-fn load_housekeep_snapshot(override_path: Option<&Path>) -> Value {
+fn load_housekeep_snapshot(override_path: Option<&Path>, fleet: Option<&schema::Fleet>) -> Value {
     if let Some(path) = override_path {
         return read_json_object(path, MAX_AUDIT_BYTES)
             .unwrap_or_else(|| json!({"status": "unavailable"}));
     }
-    match housekeep::run_local(&housekeep::dry_run_options()) {
+    let options = housekeep::with_configured_roots(&housekeep::dry_run_options(), fleet);
+    match housekeep::run_local(&options) {
         Ok(mut report) => {
             report.candidates.truncate(64);
             report.refusals.truncate(32);
             report.tier2_proposals.truncate(32);
+            report.build_outputs.truncate(64);
+            report.worktree_buckets.truncate(32);
             serde_json::to_value(report).unwrap_or_else(|_| json!({"status": "unavailable"}))
         }
         Err(_) => json!({"status": "unavailable"}),
@@ -1200,7 +1350,7 @@ fn normalize_experiment(
         let can_propose = value["can_propose"]
             .as_bool()
             .unwrap_or_else(|| complete && suite_path.is_some() && results_path.is_some());
-        return Some(json!({
+        let mut item = json!({
             "id": value["id"].as_str().unwrap_or(stem),
             "title": value["title"].as_str().unwrap_or(stem),
             "source_dir": source_dir,
@@ -1239,7 +1389,15 @@ fn normalize_experiment(
             "cli_command": value["cli_command"]
                 .as_str()
                 .unwrap_or("keel benchmark score --suite suite.json --results results.json --json"),
-        }));
+        });
+        if let Some(obj) = item.as_object_mut() {
+            for key in ["profile", "verdict", "reason", "headline", "rules_version"] {
+                if let Some(v) = value.get(key) {
+                    obj.insert(key.into(), v.clone());
+                }
+            }
+        }
+        return Some(item);
     }
     None
 }
@@ -1380,6 +1538,104 @@ fn normalize_proposal_record(value: &Value, file_name: &str, events: &[Value]) -
     None
 }
 
+fn add_mcp_proposals(report: &mut Value, dir: Option<&Path>) {
+    match decisions::mcp_proposals(dir) {
+        Ok(rows) => report["mcp_proposals"] = Value::Array(rows),
+        Err(_) => {
+            report["mcp_proposals"] = Value::Null;
+            report["mcp_proposals_error"] = json!(decisions::MCP_QUEUE_ERROR);
+        }
+    }
+}
+
+pub(crate) fn load_benchmarks_snapshot(state_dir: Option<&Path>) -> Value {
+    use keel::benchmark::harness::HarnessKind;
+    use keel::benchmark::verdict::{Profile, RULES_VERSION};
+
+    let harnesses: Vec<Value> = [HarnessKind::Claude, HarnessKind::Codex]
+        .into_iter()
+        .map(|h| {
+            let caps = h.capabilities();
+            json!({
+                "id": h.as_str(),
+                "enforces_cost_cap": caps.enforces_cost_cap,
+                "cost_label": caps.cost_label,
+                "mcp_disabled": caps.mcp_disabled,
+                "no_session_persistence_flag": caps.no_session_persistence_flag,
+                "sign_in_command": caps.sign_in_command,
+            })
+        })
+        .collect();
+    let quick = Profile::Quick.limits();
+    let thorough = Profile::Thorough.limits();
+    let mut checked_tasks: Vec<Value> = Vec::new();
+    let mut history: Vec<Value> = Vec::new();
+    let mut active_job: Option<Value> = None;
+
+    if let Some(state) = state_dir.filter(|d| d.is_dir()) {
+        for path in sorted_json_files(&state.join("benchmark-tasks"), MAX_EVIDENCE_FILES) {
+            if let Some(val) = read_json_object(&path, MAX_EVIDENCE_BYTES) {
+                checked_tasks.push(val);
+            }
+        }
+        for subdir in ["benchmark-runs", "benchmarks"] {
+            for path in sorted_json_files(&state.join(subdir), MAX_EVIDENCE_FILES) {
+                if let Some(val) = read_json_object(&path, MAX_EVIDENCE_BYTES) {
+                    history.push(val);
+                }
+            }
+        }
+        history.sort_by(|a, b| {
+            b.get("finished_utc")
+                .and_then(Value::as_str)
+                .cmp(&a.get("finished_utc").and_then(Value::as_str))
+                .then_with(|| {
+                    b.get("run_id")
+                        .and_then(Value::as_str)
+                        .cmp(&a.get("run_id").and_then(Value::as_str))
+                })
+        });
+        history.truncate(MAX_EVIDENCE_FILES);
+        if let Ok(listed) = jobs::list(state, 32) {
+            active_job = listed.jobs.into_iter().find(|entry| {
+                let kind = entry["job"]["kind"].as_str().unwrap_or_default();
+                let status = entry["job"]["status"].as_str().unwrap_or_default();
+                matches!(kind, "benchmark_prepare" | "benchmark_run")
+                    && matches!(status, "queued" | "running")
+            });
+        }
+    }
+
+    let state_name = if active_job.is_some() {
+        "running"
+    } else if !history.is_empty() {
+        "after"
+    } else {
+        "before"
+    };
+
+    json!({
+        "version": 1,
+        "provenance": "local",
+        "rules_version": RULES_VERSION,
+        "state": state_name,
+        "baseline": Value::Null,
+        "challenger": Value::Null,
+        "harnesses": harnesses,
+        "checked_tasks": checked_tasks,
+        "candidates_total": checked_tasks.len(),
+        "rejection_reasons": [],
+        "limits": {
+            "quick": quick,
+            "thorough": thorough,
+        },
+        "active_job": active_job,
+        "latest": history.first().cloned().unwrap_or(Value::Null),
+        "history": history,
+        "read_only": true,
+    })
+}
+
 pub(crate) fn load_method_evidence_default() -> Value {
     let dir = std::env::var_os("KEEL_EVIDENCE_DIR")
         .filter(|v| !v.is_empty())
@@ -1425,18 +1681,16 @@ fn load_method_evidence(evidence_dir: Option<&Path>) -> Value {
         }
     }
 
-    let mcp_proposals = evidence_dir
-        .filter(|dir| dir.is_dir())
-        .map(decisions::mcp_proposals)
-        .unwrap_or_default();
-
-    json!({
+    let mut report = json!({
         "experiments": experiments,
         "proposals": proposals,
-        "mcp_proposals": mcp_proposals,
         "audit_events_count": audit_events_count,
         "has_evidence_dir": has_evidence_dir,
-    })
+        "effectiveness": keel::effectiveness::load_summary(evidence_dir),
+        "benchmark_discovery": keel::benchmark_discovery::load_summary(evidence_dir),
+    });
+    add_mcp_proposals(&mut report, evidence_dir);
+    report
 }
 
 // Each probe holds only its own lock, so a cache miss shares one in-flight
@@ -1607,7 +1861,6 @@ enum Reply {
     Forbidden,
     Conflict,
     PayloadTooLarge,
-    NotImplemented,
 }
 
 impl Reply {
@@ -1624,7 +1877,6 @@ impl Reply {
             Self::Forbidden => "403 Forbidden",
             Self::Conflict => "409 Conflict",
             Self::PayloadTooLarge => "413 Payload Too Large",
-            Self::NotImplemented => "501 Not Implemented",
         }
     }
 }
@@ -1703,6 +1955,7 @@ fn read_request<R: Read>(
                 ) && !(request.path.starts_with("/api/jobs/")
                     && request.path.ends_with("/cancel"))
                     && !worker_post
+                    && !request.path.starts_with("/api/context-hub/")
                 {
                     return Err(Reply::MethodNotAllowed);
                 }
@@ -1839,7 +2092,10 @@ fn parse_request(header: &str) -> Result<Request, Reply> {
                     | "/api/overview"
                     | "/api/method"
                     | "/api/retro"
+                    | "/api/patch-loops"
+                    | "/api/on-demand-context"
                     | "/api/method-evidence"
+                    | "/api/benchmarks"
                     | "/api/housekeep"
                     | "/api/quota"
                     | "/api/sessions"
@@ -2026,7 +2282,19 @@ fn worker_activity_api(
     }
     let result = crate::workers::activity(manifest.fleet(), &host, pid)
         .and_then(|activity| Ok(serde_json::to_value(activity)?))
-        .map_err(|_| Reply::InternalError);
+        .map_err(|err| {
+            let msg = err.to_string().to_ascii_lowercase();
+            if msg.contains("unknown host")
+                || msg.contains("not found")
+                || msg.contains("no such process")
+                || msg.contains("invalid")
+                || msg.contains("missing")
+            {
+                Reply::NotFound
+            } else {
+                Reply::Unavailable
+            }
+        });
     if let Ok(value) = &result
         && let Ok(mut cache) = snapshots.worker_activity.try_lock()
     {
@@ -2148,10 +2416,17 @@ fn cookie_matches(request: &Request, token: &str) -> bool {
 }
 
 fn local_origin(request: &Request) -> bool {
-    request
-        .headers
-        .get("origin")
-        .is_some_and(|origin| origin == &format!("http://{}", request.host))
+    if let Some(origin) = request.headers.get("origin") {
+        return origin == &format!("http://{}", request.host);
+    }
+    // Browsers omit Origin on same-origin GETs. Require browser fetch metadata
+    // in its place only for this read. POSTs still require an explicit Origin.
+    request.method == "GET"
+        && request.path == "/api/context-hub/state"
+        && request
+            .headers
+            .get("sec-fetch-site")
+            .is_some_and(|site| site == "same-origin")
 }
 
 fn authorized(request: &Request, security: &UiSecurity) -> bool {
@@ -2169,6 +2444,88 @@ fn authorized(request: &Request, security: &UiSecurity) -> bool {
             });
     }
     strict_local_authorized(request, security)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextHubInput {
+    #[serde(default)]
+    scope: Option<PathBuf>,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    checkout: Option<PathBuf>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    action: Option<keel::context_hub::store::LifecycleAction>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// Spec 47 Studio actions. Plans and confirmations always belong to the local operator.
+fn context_hub_post(action: &str, body: &[u8], state: &Path) -> Result<Value, Option<String>> {
+    use keel::context_hub::{discovery, store};
+    let failed = |error: anyhow::Error| Some(format!("{error:#}"));
+    if action == "plan" {
+        let mut input: store::PlanRequest = serde_json::from_slice(body).map_err(|_| None)?;
+        input.owner = store::local_operator();
+        return store::plan_tracking(state, input)
+            .map(|planned| json!(planned))
+            .map_err(failed);
+    }
+    let input: ContextHubInput = serde_json::from_slice(body).map_err(|_| None)?;
+    let result = match (action, input) {
+        (
+            "preview",
+            ContextHubInput {
+                scope: Some(scope), ..
+            },
+        ) => discovery::preview(state, &scope).map(|preview| json!(preview)),
+        (
+            "confirm",
+            ContextHubInput {
+                token: Some(token), ..
+            },
+        ) => store::confirm_tracking(state, &token, &store::local_operator())
+            .map(|receipt| json!(receipt)),
+        (
+            "cancel",
+            ContextHubInput {
+                token: Some(token), ..
+            },
+        ) => store::cancel_plan(state, &token),
+        (
+            "link-checkout",
+            ContextHubInput {
+                repo: Some(repo),
+                checkout: Some(checkout),
+                ..
+            },
+        ) => store::link_checkout(state, &repo, &checkout),
+        (
+            "lifecycle",
+            ContextHubInput {
+                project_id: Some(project_id),
+                action: Some(lifecycle),
+                reason,
+                repo,
+                scope,
+                ..
+            },
+        ) => store::lifecycle(
+            state,
+            &project_id,
+            lifecycle,
+            reason.as_deref(),
+            repo.as_deref(),
+            scope.as_deref(),
+        ),
+        _ => return Err(None),
+    };
+    result.map_err(failed)
 }
 
 fn strict_local_authorized(request: &Request, security: &UiSecurity) -> bool {
@@ -2262,6 +2619,8 @@ fn is_strict_local_action(action_id: &str) -> bool {
             | "experiment.run"
             | "experiment.propose"
             | "mcp.proposal_decide"
+            | "notifications.test"
+            | "notifications.configure"
     )
 }
 
@@ -2358,9 +2717,6 @@ fn demo_api(
             state.confirm(&input.plan_id).ok_or(Reply::Conflict)?
         } else if let Some(rest) = path.strip_prefix("/api/workers/") {
             let (worker, action, input) = parse_worker_control(rest, &request.body)?;
-            if action == "nudge" {
-                return Err(Reply::MethodNotAllowed);
-            }
             let milestone = input
                 .milestone
                 .as_deref()
@@ -2467,6 +2823,23 @@ fn handle<S: Read + Write>(
             Ok(state) => state,
             Err(_) => return write_error(&mut stream, Reply::InternalError, false),
         };
+        if let Some(action) = path.strip_prefix("/api/context-hub/") {
+            // Previews and grants name local paths, so only the local operator may act.
+            if !strict_local_authorized(&request, security) {
+                return write_error(&mut stream, Reply::Forbidden, false);
+            }
+            return match context_hub_post(action, &request.body, &state) {
+                Ok(value) => api_json(&mut stream, Ok(value), false),
+                Err(None) => write_error(&mut stream, Reply::BadRequest, false),
+                Err(Some(error)) => write_response(
+                    &mut stream,
+                    Reply::BadRequest,
+                    "application/json",
+                    &serde_json::to_vec(&json!({ "error": error })).unwrap_or_default(),
+                    false,
+                ),
+            };
+        }
         if path == "/api/actions/plan" {
             let Ok(input) = serde_json::from_slice::<actions::Request>(&request.body) else {
                 return write_error(&mut stream, Reply::BadRequest, false);
@@ -2555,6 +2928,14 @@ fn handle<S: Read + Write>(
                 {
                     *cache = None;
                 }
+                if matches!(
+                    receipt.action_id.as_str(),
+                    "notifications.test" | "notifications.configure"
+                ) && let Ok(mut changed) = snapshots.events.state.lock()
+                {
+                    changed.0 = changed.0.wrapping_add(1);
+                    snapshots.events.changed.notify_all();
+                }
                 json!(receipt)
             });
             return api_json(&mut stream, result, false);
@@ -2566,8 +2947,30 @@ fn handle<S: Read + Write>(
             jobs::cancel(&state, id)
                 .map(|job| json!(job))
                 .map_err(|_| Reply::BadRequest)
+        } else if let Some(raw_id) = path
+            .strip_prefix("/api/workers/")
+            .and_then(|rest| rest.strip_suffix("/nudge"))
+        {
+            let operator = strict_local_authorized(&request, security);
+            return nudge_api(&mut stream, operator, raw_id, &request.body, config, &state);
         } else if let Some(rest) = path.strip_prefix("/api/workers/") {
-            handle_worker_control_with(rest, &request.body, Some(snapshots), config)
+            return match handle_worker_control_detailed(
+                rest,
+                &request.body,
+                Some(snapshots),
+                config,
+                Some(&state),
+            ) {
+                Ok(value) => api_json(&mut stream, Ok(value), false),
+                Err((reply, Some(message))) => write_response(
+                    &mut stream,
+                    reply,
+                    "application/json",
+                    &serde_json::to_vec(&json!({ "error": message })).unwrap_or_default(),
+                    false,
+                ),
+                Err((reply, None)) => write_error(&mut stream, reply, false),
+            };
         } else {
             Err(Reply::MethodNotAllowed)
         };
@@ -2629,7 +3032,14 @@ fn handle<S: Read + Write>(
                 .get("origin")
                 .is_none_or(|_| local_origin(&request))
         {
-            json!({"interactive":true,"mode":"local_interactive","csrf_token":security.token})
+            let fleet = Manifest::load(config).ok();
+            let nudge_hosts = crate::nudge::hosts(fleet.as_ref().and_then(Manifest::fleet));
+            json!({
+                "interactive": true,
+                "mode": "local_interactive",
+                "csrf_token": security.token,
+                "nudge_hosts": nudge_hosts,
+            })
         } else {
             json!({"interactive":false,"mode":"token_required","csrf_token":null})
         };
@@ -2687,6 +3097,21 @@ fn handle<S: Read + Write>(
     if path == "/api/fleet-freshness" {
         return api_json(&mut stream, Ok(crate::fleet_freshness::report()), head);
     }
+    if path == "/api/context-hub/state" {
+        if security.read_only {
+            return write_error(&mut stream, Reply::MethodNotAllowed, head);
+        }
+        if !authorized(&request, security) || !strict_local_authorized(&request, security) {
+            return write_error(&mut stream, Reply::Forbidden, head);
+        }
+        return api_json(
+            &mut stream,
+            jobs::state_dir()
+                .and_then(|state| keel::context_hub::store::snapshot(&state))
+                .map_err(|_| Reply::InternalError),
+            head,
+        );
+    }
     if path == "/api/receipts" {
         let state = jobs::state_dir();
         return api_json(
@@ -2698,13 +3123,29 @@ fn handle<S: Read + Write>(
             head,
         );
     }
+    if path == "/api/notifications" {
+        if request.method != "GET" && request.method != "HEAD" {
+            return write_error(&mut stream, Reply::MethodNotAllowed, head);
+        }
+        let result = (|| -> Result<Value, Reply> {
+            let state = jobs::state_dir().map_err(|_| Reply::InternalError)?;
+            let manifest = Manifest::load(config).map_err(|_| Reply::InternalError)?;
+            let report = crate::notify_cli::status_report(manifest.fleet(), &state)
+                .map_err(|_| Reply::InternalError)?;
+            snapshots
+                .events
+                .publish("/api/notifications", report.clone());
+            Ok(report)
+        })();
+        return api_json(&mut stream, result, head);
+    }
     if path == "/api/jobs" {
         let state = jobs::state_dir();
         return api_json(
             &mut stream,
             state
                 .and_then(|state| jobs::list(&state, 128))
-                .map(|rows| json!({"jobs":rows}))
+                .map(|listed| json!(listed))
                 .map_err(|_| Reply::InternalError),
             head,
         );
@@ -2841,7 +3282,10 @@ fn handle<S: Read + Write>(
         | "/api/overview"
         | "/api/method"
         | "/api/retro"
+        | "/api/patch-loops"
+        | "/api/on-demand-context"
         | "/api/method-evidence"
+        | "/api/benchmarks"
         | "/api/housekeep"
         | "/api/quota"
         | "/api/sessions"
@@ -2863,7 +3307,10 @@ fn handle<S: Read + Write>(
                     | "/api/projects"
                     | "/api/loops"
                     | "/api/housekeep"
+                    | "/api/patch-loops"
+                    | "/api/on-demand-context"
                     | "/api/method-evidence"
+                    | "/api/benchmarks"
             );
             let result = if independent {
                 Ok(Manifest::none())
@@ -2876,7 +3323,13 @@ fn handle<S: Read + Write>(
                     "/api/doctor" => snapshots.doctor(&manifest, refresh)?,
                     "/api/method" => snapshots.method(&manifest, refresh)?,
                     "/api/retro" => snapshots.retro(&manifest, refresh)?,
+                    "/api/patch-loops" => snapshots.patch_loops(&manifest, refresh)?,
+                    "/api/on-demand-context" => snapshots.on_demand_context(&manifest, refresh)?,
                     "/api/method-evidence" => snapshots.method_evidence(&manifest, refresh)?,
+                    "/api/benchmarks" => {
+                        let state = jobs::state_dir().ok();
+                        load_benchmarks_snapshot(state.as_deref())
+                    }
                     "/api/housekeep" => snapshots.housekeep(&manifest, refresh)?,
                     "/api/quota" => snapshots.quota(&manifest, refresh)?,
                     "/api/sessions" => snapshots.sessions(refresh)?,
@@ -2895,7 +3348,14 @@ fn handle<S: Read + Write>(
                     "/api/status" => {
                         let (snapshot, cached) =
                             snapshots.status_until(&manifest, refresh, diagnostic_deadline())?;
-                        snapshot.with_metadata(status(manifest.fleet(), &snapshot.value), cached)
+                        snapshot.with_metadata(
+                            status(
+                                manifest.fleet(),
+                                &snapshot.value,
+                                &snapshots.admission_control(),
+                            ),
+                            cached,
+                        )
                     }
                     "/api/inspect" => {
                         let (snapshot, cached) = snapshots.inspect(&manifest, refresh)?;
@@ -3043,6 +3503,7 @@ fn detect_worker_lease(
     };
     let found = if let Ok(guard) = snapshots.workers.try_lock()
         && let Some(snap) = guard.as_ref()
+        && snap.value["stale"] != true
         && let Some(hit) = find_in_roster(&snap.value)
     {
         Some(hit)
@@ -3090,8 +3551,6 @@ fn parse_worker_control<'a>(
         (id, "takeover")
     } else if let Some(id) = rest.strip_suffix("/handback") {
         (id, "handback")
-    } else if let Some(id) = rest.strip_suffix("/nudge") {
-        (id, "nudge")
     } else {
         return Err(Reply::MethodNotAllowed);
     };
@@ -3118,30 +3577,118 @@ fn parse_worker_control<'a>(
     Ok((worker_id, action, input))
 }
 
+fn is_remote_host(host: &str, config: Option<&Path>) -> bool {
+    if let Ok(manifest) = Manifest::load(config)
+        && let Some(fleet) = manifest.fleet()
+    {
+        return fleet.hosts.get(host).map_or(host != "local", |h| {
+            !matches!(h.connection, schema::Connection::Local {})
+        });
+    }
+    host != "local"
+}
+
+/// `POST /api/workers/{worker_id}/nudge`: refusals carry a short JSON error
+/// and never reach the ledger or the session.
+fn nudge_api(
+    stream: &mut impl Write,
+    operator: bool,
+    raw_id: &str,
+    body: &[u8],
+    config: Option<&Path>,
+    state: &Path,
+) -> io::Result<()> {
+    use crate::nudge::{self, Rejection};
+    let manifest = Manifest::load(config).ok();
+    let fleet = manifest.as_ref().and_then(Manifest::fleet);
+    let result = match decode_worker_segment(raw_id) {
+        Some(worker_id) => nudge::handle(
+            operator,
+            &worker_id,
+            body,
+            nudge::route(&worker_id, fleet),
+            &nudge::Ledger::at(state),
+            &nudge::SessionSender,
+            &nudge::ProbeActivity(fleet),
+        ),
+        None => Err(Rejection::BadRequest("Invalid worker id.")),
+    };
+    let (reply, message) = match result {
+        Ok(receipt) => return api_json(stream, Ok(json!(receipt)), false),
+        Err(Rejection::Forbidden) => return write_error(stream, Reply::Forbidden, false),
+        Err(Rejection::BadRequest(message)) => (Reply::BadRequest, message),
+        Err(Rejection::Conflict(message)) => (Reply::Conflict, message),
+        Err(Rejection::Unavailable(message)) => (Reply::Unavailable, message),
+    };
+    write_response(
+        stream,
+        reply,
+        "application/json",
+        &serde_json::to_vec(&json!({ "error": message })).unwrap_or_default(),
+        false,
+    )
+}
+
+#[cfg(test)]
 fn handle_worker_control_with(
     rest: &str,
     body: &[u8],
     snapshots: Option<&Snapshots>,
     config: Option<&Path>,
 ) -> std::result::Result<Value, Reply> {
-    let (worker_id, action, input) = parse_worker_control(rest, body)?;
-    if action == "nudge" {
-        // Fail closed until an authenticated live session sender is wired from
-        // the HTTP handler; never write a synthetic Sent receipt to the ledger.
-        return Err(Reply::NotImplemented);
+    handle_worker_control_detailed(rest, body, snapshots, config, None).map_err(|(reply, _)| reply)
+}
+
+fn handle_worker_control_detailed(
+    rest: &str,
+    body: &[u8],
+    snapshots: Option<&Snapshots>,
+    config: Option<&Path>,
+    state: Option<&Path>,
+) -> std::result::Result<Value, (Reply, Option<&'static str>)> {
+    let (worker_id, action, input) = parse_worker_control(rest, body).map_err(|r| (r, None))?;
+    let host = input
+        .host
+        .as_deref()
+        .filter(|h| !h.trim().is_empty())
+        .or_else(|| worker_id.split(':').next())
+        .unwrap_or("local");
+    if action == "takeover"
+        && let Some(dir) = state
+    {
+        let blocked = control::read(dir).map_or(true, |ctrl| ctrl.blocks_new_dispatch());
+        if blocked {
+            return Err((
+                Reply::Conflict,
+                Some("Emergency stop is active on this hub. Run keel stop --clear to resume."),
+            ));
+        }
     }
     let lease_kind = detect_worker_lease(&worker_id, snapshots, config);
+    if action == "takeover"
+        && lease_kind == WorkerLeaseKind::LoopLeased
+        && is_remote_host(host, config)
+    {
+        return Err((
+            Reply::Conflict,
+            Some(
+                "Takeover is blocked for remote loop-leased workers in v1 because remote lease propagation is not yet implemented.",
+            ),
+        ));
+    }
     let milestone = match input.milestone.as_deref() {
-        Some(raw) => valid_explicit_milestone(raw).ok_or(Reply::BadRequest)?,
+        Some(raw) => valid_explicit_milestone(raw).ok_or((Reply::BadRequest, None))?,
         None => match lease_kind {
             WorkerLeaseKind::AdHoc => {
-                derive_adhoc_milestone_key(&worker_id).ok_or(Reply::BadRequest)?
+                derive_adhoc_milestone_key(&worker_id).ok_or((Reply::BadRequest, None))?
             }
             WorkerLeaseKind::Unknown if action == "handback" => {
-                let derived = derive_adhoc_milestone_key(&worker_id).ok_or(Reply::BadRequest)?;
+                let derived =
+                    derive_adhoc_milestone_key(&worker_id).ok_or((Reply::BadRequest, None))?;
                 let ledger = sessions::home()
-                    .map_err(|_| Reply::BadRequest)?
-                    .join(".keel/milestones")
+                    .and_then(|home| keel::state_dir::for_home(&home))
+                    .map_err(|_| (Reply::BadRequest, None))?
+                    .join("milestones")
                     .join(&derived)
                     .join("takeover.jsonl");
                 if keel::managed_fs::regular_file(&ledger)
@@ -3151,23 +3698,24 @@ fn handle_worker_control_with(
                 {
                     derived
                 } else {
-                    return Err(Reply::BadRequest);
+                    return Err((Reply::BadRequest, None));
                 }
             }
             WorkerLeaseKind::LoopLeased | WorkerLeaseKind::Unknown => {
-                return Err(Reply::BadRequest);
+                return Err((Reply::BadRequest, None));
             }
         },
     };
     if action == "takeover" && lease_kind == WorkerLeaseKind::AdHoc {
         let dir = sessions::home()
-            .map_err(|_| Reply::BadRequest)?
-            .join(".keel/milestones")
+            .and_then(|home| keel::state_dir::for_home(&home))
+            .map_err(|_| (Reply::BadRequest, None))?
+            .join("milestones")
             .join(&milestone);
-        keel::managed_fs::create_private_directory(&dir).map_err(|_| Reply::BadRequest)?;
+        keel::managed_fs::create_private_directory(&dir).map_err(|_| (Reply::BadRequest, None))?;
     }
-    let gate =
-        keel::takeover::TakeoverGate::for_milestone(&milestone).map_err(|_| Reply::BadRequest)?;
+    let gate = keel::takeover::TakeoverGate::for_milestone(&milestone)
+        .map_err(|_| (Reply::BadRequest, None))?;
     let reason = if input.reason.trim().is_empty() {
         if lease_kind == WorkerLeaseKind::AdHoc {
             if action == "takeover" {
@@ -3181,12 +3729,6 @@ fn handle_worker_control_with(
     } else {
         input.reason.trim().chars().take(240).collect()
     };
-    let host = input
-        .host
-        .as_deref()
-        .filter(|h| !h.trim().is_empty())
-        .or_else(|| worker_id.split(':').next())
-        .unwrap_or("local");
     match action {
         "takeover" => gate
             .start(
@@ -3209,9 +3751,9 @@ fn handle_worker_control_with(
             })
             .map_err(|err| {
                 if err.to_string().contains("already in takeover") {
-                    Reply::Conflict
+                    (Reply::Conflict, None)
                 } else {
-                    Reply::BadRequest
+                    (Reply::BadRequest, None)
                 }
             }),
         "handback" => gate
@@ -3224,8 +3766,8 @@ fn handle_worker_control_with(
                     "receipt": receipt,
                 })
             })
-            .map_err(|_| Reply::BadRequest),
-        _ => Err(Reply::NotImplemented),
+            .map_err(|_| (Reply::BadRequest, None)),
+        _ => Err((Reply::MethodNotAllowed, None)),
     }
 }
 
@@ -3367,6 +3909,226 @@ pub fn run(options: Options, out: &mut impl Write) -> Result<ExitCode> {
 
 #[cfg(test)]
 mod tests {
+    fn healthy_admission() -> Value {
+        let metrics = probe::Metrics {
+            ram_total_bytes: Some(16 * schema::GIB),
+            ram_used_bytes: Some(4 * schema::GIB),
+            free_disk_bytes: Some(100 * schema::GIB),
+            active_memory_pressure: Some(false),
+            ..Default::default()
+        };
+        json!(governor::effective_admission(
+            &control::ControlState::default(),
+            governor::evaluate(&metrics, &schema::Resources::default())
+        ))
+    }
+
+    fn assert_one_test(output: &std::process::Output) {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(stdout.matches("running 1 test").count(), 1, "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    fn admission_http(snapshots: &Snapshots, path: &str) -> Result<Value> {
+        let security = UiSecurity {
+            token: "fixture-token".into(),
+            read_only: true,
+            allow_tailnet_actions: false,
+            tailnet_token: None,
+            port: 7420,
+            voice_enabled: false,
+        };
+        let message = format!("GET {path} HTTP/1.1\r\nHost: localhost:7420\r\n\r\n");
+        let mut stream = io::Cursor::new(message.as_bytes().to_vec());
+        handle(&mut stream, None, snapshots, &security, |_, _| Ok(()))?;
+        let response = &stream.get_ref()[message.len()..];
+        assert!(
+            response.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(response)
+        );
+        let split = response
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .context("headers")?;
+        Ok(serde_json::from_slice(&response[split + 4..])?)
+    }
+    #[test]
+    fn warm_admission_caches_observe_external_control() -> Result<()> {
+        const CHILD: &str = "KEEL_ADMISSION_CACHE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = std::env::temp_dir()
+                .join(format!("keel-admission-cache-{}", crate::jobs::new_id()?));
+            std::fs::create_dir(&home)?;
+            let home = home.canonicalize()?;
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "ui::tests::warm_admission_caches_observe_external_control",
+                ])
+                .env(CHILD, "1")
+                .env("KEEL_TEST_HOME", &home)
+                .output()?;
+            assert_one_test(&result);
+            std::fs::remove_dir_all(home)?;
+            return Ok(());
+        }
+        let dir = crate::jobs::state_dir()?;
+        std::fs::create_dir_all(&dir)?;
+        let snapshots = Snapshots::default();
+        let manifest = Manifest(None);
+        let diagnostics = Diagnostics {
+            reports: vec![HostReport {
+                id: "local".into(),
+                connection: "local",
+                diagnostic_status: Some("measured"),
+                result: ProbeResult::Available {
+                    data: probe::System {
+                        hostname: "fixture".into(),
+                        os: "Linux".into(),
+                        arch: "fixture".into(),
+                        metrics: probe::Metrics {
+                            ram_total_bytes: Some(16 * schema::GIB),
+                            ram_used_bytes: Some(4 * schema::GIB),
+                            free_disk_bytes: Some(100 * schema::GIB),
+                            active_memory_pressure: Some(false),
+                            ..Default::default()
+                        },
+                        tools: None,
+                        extra_tools: None,
+                        tailscale: None,
+                    },
+                },
+            }],
+            ..Default::default()
+        };
+        *snapshots.status.lock().unwrap() = Some(Arc::new(Snapshot {
+            manifest_digest: None,
+            source: None,
+            completed: Instant::now(),
+            value: diagnostics,
+            probe_duration_ms: 0,
+        }));
+        *snapshots.doctor.lock().unwrap() = Some(Arc::new(Snapshot {
+            manifest_digest: None,
+            source: None,
+            completed: Instant::now(),
+            value: json!({"outcome":"pass","checks":[{"id":"governor","outcome":"pass","detail":"GREEN", "governor":healthy_admission()}]}),
+            probe_duration_ms: 0,
+        }));
+        *snapshots.advise.lock().unwrap() = Some(Arc::new(Snapshot {
+            manifest_digest: None,
+            source: None,
+            completed: Instant::now(),
+            probe_duration_ms: 0,
+            value: json!({"fleet_health":{"governor":healthy_admission()}, "prioritized_recommendations":[], "resource_advice":{"evidence":"", "suggested_action":"keel inspect --clean --dry-run"}}),
+        }));
+        for blocked in [false, true, false] {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "control::tests::atomic_stop_writer"])
+                .env(
+                    "KEEL_TEST_STOP_ACTION",
+                    if blocked { "stop" } else { "resume" },
+                )
+                .output()?;
+            assert_one_test(&result);
+            let (snapshot, cached) =
+                snapshots.status_until(&manifest, false, diagnostic_deadline())?;
+            assert!(cached);
+            let report = status(None, &snapshot.value, &control::admission_state());
+            assert_eq!(
+                report["governor"]["state"],
+                if blocked { "RED" } else { "GREEN" }
+            );
+            assert_eq!(report["governor"]["allow_background_spawns"], !blocked);
+            assert_eq!(report["governor"]["stopped"], blocked);
+            assert_eq!(
+                report["status"]["hosts"][0]["governor"]["allow_background_spawns"],
+                !blocked
+            );
+            let http_status = admission_http(&snapshots, "/api/status")?;
+            assert_eq!(http_status["governor"]["stopped"], blocked);
+            assert_eq!(http_status["cached"], true);
+            let advice = admission_http(&snapshots, "/api/advise")?;
+            assert_eq!(advice["fleet_health"]["governor"]["stopped"], blocked);
+            assert_eq!(
+                advice["prioritized_recommendations"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                usize::from(blocked)
+            );
+            let _busy_status = snapshots.status.lock().unwrap();
+            let doctor = snapshots.doctor(&manifest, false)?;
+            let http_doctor = admission_http(&snapshots, "/api/doctor")?;
+            assert_eq!(http_doctor["checks"][0]["governor"]["stopped"], blocked);
+            if blocked {
+                assert_eq!(
+                    http_doctor["checks"][0]["detail"],
+                    "Red: emergency stop: maintenance"
+                );
+                assert!(
+                    http_doctor["checks"][0]["fix_hint"]
+                        .as_str()
+                        .unwrap()
+                        .contains("keel governor status --json")
+                );
+            }
+            assert_eq!(doctor["cached"], true);
+            assert_eq!(doctor["outcome"], if blocked { "warn" } else { "pass" });
+            assert_eq!(
+                doctor["checks"][0]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("maintenance"),
+                blocked
+            );
+        }
+        snapshots.status.lock().unwrap().take();
+        assert_eq!(snapshots.doctor(&manifest, false)?["cached"], true);
+        assert!(snapshots.status.lock().unwrap().is_none());
+        let _busy_doctor = snapshots.doctor.lock().unwrap();
+        assert_eq!(snapshots.doctor(&manifest, false)?["status"], "pending");
+        Ok(())
+    }
+
+    #[test]
+    fn cached_doctor_admission_tracks_stop_and_resume() {
+        let cached = serde_json::json!({"outcome":"pass", "checks":[
+            {"id":"governor", "outcome":"pass", "detail":"GREEN", "governor":healthy_admission()},
+            {"id":"disk", "outcome":"warn", "detail":"disk pressure"}
+        ]});
+        for state in ["GREEN", "RED", "GREEN"] {
+            let mut report = cached.clone();
+            super::refresh_doctor_admission(
+                &mut report,
+                &control::ControlState {
+                    paused: state == "RED",
+                    reason: Some("maintenance".into()),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                report["checks"][0]["outcome"],
+                if state == "GREEN" { "pass" } else { "warn" }
+            );
+            assert_eq!(
+                report["checks"][0]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("maintenance"),
+                state == "RED"
+            );
+            assert_eq!(report["checks"][1], cached["checks"][1]);
+            assert_eq!(report["outcome"], "warn");
+        }
+    }
+
     #[test]
     fn decisions_never_wait_on_a_busy_cache_or_use_expired_status() -> Result<()> {
         let snapshots = Snapshots::default();
@@ -3412,6 +4174,45 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn context_hub_state_requires_local_operator() -> Result<()> {
+        let snapshots = Snapshots::default();
+        let mut security = UiSecurity {
+            token: "fixture-token".into(),
+            read_only: false,
+            allow_tailnet_actions: true,
+            tailnet_token: Some("fixture-remote".into()),
+            port: 7420,
+            voice_enabled: false,
+        };
+        let check = |security: &UiSecurity, headers: &str, expected: Reply| -> Result<()> {
+            let message = format!(
+                "GET /api/context-hub/state HTTP/1.1\r\nHost: localhost:7420\r\n{headers}\r\n"
+            );
+            let mut stream = io::Cursor::new(message.as_bytes().to_vec());
+            handle(&mut stream, None, &snapshots, security, |_, _| Ok(()))?;
+            let response = std::str::from_utf8(&stream.get_ref()[message.len()..])?;
+            assert!(response.starts_with(&format!("HTTP/1.1 {}", expected.status())));
+            assert!(response.split_once("\r\n\r\n").unwrap().1 == expected.status());
+            Ok(())
+        };
+        check(&security, "", Reply::Forbidden)?;
+        let credentials = "Cookie: keel_token=fixture-token\r\nX-Keel-Token: fixture-token\r\n";
+        let local = format!("{credentials}Sec-Fetch-Site: same-origin\r\n");
+        let forwarded = format!(
+            "{local}X-Forwarded-For: 192.0.2.1\r\nAuthorization: Bearer fixture-remote\r\n"
+        );
+        check(&security, &forwarded, Reply::Forbidden)?;
+        check(&security, credentials, Reply::Forbidden)?;
+        check(
+            &security,
+            &format!("{local}Origin: https://example.org\r\n"),
+            Reply::Forbidden,
+        )?;
+        security.read_only = true;
+        check(&security, &local, Reply::MethodNotAllowed)
+    }
 
     #[test]
     fn interactive_root_serves_studio_and_keeps_auth_cookie() -> Result<()> {
@@ -3576,7 +4377,14 @@ mod tests {
         assert_eq!(first["cached"], false);
         assert_eq!(first["hosts_probed"], 1);
         assert!(first["workers"].is_array());
-        assert_eq!(request("GET", "/api/workers")?.1["cached"], true);
+        let observed = first["observed_utc"]
+            .as_str()
+            .expect("observed_utc should be emitted");
+        assert!(observed.contains('T') && observed.ends_with('Z'));
+        assert_eq!(first["declared_hosts"], json!(["local"]));
+        let (_, cached) = request("GET", "/api/workers")?;
+        assert_eq!(cached["cached"], true);
+        assert_eq!(cached["observed_utc"], first["observed_utc"]);
         assert_eq!(request("GET", "/api/workers?refresh=1")?.1["cached"], false);
         assert_eq!(request("POST", "/api/workers")?.0, "405");
         snapshots
@@ -3727,7 +4535,7 @@ factories:
     }
 
     #[test]
-    fn worker_control_rejects_traversal_missing_milestone_and_unwired_nudge() {
+    fn worker_control_rejects_traversal_missing_milestone_and_unknown_actions() {
         assert_eq!(
             handle_worker_control("../escape/takeover", b"{}"),
             Err(Reply::BadRequest)
@@ -3736,9 +4544,10 @@ factories:
             handle_worker_control("host:42/takeover", b"{}"),
             Err(Reply::BadRequest)
         );
+        // Nudge has its own operator-only handler; worker control never sends one.
         assert_eq!(
             handle_worker_control("host:42/nudge", br#"{"milestone":"m1"}"#),
-            Err(Reply::NotImplemented)
+            Err(Reply::MethodNotAllowed)
         );
         assert_eq!(
             handle_worker_control("host:42/unknown", b"{}"),
@@ -3770,7 +4579,7 @@ factories:
                 "tier2_proposals": []
             }))?,
         )?;
-        let hk_snap = load_housekeep_snapshot(Some(&hk_file));
+        let hk_snap = load_housekeep_snapshot(Some(&hk_file), None);
         assert_eq!(hk_snap["mode"], "dry_run");
         assert_eq!(hk_snap["estimated_reclaimable_bytes"], 4096);
         assert_eq!(hk_snap["candidates"][0]["category"], "regenerable_caches");
@@ -4013,6 +4822,62 @@ factories:
     }
 
     #[test]
+    fn decisions_add_worker_questions_from_the_fresh_cached_roster_only() -> Result<()> {
+        let root = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("keel-ui-worker-questions-{}", jobs::new_id()?));
+        std::fs::create_dir_all(&root)?;
+        let snapshots = Snapshots {
+            test_home: Some(root.clone()),
+            ..Snapshots::default()
+        };
+        let source = "schema_version: '2'\nrung: 1\nhosts: {host-a: {profile: laptop, connection: {kind: local}}}\n";
+        let manifest = Manifest(Some((schema::parse(source)?, source.into())));
+        let fresh = |completed| Snapshot {
+            manifest_digest: manifest.digest().map(str::to_owned),
+            source: manifest.source().map(str::to_owned),
+            completed,
+            value: json!({"workers": [{"host": "host-a", "pid": 7, "lifecycle": "needs_captain",
+                "summary": "Codex worker", "current_action": "Waiting for approval"}]}),
+            probe_duration_ms: 1,
+        };
+        *snapshots.status.lock().unwrap() = Some(Arc::new(Snapshot {
+            manifest_digest: manifest.digest().map(str::to_owned),
+            source: manifest.source().map(str::to_owned),
+            completed: Instant::now(),
+            value: Diagnostics::default(),
+            probe_duration_ms: 1,
+        }));
+        assert_eq!(snapshots.decisions(&manifest, false)?["total"], 0);
+
+        *snapshots.workers.lock().unwrap() = Some(Arc::new(fresh(Instant::now())));
+        let report = snapshots.decisions(&manifest, false)?;
+        assert_eq!(report["total"], 1);
+        let item = &report["items"][0];
+        assert_eq!(item["id"], "worker:host-a:7");
+        assert_eq!(item["priority"], "p0");
+        assert_eq!(item["context"], "Waiting for approval");
+        assert_eq!(item["evidence"]["complete"], false);
+        assert!(item.get("options").is_none());
+        assert_eq!(
+            item["worker_ref"],
+            json!({"host": "host-a", "worker_id": "host-a:7"})
+        );
+
+        // A stale roster adds nothing, and a busy one never blocks decisions.
+        *snapshots.workers.lock().unwrap() = Some(Arc::new(fresh(
+            Instant::now() - STATUS_TTL - Duration::from_secs(1),
+        )));
+        assert_eq!(snapshots.decisions(&manifest, false)?["total"], 0);
+        *snapshots.workers.lock().unwrap() = Some(Arc::new(fresh(Instant::now())));
+        let busy = snapshots.workers.lock().unwrap();
+        assert_eq!(snapshots.decisions(&manifest, false)?["total"], 0);
+        drop(busy);
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
     fn decisions_retains_same_manifest_operator_evidence_and_waits_when_locked() -> Result<()> {
         let root = std::env::temp_dir()
             .canonicalize()?
@@ -4100,8 +4965,123 @@ factories:
     }
 
     #[test]
+    fn nudge_requires_the_strict_operator_and_advertises_only_to_it() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("keel-ui-nudge-{}", jobs::new_id()?));
+        std::fs::create_dir_all(&root)?;
+        let config = root.join("fleet.yaml");
+        std::fs::write(
+            &config,
+            "schema_version: '2'\nrung: 3\nhosts:\n  host-a:\n    profile: laptop\n    connection: {kind: local}\n  remote-box:\n    profile: linux-worker\n    connection: {kind: ssh, identity: remote-box}\n  herdr-box:\n    profile: linux-worker\n    connection: {kind: ssh, identity: herdr-box}\n    session_backend: {default: herdr}\n",
+        )?;
+        let snapshots = Snapshots::default();
+        let security = UiSecurity {
+            token: "tok".into(),
+            read_only: false,
+            allow_tailnet_actions: true,
+            tailnet_token: Some("tailnet-secret-token-12345".into()),
+            port: 7420,
+            voice_enabled: false,
+        };
+        let send = |security: &UiSecurity, head: &str| -> Result<String> {
+            let body = r#"{"text":"go","client_message_id":"c1"}"#;
+            let message = format!(
+                "POST /api/workers/host-a%3A42/nudge HTTP/1.1\r\n{head}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let len = message.len();
+            let mut stream = io::Cursor::new(message.into_bytes());
+            handle(&mut stream, Some(&config), &snapshots, security, |_, _| {
+                Ok(())
+            })?;
+            Ok(std::str::from_utf8(&stream.get_ref()[len..])?.to_owned())
+        };
+        // A tailnet bearer token can take over but cannot nudge; neither can a
+        // loopback request without the CSRF token, nor a read-only server.
+        for head in [
+            "Host: studio.example.ts.net\r\nAuthorization: Bearer tailnet-secret-token-12345\r\n",
+            "Host: 127.0.0.1:7420\r\nOrigin: http://127.0.0.1:7420\r\nCookie: keel_token=tok\r\n",
+            "Host: 127.0.0.1:7420\r\nOrigin: http://evil.example\r\nCookie: keel_token=tok\r\nX-Keel-Token: tok\r\n",
+        ] {
+            assert!(send(&security, head)?.starts_with("HTTP/1.1 403"), "{head}");
+        }
+        let read_only = UiSecurity {
+            token: "tok".into(),
+            read_only: true,
+            allow_tailnet_actions: false,
+            tailnet_token: None,
+            port: 7420,
+            voice_enabled: false,
+        };
+        let strict = "Host: 127.0.0.1:7420\r\nOrigin: http://127.0.0.1:7420\r\nCookie: keel_token=tok\r\nX-Keel-Token: tok\r\n";
+        assert!(send(&read_only, strict)?.starts_with("HTTP/1.1 405"));
+
+        // The handler refuses before touching the ledger, with a clear error.
+        let state = root.join("state");
+        let mut output = Vec::new();
+        nudge_api(
+            &mut output,
+            false,
+            "host-a%3A42",
+            b"{}",
+            Some(&config),
+            &state,
+        )?;
+        assert!(output.starts_with(b"HTTP/1.1 403"));
+        let mut output = Vec::new();
+        let body = br#"{"text":"go\u001b[2J","client_message_id":"c1"}"#;
+        nudge_api(
+            &mut output,
+            true,
+            "host-a%3A42",
+            body,
+            Some(&config),
+            &state,
+        )?;
+        let response = String::from_utf8(output)?;
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(response.contains("control characters"));
+        let mut output = Vec::new();
+        let body = br#"{"text":"go","client_message_id":"c1"}"#;
+        nudge_api(
+            &mut output,
+            true,
+            "herdr-box%3A42",
+            body,
+            Some(&config),
+            &state,
+        )?;
+        assert!(output.starts_with(b"HTTP/1.1 400"));
+        assert!(!state.exists());
+
+        // Only the authenticated local operator learns which hosts accept nudges.
+        let session = |head: &str| -> Result<Value> {
+            let message = format!("GET /api/auth/session HTTP/1.1\r\n{head}\r\n");
+            let len = message.len();
+            let mut stream = io::Cursor::new(message.into_bytes());
+            handle(&mut stream, Some(&config), &snapshots, &security, |_, _| {
+                Ok(())
+            })?;
+            let response = &stream.get_ref()[len..];
+            let split = response
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .context("headers")?;
+            Ok(serde_json::from_slice(&response[split + 4..])?)
+        };
+        let operator = session("Host: 127.0.0.1:7420\r\nCookie: keel_token=tok\r\n")?;
+        assert_eq!(operator["nudge_hosts"], json!(["host-a", "remote-box"]));
+        let anonymous = session("Host: 127.0.0.1:7420\r\n")?;
+        assert_eq!(anonymous["interactive"], json!(false));
+        assert!(anonymous.get("nudge_hosts").is_none());
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
     fn worker_takeover_allows_adhoc_omitted_milestone_and_guards_loop_leases() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("keel-ui-takeover-{}", jobs::new_id()?));
+        let root = keel::managed_fs::absolute(
+            &std::env::temp_dir().join(format!("keel-ui-takeover-{}", jobs::new_id()?)),
+        )?;
         std::fs::create_dir_all(&root)?;
         let snapshots = Snapshots::default();
         *snapshots.workers.lock().unwrap() = Some(Arc::new(Snapshot {
@@ -4142,6 +5122,98 @@ factories:
             Err(Reply::BadRequest)
         );
 
+        // Nudge is rejected here; the separate operator-only endpoint owns delivery.
+        assert_eq!(
+            handle_worker_control_detailed(
+                "local:123/nudge",
+                br#"{"text":"hi"}"#,
+                Some(&snapshots),
+                None,
+                Some(&root),
+            ),
+            Err((Reply::MethodNotAllowed, None))
+        );
+
+        // Emergency stop blocks takeover fail-closed while allowing handback.
+        std::fs::write(
+            root.join("control.json"),
+            br#"{"paused":true,"block_new":true,"revoke_l3":false}"#,
+        )?;
+        let stopped_err = handle_worker_control_detailed(
+            "local:123/takeover",
+            br#"{"milestone":"m1-stop"}"#,
+            Some(&snapshots),
+            None,
+            Some(&root),
+        )
+        .unwrap_err();
+        assert_eq!(stopped_err.0, Reply::Conflict);
+        assert!(
+            stopped_err
+                .1
+                .unwrap_or_default()
+                .contains("Emergency stop is active")
+        );
+        // Handback is NOT blocked by emergency stop (only fails on missing lease/milestone).
+        let handback_err = handle_worker_control_detailed(
+            "local:123/handback",
+            br#"{"milestone":"m1-stop"}"#,
+            Some(&snapshots),
+            None,
+            Some(&root),
+        )
+        .unwrap_err();
+        assert_ne!(handback_err.0, Reply::Conflict);
+
+        // Corrupt control.json also fails closed on takeover.
+        std::fs::write(root.join("control.json"), b"{not-json")?;
+        assert_eq!(
+            handle_worker_control_detailed(
+                "local:123/takeover",
+                br#"{"milestone":"m1-corrupt"}"#,
+                Some(&snapshots),
+                None,
+                Some(&root),
+            )
+            .unwrap_err()
+            .0,
+            Reply::Conflict
+        );
+        std::fs::remove_file(root.join("control.json"))?;
+
+        // Remote loop-leased worker takeover is blocked in v1 (OQ-5).
+        let remote_cfg = root.join("remote-fleet.yaml");
+        std::fs::write(
+            &remote_cfg,
+            "schema_version: '2'\nrung: 3\nhosts:\n  hub: {profile: laptop, connection: {kind: local}}\n  node-b: {profile: laptop, connection: {kind: ssh, identity: node-b}}\n",
+        )?;
+        *snapshots.workers.lock().unwrap() = Some(Arc::new(Snapshot {
+            manifest_digest: None,
+            source: None,
+            completed: Instant::now(),
+            value: json!({
+                "workers": [
+                    { "host": "node-b", "pid": 789, "harness": "keel-loop", "has_loop_lease": true }
+                ]
+            }),
+            probe_duration_ms: 1,
+        }));
+        let remote_err = handle_worker_control_detailed(
+            "node-b:789/takeover",
+            br#"{"host":"node-b","milestone":"m1-remote"}"#,
+            Some(&snapshots),
+            Some(&remote_cfg),
+            Some(&root),
+        )
+        .unwrap_err();
+        assert_eq!(remote_err.0, Reply::Conflict);
+        assert!(
+            remote_err
+                .1
+                .unwrap_or_default()
+                .contains("remote lease propagation is not yet implemented")
+        );
+
         let security = UiSecurity {
             token: "tok".into(),
             read_only: false,
@@ -4175,6 +5247,89 @@ factories:
                 "{action_id}: {response}"
             );
         }
+
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn benchmarks_snapshot_loads_benchmark_runs_and_active_job_progress() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "keel-ui-bench-runs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let state = root.join(".keel");
+        let runs_dir = state.join("benchmark-runs");
+        let job_dir = state.join("jobs/job-bench-0001");
+        std::fs::create_dir_all(&runs_dir)?;
+        std::fs::create_dir_all(&job_dir)?;
+        let root = root.canonicalize()?;
+        let state = root.join(".keel");
+        let runs_dir = state.join("benchmark-runs");
+        let job_dir = state.join("jobs/job-bench-0001");
+
+        std::fs::write(
+            runs_dir.join("run-older.json"),
+            serde_json::to_vec(&json!({
+                "run_id": "run-older",
+                "finished_utc": "2026-12-22T01:00:00Z",
+                "verdict": {"verdict": "hold"}
+            }))?,
+        )?;
+        std::fs::write(
+            runs_dir.join("run-newer.json"),
+            serde_json::to_vec(&json!({
+                "run_id": "run-newer",
+                "finished_utc": "2026-12-23T01:00:00Z",
+                "verdict": {"verdict": "inconclusive", "reason": "promising"}
+            }))?,
+        )?;
+
+        let snap = load_benchmarks_snapshot(Some(&state));
+        assert_eq!(snap["state"], "after");
+        assert_eq!(snap["latest"]["run_id"], "run-newer");
+        assert_eq!(snap["history"].as_array().map(Vec::len), Some(2));
+
+        // Add an active benchmark_run job with progress.json -> state becomes "running".
+        let log_path = job_dir.join("output.log");
+        std::fs::write(&log_path, b"")?;
+        let job = jobs::Job {
+            job_id: "job-bench-0001".into(),
+            kind: "benchmark_run".into(),
+            status: "running".into(),
+            pid: Some(std::process::id()),
+            pgid: Some(std::process::id()),
+            command_preview: "keel benchmark run".into(),
+            cwd: None,
+            worktree: None,
+            started_utc: Some("2026-12-23T01:05:00Z".into()),
+            finished_utc: None,
+            exit_code: None,
+            session_id: None,
+            resume_command: None,
+            cleanup_status: None,
+            log_path,
+        };
+        std::fs::write(job_dir.join("job.json"), serde_json::to_vec(&job)?)?;
+        std::fs::write(
+            job_dir.join("progress.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "status": "running",
+                "completed_attempts": 2,
+                "total_attempts": 6
+            }))?,
+        )?;
+        let snap_running = load_benchmarks_snapshot(Some(&state));
+        assert_eq!(snap_running["state"], "running");
+        assert_eq!(
+            snap_running["active_job"]["progress"]["completed_attempts"],
+            2
+        );
 
         std::fs::remove_dir_all(&root)?;
         Ok(())

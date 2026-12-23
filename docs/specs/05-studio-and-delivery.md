@@ -1,6 +1,6 @@
 # 05 · Studio and delivery guarantees
 
-Status — In progress
+Status — Implemented
 
 The checks below define completion.
 
@@ -65,3 +65,28 @@ Keep the current file-backed reducer until these tests show a need for a
 different store. Roll back the interface by restoring its matching embedded
 bundle. Remove the optional URL from the manifest before using an older
 strict parser. Ledger format changes require a separate migration review.
+
+## Approved for the January v1 cut
+
+The owner approved this specification on 2026-12-20 for the January v1
+cut: worker roster freshness (`as_of`, `stale`, per-machine `last_seen`)
+and typed per-host probe failure reasons surfaced in Studio. Implemented locally in Wave W2a.
+
+### Worker observation contract
+
+The [roster fields](../cli-reference.md#worker-roster-freshness) separate
+observation time from coverage. Keep `hosts_unavailable` and add
+`host_failures` and `partial`. Show each failure and the last successful
+observation on Workers. Label incomplete scans in the Overview Workers cell.
+
+If every probe fails, Studio may reuse the previous roster for the same
+manifest. Mark that roster `stale` and keep its `as_of` and `last_seen`.
+Use the latest failure reasons. A successful sample from any host replaces
+the worker list and clears `stale`. Keep earlier `last_seen` times for
+hosts that still fail. Exclude stale observations from lease lookup.
+
+### Wave W2a implementation evidence
+
+Worker scan timestamps, typed host failures and stale recovery are covered by
+`tests/worker_freshness.rs`, worker unit tests and Studio store/view tests.
+The broader interruption and restart matrix above remains separate acceptance work.

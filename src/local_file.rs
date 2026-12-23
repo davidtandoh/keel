@@ -111,3 +111,82 @@ pub fn secret_field(key: &str) -> bool {
             | "refresh_token"
     )
 }
+
+fn match_secret_prefix(rest: &str) -> Option<usize> {
+    const EXACT_PREFIXES: &[&str] = &[
+        "sk-",
+        concat!("gh", "p_"),
+        concat!("gh", "o_"),
+        concat!("gh", "u_"),
+        concat!("gh", "s_"),
+        concat!("gh", "r_"),
+        concat!("github", "_pat_"),
+        "tskey-",
+        concat!("AK", "IA"),
+        "AIza",
+        "xoxb-",
+    ];
+    if let Some(p) = EXACT_PREFIXES.iter().find(|p| rest.starts_with(*p)) {
+        return Some(p.len());
+    }
+    const CI_PREFIXES: &[&str] = &[
+        "bearer ",
+        "api-key=",
+        "api-key:",
+        "api_key=",
+        "api_key:",
+        "password=",
+        "password:",
+        "token=",
+        "token:",
+    ];
+    let mut prefix_buf = String::with_capacity(16);
+    for ch in rest.chars().take(16) {
+        for lc in ch.to_lowercase() {
+            prefix_buf.push(lc);
+        }
+    }
+    if let Some(p) = CI_PREFIXES.iter().find(|p| prefix_buf.starts_with(*p)) {
+        let after = rest.get(p.len()..).unwrap_or("");
+        let skip_ws = after.len() - after.trim_start_matches([' ', '\t']).len();
+        return Some(p.len() + skip_ws);
+    }
+    None
+}
+
+/// Redact common credential formats and private key blocks in free text.
+pub fn redact(text: &str) -> String {
+    let mut output = String::new();
+    let mut offset = 0;
+    while offset < text.len() {
+        let rest = &text[offset..];
+        if rest.starts_with("-----BEGIN ") && rest.contains("PRIVATE KEY-----") {
+            if let Some(end) = rest.find("-----END ")
+                && let Some(close) = rest[end + "-----END ".len()..].find("-----")
+            {
+                offset += end + "-----END ".len() + close + 5;
+                output.push_str("[REDACTED]");
+                continue;
+            }
+            output.push_str("[REDACTED]");
+            break;
+        }
+        if let Some(prefix_len) = match_secret_prefix(rest) {
+            let value = &rest[prefix_len..];
+            let len = value
+                .find(|ch: char| {
+                    ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | '}' | ']' | '&')
+                })
+                .unwrap_or(value.len());
+            if len > 0 {
+                output.push_str("[REDACTED]");
+                offset += prefix_len + len;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap_or_default();
+        output.push(ch);
+        offset += ch.len_utf8();
+    }
+    output
+}

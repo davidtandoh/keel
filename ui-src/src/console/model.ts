@@ -1,5 +1,6 @@
 // Pure view models for the console. Each function turns API evidence into the
 // words and ratios a panel or mechanism draws. Nothing here touches the DOM.
+import { isWorker, type Worker } from "../model";
 import { GIB, MIB, gib, plural, short, words } from "../format";
 import { harnessName, roleNames } from "../vocab";
 import {
@@ -21,6 +22,21 @@ import { conduitIssues, type ConduitIssue } from "./conduit";
 // API payloads are read against the published contract; views sit behind an error boundary.
 export type Api = any;
 
+export interface ResourceState {
+  status: "idle" | "loading" | "ok" | "unconfigured" | "error";
+  httpStatus?: number | null;
+  error?: string;
+}
+
+export type TrackedResource =
+  | "slo"
+  | "retro"
+  | "method"
+  | "mates"
+  | "methodEvidence"
+  | "housekeep"
+  | "sessions";
+
 /** Everything the console has loaded. A missing source is null, never a guess. */
 export interface Evidence {
   shell: Api | null;
@@ -37,6 +53,7 @@ export interface Evidence {
   advise: Api | null;
   method: Api | null;
   methodEvidence: Api | null;
+  benchmarks?: Api | null;
   housekeep: Api | null;
   accounts: Api | null;
   mates: Api | null;
@@ -60,6 +77,10 @@ export interface Evidence {
   security?: Api | null;
   /** `/api/doctor` local readiness checks, when requested. */
   doctor?: Api | null;
+  /** Optional `/api/actions` catalog snapshot, when pre-loaded or mocked. */
+  actions?: Api | null;
+  /** Per-resource loading/error/unconfigured state for non-silent surfaces. */
+  resourceState?: Partial<Record<TrackedResource, ResourceState>>;
 }
 
 /** Explicit gaps trump an empty decision list, including on a scoped view. */
@@ -74,7 +95,100 @@ export function incompleteDecisionCoverage(report: Api) {
 }
 
 export const HARNESS_TOOLS = ["claude", "codex", "agy", "kiro-cli"];
-export const L0_BUDGET_LINES = 200;
+export const L0_BUDGET_LINES = 100;
+export const L0_BUDGET_BYTES = 12_288;
+
+export function declaredHostCount(shell: Api | null | undefined): number {
+  const meta = shell?.hosts_meta;
+  return meta && typeof meta === "object" ? Object.keys(meta).length : 0;
+}
+
+export function isMultiHostFleet(shell: Api | null | undefined): boolean {
+  return declaredHostCount(shell) > 1;
+}
+
+/** Absent, incomplete, stale, or truncated telemetry coverage is always partial. */
+export function isPartialTelemetryCoverage(
+  coverage: Api | null | undefined,
+): boolean {
+  if (!coverage || typeof coverage !== "object") return true;
+  if (coverage.is_partial !== false) return true;
+  if (
+    Array.isArray(coverage.hosts_missing) &&
+    coverage.hosts_missing.length > 0
+  )
+    return true;
+  if (Array.isArray(coverage.stale_hosts) && coverage.stale_hosts.length > 0)
+    return true;
+  if (
+    Array.isArray(coverage.incomplete_hosts) &&
+    coverage.incomplete_hosts.length > 0
+  )
+    return true;
+  if (
+    typeof coverage.hosts_sampled === "number" &&
+    typeof coverage.hosts_total === "number" &&
+    coverage.hosts_sampled < coverage.hosts_total
+  )
+    return true;
+  return false;
+}
+
+/** Resolve skill shelf/label status; partial/absent coverage never labels a skill "unused". */
+export function resolveSkillCoverageStatus(
+  skill: Api,
+  isPartial: boolean,
+): string {
+  const raw =
+    typeof skill.coverage_status === "string" && skill.coverage_status
+      ? skill.coverage_status
+      : null;
+  if (raw) {
+    if (isPartial && raw === "unused") return "not_seen_in_sample";
+    return raw;
+  }
+  if (skill.health_status === "dormant" && skill.invocations_total === 0) {
+    return isPartial ? "not_seen_in_sample" : "unused";
+  }
+  if (isPartial && skill.health_status === "unused") {
+    return "not_seen_in_sample";
+  }
+  return String(skill.health_status ?? "unobserved");
+}
+
+export function provenanceBadge(
+  provenance: unknown,
+  isDemo = false,
+): { label: string; tone: string } | null {
+  const raw =
+    typeof provenance === "string" && provenance.trim()
+      ? provenance.trim()
+      : null;
+  if (!raw) {
+    return isDemo ? { label: "Demo · Simulated", tone: "warn" } : null;
+  }
+  switch (raw) {
+    case "demo_simulated":
+    case "demo":
+      return { label: "Demo · Simulated", tone: "warn" };
+    case "demo_synthetic":
+      return { label: "Demo · Synthetic", tone: "warn" };
+    case "synthetic":
+      return {
+        label: isDemo ? "Demo · Synthetic" : "Synthetic fixture",
+        tone: "warn",
+      };
+    case "operator_supplied":
+      return {
+        label: isDemo ? "Demo · Operator fixture" : "operator supplied",
+        tone: isDemo ? "warn" : "good",
+      };
+    default:
+      return isDemo
+        ? { label: `Demo · Simulated (${words(raw)})`, tone: "warn" }
+        : { label: words(raw), tone: "" };
+  }
+}
 export const statusCommand = "keel status --config fleet.yaml";
 export const adapterCommand = "keel adapter check --config fleet.yaml";
 export const quotaStates: Record<string, Line> = {
@@ -107,7 +221,17 @@ export interface Gauge {
   tone: string;
   word: string;
   reference: string;
+  /** Advisory telemetry: shown as measured, never a reason to escalate. */
+  diagnostic?: boolean;
 }
+
+/**
+ * Whether a gauge is a reason to flag its machine. Every surface that turns
+ * gauge tones into "needs attention" asks here, so a diagnostic-only gauge
+ * stays visible without escalating a machine the governor admits.
+ */
+export const escalates = (gauge: { tone: string; diagnostic?: boolean }) =>
+  !gauge.diagnostic && (gauge.tone === "warn" || gauge.tone === "bad");
 
 export type DispatchStatus = "open" | "paused" | "unknown";
 
@@ -185,103 +309,28 @@ export function spawnWords(governor: Api | null | undefined): string {
   return allowed ? "Background spawns allowed" : "Background spawns held";
 }
 
-// Every bar fills towards its RED limit, and the tones use the governor
-// thresholds. A full bar always means the limit is reached.
-export function hardware(host: Api, meta: Api, governor?: Api | null): Gauge[] {
+// RAM and disk track admission thresholds; swap is advisory only.
+export function hardware(
+  host: Api,
+  meta: Api,
+  _governor?: Api | null,
+): Gauge[] {
   const {
     ram_used_bytes: ramUsed,
     ram_total_bytes: ramTotal,
     swap_used_bytes: swap,
     swap_total_bytes: swapTotal,
     free_disk_bytes: disk,
-    active_memory_pressure: activePressure,
-    swap_attribution: swapAttribution,
   } = host.data.metrics;
   const limits = meta.resources ?? {};
   const floor = limits.min_free_disk_gb * GIB;
   const diskRed =
     limits.red_free_disk_gb == null ? floor / 2 : limits.red_free_disk_gb * GIB;
   const ram = ramUsed == null || !ramTotal ? null : ramUsed / ramTotal;
-  const ramHealthy =
-    ram != null && ram * 100 < (limits.max_ram_used_percent ?? 100);
-  const diskHealthy = disk != null && disk >= floor;
-  const activePressureFlag =
-    activePressure === true || swapAttribution?.cause === "active_pressure";
-  const explicitNoPressure =
-    !activePressureFlag &&
-    activePressure === false &&
-    ramHealthy &&
-    diskHealthy;
-  const baseSwapRed =
-    meta.swap_red_bytes ??
-    (limits.red_swap_mb != null
-      ? limits.red_swap_mb * MIB
-      : limits.swap_red_gib != null
-        ? limits.swap_red_gib * GIB
-        : limits.swap_red_gb != null
-          ? limits.swap_red_gb * GIB
-          : meta.swap_red_gb != null
-            ? meta.swap_red_gb * GIB
-            : (limits.max_swap_mb ?? 1024) * 3 * MIB);
-  const configuredColdCeiling =
-    meta.cold_swap_ceiling_bytes ??
-    (limits.cold_swap_ceiling_mb != null
-      ? limits.cold_swap_ceiling_mb * MIB
-      : limits.cold_swap_ceiling_gib != null
-        ? limits.cold_swap_ceiling_gib * GIB
-        : limits.cold_swap_ceiling_gb != null
-          ? limits.cold_swap_ceiling_gb * GIB
-          : null);
-  const swapPartitionRatio =
-    swap != null && swapTotal && swap <= swapTotal ? swap / swapTotal : null;
-  let swapRatio = swap == null ? 0 : swap / baseSwapRed;
-  let swapIsRed =
+  const swapRatio = swap == null ? 0 : swap / (swapTotal || ramTotal || GIB);
+  const swapHigh =
     swap != null &&
-    swap > baseSwapRed &&
-    governor?.state !== "YELLOW" &&
-    governor?.state !== "GREEN";
-  let swapIsYellow = swap != null && swap > (limits.max_swap_mb ?? 1024) * MIB;
-  let swapLabels = ["Swap RED", "Swap high"];
-  let swapReference = `${Math.round(baseSwapRed / MIB)} MiB RED limit`;
-
-  if (swapPartitionRatio != null && swapPartitionRatio >= 0.85) {
-    swapRatio = swapPartitionRatio;
-    swapIsRed = swapPartitionRatio >= 0.95;
-    swapIsYellow = !swapIsRed;
-    swapLabels = ["Swap RED", "Swap high"];
-    swapReference = swapIsRed
-      ? "95% swap partition limit"
-      : "85% swap partition warn";
-  } else if (activePressureFlag) {
-    swapRatio =
-      swap == null
-        ? 0.6
-        : Math.max(0.5, clamp(swap / Math.max(baseSwapRed, 1)));
-    swapIsRed =
-      (swap != null && swap > baseSwapRed) || governor?.state === "RED";
-    swapIsYellow = !swapIsRed;
-    swapLabels = ["Pressure RED", "Pressure"];
-    swapReference = "Active OS memory pressure";
-  } else if (explicitNoPressure) {
-    if (configuredColdCeiling != null) {
-      swapRatio = swap == null ? 0 : swap / configuredColdCeiling;
-      swapIsRed =
-        swap != null &&
-        swap > configuredColdCeiling &&
-        governor?.state !== "YELLOW" &&
-        governor?.state !== "GREEN";
-      swapIsYellow = false;
-      swapReference = `${Math.round(configuredColdCeiling / MIB)} MiB cold-swap ceiling`;
-    } else {
-      swapRatio =
-        swap == null
-          ? 0
-          : Math.min(0.45, clamp(swap / Math.max(ramTotal ?? 16 * GIB, 1)));
-      swapIsRed = false;
-      swapIsYellow = false;
-      swapReference = "Cold swap telemetry (no active pressure)";
-    }
-  }
+    (swapTotal ? swapRatio >= 0.85 : swap > (limits.max_swap_mb ?? 1024) * MIB);
   const gauge = (
     key: string,
     name: string,
@@ -292,6 +341,7 @@ export function hardware(host: Api, meta: Api, governor?: Api | null): Gauge[] {
     yellow: boolean,
     labels: string[],
     reference: string,
+    diagnostic = false,
   ): Gauge => {
     const [tone, word] =
       measured == null
@@ -309,6 +359,7 @@ export function hardware(host: Api, meta: Api, governor?: Api | null): Gauge[] {
       tone,
       word,
       reference,
+      ...(diagnostic ? { diagnostic } : {}),
     };
   };
   return [
@@ -329,10 +380,11 @@ export function hardware(host: Api, meta: Api, governor?: Api | null): Gauge[] {
       gib(swap),
       swap ?? null,
       swapRatio,
-      swapIsRed,
-      swapIsYellow,
-      swapLabels,
-      swapReference,
+      false,
+      swapHigh,
+      ["Swap usage", "Swap high"],
+      "Diagnostic only; does not gate jobs",
+      true,
     ),
     gauge(
       "disk",
@@ -409,7 +461,7 @@ export function hostView(e: Evidence, host: Api, meta: Api): HostView {
   const gauges = host.data
     ? hardware(host, meta, local ? governor : undefined)
     : [];
-  const red0 = gauges.find(({ tone }) => tone === "bad");
+  const red0 = gauges.find((gauge) => escalates(gauge) && gauge.tone === "bad");
   const [health, tone]: Line =
     !host.data && !host.error
       ? [e.probing ? "Probing…" : "Unknown", "pending"]
@@ -420,8 +472,10 @@ export function hostView(e: Evidence, host: Api, meta: Api): HostView {
           : ["Online", "good"];
   const state = local ? governor?.state : null;
   const red = local && state ? state === "RED" : Boolean(red0);
-  const alerts = gauges
-    .filter((gauge) => ["warn", "bad"].includes(gauge.tone))
+  const alerts = gauges.filter(escalates).map((gauge) => gauge.word);
+  // Diagnostic gauges keep their wording on the plate without flagging.
+  const advisories = gauges
+    .filter((gauge) => gauge.diagnostic && ["warn", "bad"].includes(gauge.tone))
     .map((gauge) => gauge.word);
   if (state === "YELLOW" || (state === "RED" && !alerts.length))
     alerts.push(`Governor ${state}`);
@@ -476,7 +530,7 @@ export function hostView(e: Evidence, host: Api, meta: Api): HostView {
     [`${profile} · ${health}`, tone],
     [roles.join(" · "), ""],
     [live, ""],
-    [alerts.join(" · "), outline],
+    [[...alerts, ...advisories].join(" · "), outline],
   ];
   return {
     id: host.id,
@@ -497,6 +551,7 @@ export function hostView(e: Evidence, host: Api, meta: Api): HostView {
       live,
       ...roles,
       ...alerts,
+      ...advisories,
       ...issues.map(({ label }) => label),
     ].filter(Boolean),
     load: engine,
@@ -515,6 +570,7 @@ export function hostView(e: Evidence, host: Api, meta: Api): HostView {
               ratio: gauge.ratio,
               tone: gauge.tone,
               text: `${gauge.name} ${gauge.value}`,
+              ...(gauge.diagnostic ? { diagnostic: true } : {}),
             },
           ]),
         )
@@ -544,7 +600,7 @@ export function hostView(e: Evidence, host: Api, meta: Api): HostView {
     trace:
       tracing?.primary_host === host.id
         ? "primary"
-        : tracing?.export_from.includes(host.id)
+        : tracing?.export_from?.includes(host.id)
           ? "export"
           : "none",
     redactor: redactor != null,
@@ -565,7 +621,7 @@ export function hostView(e: Evidence, host: Api, meta: Api): HostView {
           : ["No redactor declared", "Traces leave this host unfiltered"],
       collector: tracing ? `Collector · :${redactor ?? tracing.port}` : "",
       store: tracing ? `Trace store · ${traceStore(tracing)}` : "",
-      control: "Omnigent · control plane",
+      control: controlPlaneLabel(e.shell.topology.control_plane),
       capabilities: capabilities.join(" · "),
     },
     summary: [
@@ -576,11 +632,17 @@ export function hostView(e: Evidence, host: Api, meta: Api): HostView {
       ...gaugeText,
       live,
       ...alerts,
+      ...advisories,
       ...issues.map(({ label }) => label),
     ]
       .filter(Boolean)
       .join(", "),
   };
+}
+
+/** The operator's name for the control plane, or the neutral default. */
+export function controlPlaneLabel(plane?: { label?: string | null }): string {
+  return plane?.label?.trim() || "Control plane";
 }
 
 export function mapLinks(e: Evidence, views: HostView[]): FloorLink[] {
@@ -590,17 +652,13 @@ export function mapLinks(e: Evidence, views: HostView[]): FloorLink[] {
   const known = new Map(views.map((view) => [view.id, view]));
   if (plane?.exposure === "tailscale-serve") {
     for (const { id } of views) {
-      if (id !== plane.omnigent_host) {
+      if (id !== plane.host) {
         links.push({
           from: id,
-          to: plane.omnigent_host,
+          to: plane.host,
           type: "control",
           label: "Tailscale Serve",
-          tip: [
-            "Control plane",
-            `${id} → ${plane.omnigent_host}`,
-            "Tailscale Serve",
-          ],
+          tip: ["Control plane", `${id} → ${plane.host}`, "Tailscale Serve"],
         });
       }
     }
@@ -635,7 +693,7 @@ export function mapLinks(e: Evidence, views: HostView[]): FloorLink[] {
     }
   }
   if (tracing) {
-    for (const id of tracing.export_from) {
+    for (const id of tracing.export_from ?? []) {
       if (id === tracing.primary_host) continue;
       const still = [id, tracing.primary_host].some(
         (end) => known.get(end)?.red || known.get(end)?.offline,
@@ -792,7 +850,7 @@ export function floorModel(e: Evidence): FloorModel | null {
       plate: [["Tailscale Serve", ""]],
       tip: [
         "Control manifold",
-        `Omnigent on ${topology.control_plane.omnigent_host}`,
+        `${controlPlaneLabel(topology.control_plane)} on ${topology.control_plane.host}`,
         "Tailscale Serve",
       ],
     });
@@ -1181,6 +1239,44 @@ export function grouped<T>(items: T[], key: (item: T) => string) {
   return [...groups.values()];
 }
 
+/** True when an emergency dispatch stop is active on the hub. */
+export function isEmergencyStopped(e: Evidence | undefined): boolean {
+  return Boolean(
+    e &&
+    (dispatchState(e.control).status === "paused" ||
+      e.governor?.stopped === true),
+  );
+}
+
+const LOOP_BRANCH_PREFIXES = ["keel/milestone/", "keel/build/"];
+
+/** True when a worker holds a loop lease or runs on a milestone loop branch. */
+export function isLoopLeasedWorker(worker: Worker, loops: Api[] = []): boolean {
+  if (worker.has_loop_lease || worker.harness === "keel-loop") return true;
+  if (!worker.branch) return false;
+  if (
+    LOOP_BRANCH_PREFIXES.some(
+      (prefix) =>
+        worker.branch!.startsWith(prefix) &&
+        worker.branch!.length > prefix.length,
+    )
+  )
+    return true;
+  return loops.some((loop) => loop?.branch === worker.branch);
+}
+
+/** True when a host is declared as remote (non-local) in shell metadata. */
+export function isRemoteWorker(e: Evidence | undefined, host: string): boolean {
+  const kind = e?.shell?.hosts_meta?.[host]?.connection_kind;
+  return typeof kind === "string" && kind !== "local";
+}
+
+function matchesFactoryName(value: unknown, name: string): boolean {
+  if (typeof value !== "string" || !value) return false;
+  const segments = value.split(/[/:]/).filter(Boolean);
+  return value === name || segments.includes(name);
+}
+
 /** True when an item belongs to the selected factory, or when no factory is selected. */
 export function inFactory(e: Evidence, factoryId: string, item: Api): boolean {
   if (!factoryId) return true;
@@ -1191,17 +1287,38 @@ export function inFactory(e: Evidence, factoryId: string, item: Api): boolean {
     );
     return loop?.factory === factoryId;
   }
-  if (!item.project) return false;
   const factory = e.factories.find((entry) => entry.id === factoryId);
-  return (
-    item.project === factory?.id ||
-    factory?.repos?.some(
-      (repo: Api) =>
-        repoPath(repo) === item.project ||
-        repoPath(repo).endsWith(`/${item.project}`),
-    ) ||
-    false
+  if (!factory) return false;
+  const repoPaths = (factory.repos ?? []).map((repo: Api) => repoPath(repo));
+  const names: string[] = [
+    factory.id,
+    ...repoPaths.map((p: string) => p.split("/").pop()),
+  ].filter(Boolean);
+  if (
+    typeof item.project === "string" &&
+    (item.project === factory.id ||
+      repoPaths.some(
+        (p: string) => p === item.project || p.endsWith(`/${item.project}`),
+      ))
+  ) {
+    return true;
+  }
+  return names.some(
+    (name) =>
+      matchesFactoryName(item.project, name) ||
+      matchesFactoryName(item.worktree, name) ||
+      matchesFactoryName(item.branch, name),
   );
+}
+
+/** Workers belonging to the selected factory, sharing `inFactory` across views. */
+export function scopedWorkersFrom(e: Evidence, factoryId: string): Worker[] {
+  const report: unknown[] = Array.isArray(e.workers?.workers)
+    ? e.workers.workers
+    : [];
+  return report
+    .filter(isWorker)
+    .filter((worker) => inFactory(e, factoryId, worker));
 }
 export const repoPath = (repo: Api): string =>
   typeof repo === "string" ? repo : String(repo?.path ?? "");
@@ -1209,17 +1326,16 @@ export const repoPath = (repo: Api): string =>
 export const projectKinds: Record<string, Line> = {
   context_hub: ["Context hub", ""],
   member_repo: ["Linked repo", ""],
-  unlinked: ["No context hub", "warn"],
+  unlinked: ["No context hub", ""],
 };
 export const scoreTone = (score: number) =>
   score >= 75 ? "good" : score >= 50 ? "warn" : "bad";
 /** The repo checks in plain words. Scores below 75 surface the first gap. */
 export const stageRows = (stage: Api): [string, boolean][] => [
-  ["Short instructions file", stage.under_100_lines],
-  ["Path-scoped rules", stage.has_path_rules],
-  ["One check script", stage.has_gate_script],
-  ["Structure tests", stage.has_conformance_tests],
-  ["Lockfile", stage.has_lockfile],
+  ["README or docs", stage.has_docs],
+  ["Tests", stage.has_tests],
+  ["CI workflow or build manifest", stage.has_build],
+  ["Git ignore file", stage.has_gitignore],
   [
     stage.broken_doc_links > 0
       ? plural(stage.broken_doc_links, "broken doc link")
@@ -1232,24 +1348,19 @@ export function projectHealth(project: Api): Line {
   const { stage_0: stage, hub_audit: hub, health_score: score } = project;
   const missing = hub?.missing_sections?.length ?? 0;
   const tone = scoreTone(score);
-  const reason =
-    project.kind === "unlinked"
-      ? "Needs context hub"
-      : missing
-        ? `Context hub is missing ${plural(missing, "section")}`
-        : stage.broken_doc_links > 0
-          ? plural(stage.broken_doc_links, "broken doc link")
-          : tone === "good"
-            ? ""
-            : stage.has_gate_script === false
-              ? "Needs a check script"
-              : stage.has_conformance_tests === false
-                ? "Needs structure tests"
-                : stage.has_lockfile === false
-                  ? "Needs a lockfile"
-                  : stage.under_100_lines === false
-                    ? "Instructions file is missing or too long"
-                    : "Needs project basics";
+  const reason = missing
+    ? `Context hub is missing ${plural(missing, "section")}`
+    : stage.broken_doc_links > 0
+      ? plural(stage.broken_doc_links, "broken doc link")
+      : tone === "good"
+        ? ""
+        : stage.has_tests === false
+          ? "Needs tests"
+          : stage.has_docs === false
+            ? "Needs a README or docs"
+            : stage.has_build === false
+              ? "Needs a CI workflow or build manifest"
+              : "Needs project basics";
   return reason
     ? [reason, tone === "bad" ? "bad" : "warn"]
     : ["Healthy", "good"];

@@ -13,13 +13,13 @@ and original design sessions are unavailable.
 
 In a standalone checkout or any harness, start with the Git remote, current
 branch and [local instructions](../AGENTS.md). Follow the repository's hub
-link for shared decisions when available. Personal Agent Kit (PAK) users can
-resume from shared Agent Vault notes. Verify them against the checkout.
+link for shared decisions when available. If your team keeps shared notes,
+you can resume from them. Verify them against the checkout.
 
-Keel needs no Firstmate registration. Use Firstmate only if the owner
-explicitly requests it for parallel execution. [Spec 02](specs/02-orchestration-and-stage-pipeline.md)
-describes dispatch, orchestration patterns and pipeline gates. Check an
-external coordinator separately before relying on its handoff.
+Keel needs no external coordinator. Use one only if the owner explicitly
+requests it for parallel execution. [Spec 02](specs/02-orchestration-and-stage-pipeline.md)
+describes dispatch, orchestration patterns and pipeline gates. Check the
+coordinator separately before relying on its handoff.
 
 ## Compare models and optional components
 
@@ -31,12 +31,12 @@ covers offline planning and scoring. No trial runs when a session starts.
 
 ## Check a knowledge-base proposal
 
-In the Personal Agent Kit (PAK) capture skill, run
+In your method kit's knowledge-capture skill, run
 `python3 scripts/kb_queue.py status --write`. Run `keel method --json`
-or refresh Studio and open **Method → Skills → PAK proposals**. Check the
+or refresh Studio and open **Method → Skills → Method proposals**. Check the
 timestamp before relying on the counts. A matching copy means the content
 agrees with the configured exchange. Approval applies to the local inbox.
-Use PAK for review or transfer. Keel only reads the [status snapshot](specs/12-kb-proposals.md).
+Use the method kit for review or transfer. Keel only reads the [status snapshot](specs/12-kb-proposals.md).
 
 ## Someone asks “Set up Keel on this machine”
 
@@ -44,7 +44,7 @@ Use [keel-setup](../skills/keel-setup/SKILL.md). A new machine can start
 without a fleet file, remote worker, supervisor or tracing service.
 
 1. Check `keel --version`. For a source checkout use the
-   [build instructions](../README.md#build-and-run).
+   [build instructions](../README.md#build-from-source).
 2. For discovery, preview `keel onboard init --rung 1 --workspace . --output fleet.yaml --dry-run --json`
    from the workspace you want to inspect. Check the local budget, detected
    tools and project list. A suggested factory still needs review.
@@ -69,7 +69,7 @@ unfamiliar developer with a live assistant.
 |---|---|---|
 | Set up a machine | [Setup skill](../skills/keel-setup/SKILL.md) and [onboarding](../src/onboard.rs) | Preview through the command line. The operator approves writes. |
 | Compare a handoff offline | [Fleet comparison](fleet-compare.md) | Read only two supplied files. No live check or write authority. |
-| Read, propose, or run guarded actions | [Model Context Protocol (MCP) tools](../src/mcp.rs) | Use `tools/list` (23 tools across Read, Propose, and Act bands). Read tools inspect fleet state; Propose tools store pending proposals with zero auto-apply; Act tools enforce Spec 39 tiers, dry-run defaults, readiness gates, and single-use grants. |
+| Read, propose, or run guarded actions | [Model Context Protocol (MCP) tools](../src/mcp.rs) | Use `tools/list` (25 tools across Read, Propose, and Act bands). Read tools inspect fleet state; Propose tools store pending proposals with zero auto-apply; Act tools enforce Spec 39 tiers, dry-run defaults, readiness gates, and single-use grants. |
 | Improve this installation | [Advisor skill](../skills/keel-advisor/SKILL.md) and [evidence builder](../src/advise.rs) | Keel ranks observations locally. The agent proposes changes for review. |
 | Speak to the operator | [Voice broker](../src/voice.rs) and [confirmation tests](../tests/v3_fleet_sync_front_door_voice.rs) | Optional. Speech cannot approve a consequential action. |
 

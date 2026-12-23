@@ -19,8 +19,15 @@ import {
   type Row,
   type Worker,
 } from "../model";
+import type { WorkerPaneControls } from "../components/WorkerPane";
 import type { FloorModel, FloorStage } from "../stage/stageEngine";
-import { floorModel, type Api, type Evidence } from "./model";
+import type { LaunchSummary } from "./inspectors";
+import {
+  floorModel,
+  type Api,
+  type Evidence,
+  type ResourceState,
+} from "./model";
 
 export type SetupHubTab = "tracing" | "schedules" | "method";
 
@@ -140,7 +147,7 @@ export function useViewDisclosure(e: Evidence) {
   }, [expanded]);
   return { preference, signals, expanded, toggle };
 }
-export type Pane = "skills" | "memory" | "mates";
+export type Pane = "skills" | "memory" | "mates" | "benchmarks";
 
 export interface DrawerState {
   eyebrow: string;
@@ -173,13 +180,24 @@ export interface Console {
   networkError?: string;
   revision: number;
   connected: boolean;
-  /** Start a guarded action. Nothing runs before an explicit confirm. */
-  plan: (actionId: string, params?: Row) => void;
+  /**
+   * Start a guarded action. Nothing runs before an explicit confirm. A worker
+   * launch passes the picker's choices so the plan names them in plain words.
+   */
+  plan: (actionId: string, params?: Row, launch?: LaunchSummary) => void;
   pin: (worker: Worker) => void;
   /** Stop watching a pinned worker; a controlled worker stays pinned. */
   unpin?: (worker: Worker) => void;
   /** Worker keys pinned to the dock, so rows can say "Watching". */
   watching?: Record<string, boolean>;
+  /** The pinned workers, in dock order. */
+  pinned?: Worker[];
+  /** The worker open in the Workers detail pane. */
+  detail?: Worker | null;
+  /** Open a worker in the Workers detail pane, or close it with null. */
+  select?: (worker: Worker | null) => void;
+  /** Control wiring shared by every worker pane, docked or in detail. */
+  paneControls?: WorkerPaneControls;
   takeover: (worker: Worker) => void;
   handback?: (worker: Worker) => void;
   controlled?: Record<string, boolean>;
@@ -193,8 +211,15 @@ export interface Console {
   } | null;
   dismissWorkerLease?: (key: string) => void;
   decisionsChecking?: boolean;
+  /**
+   * The decisions shown are the last successful response because the latest
+   * refresh failed. They stay visible, but no action may be taken on them.
+   */
+  decisionsStale?: boolean;
   openPalette: () => void;
   openSetupHub?: (tab?: SetupHubTab) => void;
+  /** Switch to Workers filtered to one machine (Floor → Workers). */
+  showWorkersOn?: (host: string) => void;
   /** Switch to Tracing and select one trace in its story list. */
   openTrace?: (traceId: string) => void;
   /** Selected trace in Tracing. Increment `seq` to repeat a jump. */
@@ -214,6 +239,9 @@ export interface Console {
 
 const ConsoleContext = createContext<Console | null>(null);
 export const ConsoleProvider = ConsoleContext.Provider;
+/** The console when mounted inside the provider; the pop-out dock has none. */
+export const useOptionalConsole = (): Console | null =>
+  useContext(ConsoleContext);
 export function useConsole(): Console {
   const value = useContext(ConsoleContext);
   if (!value) throw new Error("Console context is missing");
@@ -229,6 +257,44 @@ const got = (resource: Loaded, failing = true): Api | null =>
     ? null
     : resource.data;
 
+export function classifyResource(
+  active: boolean,
+  resource: Pick<Loaded, "loading" | "error" | "errorStatus" | "data">,
+  value: Api | null,
+  treat404AsUnconfigured = false,
+): ResourceState {
+  if (!active && !value && !resource.error) return { status: "idle" };
+  if (resource.loading && !value) return { status: "loading" };
+  if (resource.error) {
+    const httpStatus = resource.errorStatus ?? null;
+    if (
+      treat404AsUnconfigured &&
+      (httpStatus === 404 || resource.error.includes("404"))
+    ) {
+      return { status: "unconfigured", httpStatus: 404, error: resource.error };
+    }
+    return { status: "error", httpStatus, error: resource.error };
+  }
+  const dataStatus =
+    typeof resource.data?.status === "string" ? resource.data.status : null;
+  if (dataStatus === "unconfigured") return { status: "unconfigured" };
+  if (dataStatus === "unavailable") {
+    return {
+      status: "error",
+      error:
+        typeof resource.data?.error === "string"
+          ? resource.data.error
+          : "Unavailable",
+    };
+  }
+  if (!value) {
+    return resource.loading
+      ? { status: "loading" }
+      : { status: "unconfigured" };
+  }
+  return { status: "ok" };
+}
+
 /** Every read-only source the console can draw, by evidence key. */
 export const SOURCES = {
   shell: "/api/shell",
@@ -240,6 +306,7 @@ export const SOURCES = {
   advise: "/api/advise",
   method: "/api/method",
   methodEvidence: "/api/method-evidence",
+  benchmarks: "/api/benchmarks",
   housekeep: "/api/housekeep",
   accounts: "/api/accounts",
   mates: "/api/coordinators",
@@ -299,6 +366,7 @@ export const VIEW_SOURCES: Record<ViewId, readonly Source[]> = {
   method: [
     "method",
     "methodEvidence",
+    "benchmarks",
     "housekeep",
     "mates",
     "slo",
@@ -306,7 +374,8 @@ export const VIEW_SOURCES: Record<ViewId, readonly Source[]> = {
     "advise",
     "sessions",
   ],
-  projects: ["projects", "factories"],
+  // Worktrees & changes (P3-2) reads stale/broken worktrees and CI checks.
+  projects: ["projects", "factories", "inspect", "ci"],
   security: ["security"],
 };
 
@@ -372,6 +441,7 @@ export function useEvidence(
     advise = load("advise"),
     method = load("method"),
     methodEvidence = load("methodEvidence"),
+    benchmarks = load("benchmarks"),
     housekeep = load("housekeep"),
     accounts = load("accounts"),
     mates = load("mates"),
@@ -388,7 +458,16 @@ export function useEvidence(
     frontDoor = load("frontDoor"),
     jobs = load("jobs"),
     session = load("session"),
-    network = load("network", networkRevision, networkForce),
+    network = useResource(
+      active.has("network") ||
+        (demand.view === "overview" &&
+          Object.keys(shell.data.hosts_meta ?? shell.data.hosts ?? {}).length >=
+            2)
+        ? SOURCES.network
+        : null,
+      networkRevision,
+      networkForce,
+    ),
     retro = load("retro"),
     security = load("security");
   const entries: [Source, Loaded][] = [
@@ -400,6 +479,7 @@ export function useEvidence(
     ["advise", advise],
     ["method", method],
     ["methodEvidence", methodEvidence],
+    ["benchmarks", benchmarks],
     ["housekeep", housekeep],
     ["accounts", accounts],
     ["mates", mates],
@@ -492,7 +572,15 @@ export function useEvidence(
   );
   if (acceptWorkers) {
     settledWorkersRef.current = rawWorkers;
+  } else if (
+    (workers.error || rawWorkers?.status === "unavailable") &&
+    settledWorkersRef.current &&
+    !settledWorkersRef.current.stale
+  ) {
+    settledWorkersRef.current = { ...settledWorkersRef.current, stale: true };
   }
+  // A busy cache returns pending without changing the last observation.
+  const settledWorkers = settledWorkersRef.current;
   const rawDecisions =
     Array.isArray(decisions.data.items) &&
     decisions.data.status !== "pending" &&
@@ -503,10 +591,22 @@ export function useEvidence(
   if (acceptDecisions) {
     settledDecisionsRef.current = rawDecisions;
   }
+  // The retained response keeps counts steady, but it is unconfirmed until a
+  // refresh succeeds, so every consumer must treat it as display-only.
+  const decisionsStale =
+    !acceptDecisions && settledDecisionsRef.current !== null;
   const stamp = all.map((r) => (r.loading ? 0 : 1)).join("");
   const e = useMemo<Evidence>(() => {
     const fleet = got(status, false);
     const rows = (value: unknown): Api[] => (Array.isArray(value) ? value : []);
+    const methodVal = got(method);
+    const methodEvidenceVal = got(methodEvidence);
+    const benchmarksVal = got(benchmarks, false);
+    const housekeepVal = got(housekeep);
+    const matesVal = got(mates);
+    const sessionsVal = got(sessions);
+    const sloVal = got(slo, false);
+    const retroVal = got(retro, false);
     return {
       shell: got(shell, false),
       status: fleet?.status ?? null,
@@ -521,19 +621,20 @@ export function useEvidence(
       // Tracing and traces keep their status word: the panels explain it.
       tracing: tracing.error ? { status: "unavailable" } : got(tracing, false),
       advise: got(advise),
-      method: got(method),
-      methodEvidence: got(methodEvidence),
-      housekeep: got(housekeep),
+      method: methodVal,
+      methodEvidence: methodEvidenceVal,
+      benchmarks: benchmarksVal,
+      housekeep: housekeepVal,
       accounts: got(accounts),
-      mates: got(mates),
+      mates: matesVal,
       decisions: acceptDecisions ? rawDecisions : settledDecisionsRef.current,
       traces: traces.error ? { status: "unavailable" } : got(traces, false),
       projects: got(projects),
-      sessions: got(sessions),
-      workers: acceptWorkers ? rawWorkers : settledWorkersRef.current,
+      sessions: sessionsVal,
+      workers: settledWorkers,
       ci: got(ci, false),
       control: got(control, false),
-      slo: got(slo, false),
+      slo: sloVal,
       factories: rows(factories.data.factories),
       loops: rows(loops.data.milestones ?? loops.data.loops),
       frontDoor: got(frontDoor, false),
@@ -543,12 +644,41 @@ export function useEvidence(
       session: got(session, false),
       network: got(network, false),
       // Optional Retro ledger: a 404 or older backend leaves it null.
-      retro: got(retro, false),
+      retro: retroVal,
       // Optional Spec 35 posture: an older server's 404 leaves it null.
       security: got(security, false),
+      resourceState: {
+        slo: classifyResource(active.has("slo"), slo, sloVal),
+        retro: classifyResource(active.has("retro"), retro, retroVal, true),
+        method: classifyResource(active.has("method"), method, methodVal),
+        mates: classifyResource(active.has("mates"), mates, matesVal),
+        methodEvidence: classifyResource(
+          active.has("methodEvidence"),
+          methodEvidence,
+          methodEvidenceVal,
+        ),
+        housekeep: classifyResource(
+          active.has("housekeep"),
+          housekeep,
+          housekeepVal,
+        ),
+        sessions: classifyResource(
+          active.has("sessions"),
+          sessions,
+          sessionsVal,
+          true,
+        ),
+      },
     };
     // Resource objects change identity only when a load settles.
-  }, [stamp, overviewChecking, ...all.map((r) => r.data)]);
+  }, [
+    stamp,
+    overviewChecking,
+    settledWorkers,
+    ...all.map((r) => r.data),
+    ...all.map((r) => r.error),
+    ...all.map((r) => r.errorStatus),
+  ]);
   const floor = useMemo(() => {
     try {
       return floorModel(e);
@@ -563,12 +693,16 @@ export function useEvidence(
       ([key, resource]) =>
         active.has(key) &&
         Boolean(resource.error) &&
-        // Security is optional: an older server's 404 is not an outage.
-        !(key === "security" && resource.error.includes("404")),
+        // Optional endpoints: an older server's 404 is not an outage.
+        !(
+          (key === "security" || key === "retro") &&
+          (resource.errorStatus === 404 || resource.error.includes("404"))
+        ),
     ).length,
     sessionsMissing: active.has("sessions") && sessions.error.includes("404"),
     networkLoading: active.has("network") && network.loading,
     networkError: active.has("network") ? network.error : "",
     decisionsChecking,
+    decisionsStale,
   };
 }

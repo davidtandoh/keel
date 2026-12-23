@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 pub fn absolute(path: &Path) -> Result<PathBuf> {
     ensure!(!path.as_os_str().is_empty(), "path must not be empty");
@@ -104,14 +104,34 @@ pub fn bounded_entries(path: &Path, limit: usize) -> Result<Vec<fs::DirEntry>> {
     Ok(entries)
 }
 
-/// Sorted inventory or None on overflow. Never select from an unordered prefix.
-pub fn complete_entries(path: &Path, limit: usize) -> Result<Option<Vec<fs::DirEntry>>> {
+pub struct DirectoryScan {
+    pub entries: Vec<fs::DirEntry>,
+    pub complete: bool,
+    pub scanned: usize,
+    pub scan_limit: usize,
+}
+
+/// Bounded directory scan probing `limit + 1` entries to detect overflow.
+pub fn scan_entries(path: &Path, limit: usize) -> Result<DirectoryScan> {
     let mut entries = read_entries(path, limit.saturating_add(1))?;
-    if entries.len() > limit {
-        return Ok(None);
+    let complete = entries.len() <= limit;
+    if !complete {
+        entries.truncate(limit);
     }
     entries.sort_by_cached_key(fs::DirEntry::file_name);
-    Ok(Some(entries))
+    let scanned = entries.len();
+    Ok(DirectoryScan {
+        entries,
+        complete,
+        scanned,
+        scan_limit: limit,
+    })
+}
+
+/// Sorted inventory or None on overflow. Never select from an unordered prefix.
+pub fn complete_entries(path: &Path, limit: usize) -> Result<Option<Vec<fs::DirEntry>>> {
+    let scan = scan_entries(path, limit)?;
+    Ok(scan.complete.then_some(scan.entries))
 }
 
 pub fn check_directory(path: &Path) -> Result<()> {
@@ -221,4 +241,174 @@ pub fn write_with_backup(path: &Path, bytes: &[u8], limit: usize) -> Result<Opti
     atomic_write(&backup, &original, Some(metadata.permissions()))?;
     atomic_write(path, bytes, Some(metadata.permissions()))?;
     Ok(Some(backup))
+}
+
+/// Expected on-disk state of a managed file before replacing it under a lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpectedState<'a> {
+    /// The file must not exist yet (initial creation).
+    Absent,
+    /// The file must exist and its bytes must match this lowercase hex SHA-256 digest.
+    Sha256(&'a str),
+}
+
+/// Atomically replace `path` (backing up prior bytes) only if its on-disk
+/// presence/SHA-256 still matches `expected`. Callers must hold the parent
+/// directory lock.
+pub fn write_with_backup_if_matches(
+    path: &Path,
+    bytes: &[u8],
+    limit: usize,
+    expected: ExpectedState<'_>,
+    stale_error: &str,
+) -> Result<Option<PathBuf>> {
+    let Some(metadata) = regular_file(path)? else {
+        ensure!(expected == ExpectedState::Absent, "{stale_error}");
+        atomic_write(path, bytes, None)?;
+        return Ok(None);
+    };
+    let ExpectedState::Sha256(expected_digest) = expected else {
+        bail!("{stale_error}");
+    };
+    let original = read_prefix(path, limit + 1)?;
+    ensure!(
+        original.len() <= limit,
+        "backup source exceeds {limit} bytes"
+    );
+    ensure!(
+        keel::dispatch::sha256(&original) == expected_digest,
+        "{stale_error}"
+    );
+    if original == bytes {
+        return Ok(None);
+    }
+    let backup = backup_path(path)?;
+    atomic_write(&backup, &original, Some(metadata.permissions()))?;
+    atomic_write(path, bytes, Some(metadata.permissions()))?;
+    Ok(Some(backup))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "keel-managed-fs-{name}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn write_with_backup_if_matches_handles_absent_creation_and_conflict() {
+        let dir = temp_dir("absent");
+        let path = dir.join("fleet.yaml");
+        let backup = backup_path(&path).unwrap();
+
+        let created = write_with_backup_if_matches(
+            &path,
+            b"initial: true\n",
+            1024,
+            ExpectedState::Absent,
+            "already exists",
+        )
+        .unwrap();
+        assert!(created.is_none());
+        assert_eq!(fs::read(&path).unwrap(), b"initial: true\n");
+        assert!(!backup.exists());
+
+        let err = write_with_backup_if_matches(
+            &path,
+            b"overwrite: true\n",
+            1024,
+            ExpectedState::Absent,
+            "already exists",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("already exists"));
+        assert_eq!(fs::read(&path).unwrap(), b"initial: true\n");
+        assert!(!backup.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_with_backup_if_matches_verifies_digest_and_preserves_backup() {
+        let dir = temp_dir("digest");
+        let path = dir.join("fleet.yaml");
+        let backup = backup_path(&path).unwrap();
+        let original = b"version: 1\n";
+        let updated = b"version: 2\n";
+        let original_sha = keel::dispatch::sha256(original);
+        fs::write(&path, original).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o640)).unwrap();
+
+        // Matching digest with identical bytes is a no-op with no backup created.
+        let noop = write_with_backup_if_matches(
+            &path,
+            original,
+            1024,
+            ExpectedState::Sha256(&original_sha),
+            "stale",
+        )
+        .unwrap();
+        assert!(noop.is_none());
+        assert!(!backup.exists());
+
+        // Matching digest with updated bytes writes exact backup and preserves mode.
+        let written = write_with_backup_if_matches(
+            &path,
+            updated,
+            1024,
+            ExpectedState::Sha256(&original_sha),
+            "stale",
+        )
+        .unwrap();
+        assert_eq!(written.as_deref(), Some(backup.as_path()));
+        assert_eq!(fs::read(&path).unwrap(), updated);
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(
+            fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        // Mismatched digest fails closed without touching file or existing backup.
+        let err = write_with_backup_if_matches(
+            &path,
+            b"version: 3\n",
+            1024,
+            ExpectedState::Sha256(&original_sha),
+            "stale config",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("stale config"));
+        assert_eq!(fs::read(&path).unwrap(), updated);
+        assert_eq!(fs::read(&backup).unwrap(), original);
+
+        // Expected existing digest on deleted file fails closed without recreating file.
+        fs::remove_file(&path).unwrap();
+        let err = write_with_backup_if_matches(
+            &path,
+            b"version: 4\n",
+            1024,
+            ExpectedState::Sha256(&original_sha),
+            "stale missing",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("stale missing"));
+        assert!(!path.exists());
+        assert_eq!(fs::read(&backup).unwrap(), original);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -5,7 +5,6 @@ import math
 import os
 import re
 import selectors
-import shlex
 import signal
 import stat
 import subprocess
@@ -14,6 +13,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+# Keep these tables and HARNESS in step with harnesses.rs. A Rust test compares them.
 CODEX_DAEMON_SUBCOMMANDS = {
     "app-server",
     "exec-server",
@@ -46,7 +46,8 @@ CODEX_VALUE_FLAGS = {
 
 # workers.rs embeds these definitions ahead of this fragment.
 if TYPE_CHECKING:
-    from worker_activity_probe import activity_main, current_activity, find_activity
+    from session_adapters import SESSION_ENV_KEYS, SESSION_EXECUTABLES, classify_session, split_command
+    from worker_activity_probe import activity_main, current_activity, find_activity, keel_state_dirs
 
 
 SECRET_MARKER = re.compile(r"(?:^|[^a-z0-9])(?:" + "|".join(map(re.escape, sys.argv[1].split())) + ")")
@@ -151,10 +152,7 @@ def command_words(pid, linux):
     text = (raw or b"").decode("utf-8", "replace").strip()
     if not text:
         return []
-    try:
-        return shlex.split(text)
-    except ValueError:
-        return text.split()
+    return split_command(text)
 
 
 def harness_for(pid, name, linux):
@@ -328,15 +326,7 @@ def git_branch(path):
     return None
 
 
-ALLOWLISTED_ENV_KEYS = (
-    "REX_SESSION",
-    "REX_BLOCK",
-    "OMNIGENT_SESSION",
-    "HERDR_WORKSPACE",
-    "TMUX",
-    "KEEL_LOOP_ITERATION",
-    "KEEL_MILESTONE",
-)
+ALLOWLISTED_ENV_KEYS = SESSION_ENV_KEYS + ("KEEL_LOOP_ITERATION", "KEEL_MILESTONE")
 
 
 def read_allowlisted_env(pid, linux):
@@ -420,7 +410,7 @@ def ancestor_chain(pid, linux, tree, max_hops=6):
             if not node:
                 break
             ppid, comm = node
-            words = command_words(cur, False) if cur == pid or comm in ("login", "keel", "rex", "omnigent", "herdr", "tmux") else []
+            words = command_words(cur, False) if cur == pid or comm in SESSION_EXECUTABLES or comm in ("login", "keel") else []
             chain.append((cur, comm, words))
             if ppid <= 1 or ppid == cur:
                 break
@@ -432,70 +422,43 @@ def active_loop_state():
     home = Path.home()
     leased_pids = set()
     leased_dirs = set()
-    leases_file = home / ".keel/worker-leases/leases.json"
-    try:
-        if leases_file.exists() and stat.S_ISREG(leases_file.lstat().st_mode):
-            data = read_git_metadata(leases_file, 64 * 1024)
-            rows = json.loads(data.decode("utf-8", "replace")) if data else []
-            if isinstance(rows, list):
-                for row in rows[:64]:
-                    if isinstance(row, dict) and isinstance(row.get("owner_pid"), int):
-                        if row.get("state") not in ("released", "expired", "failed"):
-                            leased_pids.add(row["owner_pid"])
-    except (OSError, ValueError):
-        pass
-    milestones_dir = home / ".keel/milestones"
-    try:
-        if milestones_dir.is_dir() and not milestones_dir.is_symlink():
-            with os.scandir(milestones_dir) as entries:
-                for index, entry in enumerate(entries):
-                    if index >= 32 or time.monotonic() >= DEADLINE:
-                        break
-                    if not entry.is_dir(follow_symlinks=False):
-                        continue
-                    mdir = Path(entry.path)
-                    if not (mdir / "loop.lock").exists():
-                        continue
-                    state_path = mdir / "state.json"
-                    if state_path.exists() and stat.S_ISREG(state_path.lstat().st_mode):
-                        raw = read_git_metadata(state_path, 32 * 1024)
-                        state = json.loads(raw.decode("utf-8", "replace")) if raw else {}
-                        if isinstance(state, dict):
-                            for key in ("repo", "worktree"):
-                                val = state.get(key)
-                                if isinstance(val, str) and val.startswith("/"):
-                                    leased_dirs.add(val)
-    except (OSError, ValueError):
-        pass
+    for state_dir in keel_state_dirs(home):
+        leases_file = state_dir / "worker-leases/leases.json"
+        try:
+            if leases_file.exists() and stat.S_ISREG(leases_file.lstat().st_mode):
+                data = read_git_metadata(leases_file, 64 * 1024)
+                rows = json.loads(data.decode("utf-8", "replace")) if data else []
+                if isinstance(rows, list):
+                    for row in rows[:64]:
+                        if isinstance(row, dict) and isinstance(row.get("owner_pid"), int):
+                            if row.get("state") not in ("released", "expired", "failed"):
+                                leased_pids.add(row["owner_pid"])
+        except (OSError, ValueError):
+            pass
+        milestones_dir = state_dir / "milestones"
+        try:
+            if milestones_dir.is_dir() and not milestones_dir.is_symlink():
+                with os.scandir(milestones_dir) as entries:
+                    for index, entry in enumerate(entries):
+                        if index >= 32 or time.monotonic() >= DEADLINE:
+                            break
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                        mdir = Path(entry.path)
+                        if not (mdir / "loop.lock").exists():
+                            continue
+                        state_path = mdir / "state.json"
+                        if state_path.exists() and stat.S_ISREG(state_path.lstat().st_mode):
+                            raw = read_git_metadata(state_path, 32 * 1024)
+                            state = json.loads(raw.decode("utf-8", "replace")) if raw else {}
+                            if isinstance(state, dict):
+                                for key in ("repo", "worktree"):
+                                    val = state.get(key)
+                                    if isinstance(val, str) and val.startswith("/"):
+                                        leased_dirs.add(val)
+        except (OSError, ValueError):
+            pass
     return leased_pids, leased_dirs
-
-
-def classify_glass(env, chain):
-    if "OMNIGENT_SESSION" in env:
-        return "omnigent", safe_glass_id(env["OMNIGENT_SESSION"])
-    if any(
-        comm == "omnigent" or any(Path(w).name == "omnigent" or "omnigent" in w for w in words[:4])
-        for _, comm, words in chain
-    ):
-        return "omnigent", None
-    if "REX_SESSION" in env or "REX_BLOCK" in env:
-        session = safe_glass_id(env.get("REX_SESSION", "")) or safe_glass_id(env.get("REX_BLOCK", ""))
-        return "rex", session
-    if any(
-        comm == "rex" or any("rex-login" in w or Path(w).name == "rex" for w in words[:6])
-        for _, comm, words in chain
-    ):
-        return "rex", None
-    if "HERDR_WORKSPACE" in env:
-        return "herdr", safe_glass_id(env["HERDR_WORKSPACE"])
-    if any(
-        comm == "herdr" or any(Path(w).name == "herdr" for w in words[:4])
-        for _, comm, words in chain
-    ):
-        return "herdr", None
-    if "TMUX" in env or any(comm == "tmux" for _, comm, _ in chain):
-        return "tmux", None
-    return "cli", None
 
 
 def lifecycle_evidence(worker, events):
@@ -566,7 +529,7 @@ def roster():
         if time.monotonic() < DEADLINE:
             env = read_allowlisted_env(pid, linux)
             chain = ancestor_chain(pid, linux, tree)
-            glass_kind, glass_session = classify_glass(env, chain)
+            glass_kind, glass_session = classify_session(env, chain, safe_glass_id)
             worker["glass_kind"] = glass_kind
             if glass_session:
                 worker["glass_session"] = glass_session

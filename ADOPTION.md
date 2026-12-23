@@ -158,7 +158,7 @@ session_backend:
 ```
 
 2. Run `keel adapter check --config fleet.yaml --json`. Find the `glass` entry and check for `choice: t3code` and `status: ready`. If the status is `unavailable`, verify that `t3 --version` succeeds on your path. For Herdr or Omnigent, change just `glass.adapter` and check `herdr --version` or `omnigent --version`.
-3. Once the check reports `ready`, restart Studio with `keel ui --config fleet.yaml`. To return to the shell, choose `terminal`. Remove `topology.control_plane` only if you also want to disconnect the Omnigent control plane.
+3. Once the check reports `ready`, restart Studio with `keel ui --config fleet.yaml`. To return to the shell, choose `terminal`. Remove `topology.control_plane` only if you also want to disconnect the control plane.
 
 ### Choose a session backend
 
@@ -249,7 +249,7 @@ Omit `--config ...` if you want local-only diagnostics without SSH fleet probes.
 
 | Symptom | Likely Cause | Fix |
 | --- | --- | --- |
-| Optional feature shows setup hint instead of green | `tracing`, `front_door`, or `quota-axi` is unconfigured or not on `PATH` | Expected Day-0 degradation. Configure the slot in `fleet.yaml` or ignore if unused; Keel distinguishes unconfigured from failed services. |
+| Optional feature shows setup hint instead of green | `tracing`, `front_door`, or the `KEEL_QUOTA_CMD` quota adapter is unconfigured or not on `PATH` | Expected Day-0 degradation. Configure the slot in `fleet.yaml` or ignore if unused; Keel distinguishes unconfigured from failed services. |
 | Action confirm returns `403` or CSRF error | Missing `X-Keel-Token`, mismatched loopback `Origin`, or expired 5-minute plan | Reload `/` on `http://127.0.0.1:7420`, or re-plan (`POST /api/actions/plan`) and confirm within 5 minutes. |
 | Action POST blocked over Tailscale Serve | Tailnet mutations are disabled by default | Start `keel ui --allow-tailnet-actions` with `KEEL_TAILNET_TOKEN` (>=24 chars) and send `Authorization: Bearer`. Keep `--read-only` for untrusted viewers. |
 | Governor stays `RED` unexpectedly | Missing RAM/disk metric (`null`), active memory pressure, or swap/disk below threshold | Run `keel governor status --json` to inspect `reasons`, then preview cleanup with `keel housekeep --dry-run --json` if disk space is low. |

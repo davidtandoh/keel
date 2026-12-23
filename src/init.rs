@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{self, BufRead, ErrorKind, IsTerminal, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -85,8 +85,49 @@ pub fn planned_resources(resources: &Resources) -> Value {
     })
 }
 
-fn manifest(profile: Profile, resources: &Value) -> Result<String> {
+pub fn prompt_enable_local_notifications(
+    is_tty: bool,
+    input: &mut impl BufRead,
+    prompt_out: &mut impl Write,
+) -> Result<bool> {
+    if !is_tty {
+        return Ok(false);
+    }
+    write!(
+        prompt_out,
+        "Enable local OS desktop notifications for this machine? [y/N]: "
+    )?;
+    prompt_out.flush()?;
+    let mut line = String::new();
+    let _ = input.read_line(&mut line)?;
+    let answer = line.trim().to_ascii_lowercase();
+    Ok(matches!(answer.as_str(), "y" | "yes"))
+}
+
+pub fn manifest_with_notifications(
+    profile: Profile,
+    resources: &Value,
+    enable_local_os: bool,
+) -> Result<String> {
     let (rung, host_profile) = profile.fleet_shape();
+    let notifications = if enable_local_os {
+        json!({
+            "enabled": true,
+            "worker_needs_input_grace_secs": schema::DEFAULT_WORKER_NEEDS_INPUT_GRACE_SECS,
+            "channels": [
+                {
+                    "id": "desktop",
+                    "kind": "os_desktop",
+                    "enabled": true,
+                    "min_severity": "warn",
+                }
+            ]
+        })
+    } else {
+        json!({
+            "enabled": false,
+        })
+    };
     let yaml = serde_yaml_ng::to_string(&json!({
         "schema_version": "2",
         "rung": rung,
@@ -98,9 +139,14 @@ fn manifest(profile: Profile, resources: &Value) -> Result<String> {
                 "resources": resources,
             },
         },
+        "notifications": notifications,
     }))?;
     schema::parse(&yaml)?;
     Ok(yaml)
+}
+
+fn manifest(profile: Profile, resources: &Value) -> Result<String> {
+    manifest_with_notifications(profile, resources, false)
 }
 
 fn write_new(path: &Path, yaml: &str) -> Result<()> {
@@ -205,7 +251,17 @@ pub fn run(mut options: Options, out: &mut impl Write) -> Result<ExitCode> {
     let system = probe_local(options.json)?;
     let limits = budgets(&system);
     let resources = planned_resources(&limits);
-    let yaml = manifest(options.profile, &resources)?;
+    let enable_local_os = if options.write && !options.json {
+        let is_tty =
+            io::stdin().is_terminal() || std::env::var_os("KEEL_INIT_FORCE_PROMPT").is_some();
+        let stdin = io::stdin();
+        let mut locked = stdin.lock();
+        let mut stderr = io::stderr().lock();
+        prompt_enable_local_notifications(is_tty, &mut locked, &mut stderr).unwrap_or(false)
+    } else {
+        false
+    };
+    let yaml = manifest_with_notifications(options.profile, &resources, enable_local_os)?;
     if options.write {
         options.output = Some(new_user_config()?);
         options.apply = true;

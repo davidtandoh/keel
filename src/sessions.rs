@@ -215,7 +215,12 @@ fn walk(
 }
 
 fn candidates(home: &Path, selected: Option<&str>) -> Result<Vec<Candidate>> {
+    Ok(candidates_coverage(home, selected)?.0)
+}
+
+fn candidates_coverage(home: &Path, selected: Option<&str>) -> Result<(Vec<Candidate>, bool)> {
     let mut all = Vec::new();
+    let mut truncated = false;
     for harness in harnesses(selected)? {
         let (root, depth, transcript) = match harness {
             "claude" => (home.join(".claude/projects"), 5, false),
@@ -225,6 +230,7 @@ fn candidates(home: &Path, selected: Option<&str>) -> Result<Vec<Candidate>> {
         let mut found = Vec::new();
         let mut entries_left = DIRECTORY_ENTRIES;
         walk(&root, depth, &mut entries_left, &mut found, transcript);
+        truncated |= entries_left == 0 || found.len() >= FILES_PER_HARNESS;
         found.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         all.extend(
             found
@@ -242,7 +248,7 @@ fn candidates(home: &Path, selected: Option<&str>) -> Result<Vec<Candidate>> {
             .cmp(&a.modified)
             .then_with(|| a.path.cmp(&b.path))
     });
-    Ok(all)
+    Ok((all, truncated))
 }
 
 #[derive(Clone, Serialize)]
@@ -453,69 +459,85 @@ pub(crate) fn trace_sessions(
     max_steps: usize,
     normalize_tool: fn(&str) -> Option<&str>,
 ) -> Result<impl Iterator<Item = TraceSession>> {
-    Ok(candidates(home, None)?
-        .into_iter()
-        .take(limit)
-        .filter_map(move |candidate| {
-            let id = candidate_id(&candidate)?;
-            let bytes = session_prefix(&candidate, MAX_READ_BYTES)?;
-            let mut steps = Vec::new();
-            for line in bytes.split(|byte| *byte == b'\n') {
-                if steps.len() == max_steps {
-                    break;
-                }
-                let Ok(event) = serde_json::from_slice::<Value>(line) else {
-                    continue;
-                };
-                let timestamp = event["timestamp"]
-                    .as_str()
-                    .or_else(|| event["created_at"].as_str())
-                    .filter(|stamp| stamp.len() <= 40 && utc::timestamp(stamp).is_some())
-                    .map(str::to_owned);
-                let payload = &event["payload"];
-                let calls = event["message"]["content"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|item| item["type"] == "tool_use")
-                    .chain(event["tool_calls"].as_array().into_iter().flatten())
-                    .chain((payload["type"] == "function_call").then_some(payload))
-                    .chain((event["role"] == "tool" || event["type"] == "tool").then_some(&event));
-                let before = steps.len();
-                for call in calls.take(max_steps - before) {
-                    let tool = call["name"]
-                        .as_str()
-                        .or_else(|| call["tool_name"].as_str())
-                        .or_else(|| call["function"]["name"].as_str())
-                        .and_then(normalize_tool)
-                        .map(str::to_owned);
-                    steps.push(TraceStep {
-                        kind: "tool",
-                        tool,
-                        timestamp: timestamp.clone(),
-                    });
-                }
-                if steps.len() == before
-                    && let Some((role, _, timestamp)) = extract(&event, candidate.harness)
-                {
-                    let kind = match role.as_str() {
-                        "user" | "system" => "prompt",
-                        "assistant" => "answer",
-                        _ => continue,
+    Ok(trace_sessions_coverage(home, limit, max_steps, normalize_tool)?.0)
+}
+
+pub(crate) fn trace_sessions_coverage(
+    home: &Path,
+    limit: usize,
+    max_steps: usize,
+    normalize_tool: fn(&str) -> Option<&str>,
+) -> Result<(impl Iterator<Item = TraceSession>, bool)> {
+    let (candidates, capped) = candidates_coverage(home, None)?;
+    let truncated = capped || candidates.len() > limit;
+    Ok((
+        candidates
+            .into_iter()
+            .take(limit)
+            .filter_map(move |candidate| {
+                let id = candidate_id(&candidate)?;
+                let bytes = session_prefix(&candidate, MAX_READ_BYTES)?;
+                let mut steps = Vec::new();
+                for line in bytes.split(|byte| *byte == b'\n') {
+                    if steps.len() == max_steps {
+                        break;
+                    }
+                    let Ok(event) = serde_json::from_slice::<Value>(line) else {
+                        continue;
                     };
-                    steps.push(TraceStep {
-                        kind,
-                        tool: None,
-                        timestamp,
-                    });
+                    let timestamp = event["timestamp"]
+                        .as_str()
+                        .or_else(|| event["created_at"].as_str())
+                        .filter(|stamp| stamp.len() <= 40 && utc::timestamp(stamp).is_some())
+                        .map(str::to_owned);
+                    let payload = &event["payload"];
+                    let calls = event["message"]["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|item| item["type"] == "tool_use")
+                        .chain(event["tool_calls"].as_array().into_iter().flatten())
+                        .chain((payload["type"] == "function_call").then_some(payload))
+                        .chain(
+                            (event["role"] == "tool" || event["type"] == "tool").then_some(&event),
+                        );
+                    let before = steps.len();
+                    for call in calls.take(max_steps - before) {
+                        let tool = call["name"]
+                            .as_str()
+                            .or_else(|| call["tool_name"].as_str())
+                            .or_else(|| call["function"]["name"].as_str())
+                            .and_then(normalize_tool)
+                            .map(str::to_owned);
+                        steps.push(TraceStep {
+                            kind: "tool",
+                            tool,
+                            timestamp: timestamp.clone(),
+                        });
+                    }
+                    if steps.len() == before
+                        && let Some((role, _, timestamp)) = extract(&event, candidate.harness)
+                    {
+                        let kind = match role.as_str() {
+                            "user" | "system" => "prompt",
+                            "assistant" => "answer",
+                            _ => continue,
+                        };
+                        steps.push(TraceStep {
+                            kind,
+                            tool: None,
+                            timestamp,
+                        });
+                    }
                 }
-            }
-            (!steps.is_empty()).then_some(TraceSession {
-                id,
-                harness: candidate.harness,
-                steps,
-            })
-        }))
+                (!steps.is_empty()).then_some(TraceSession {
+                    id,
+                    harness: candidate.harness,
+                    steps,
+                })
+            }),
+        truncated,
+    ))
 }
 
 fn load(candidate: &Candidate) -> Option<Session> {
@@ -701,61 +723,7 @@ fn search_snippet(text: &str, query_terms: &BTreeSet<String>) -> String {
 }
 
 fn redact(text: &str) -> String {
-    let mut output = String::new();
-    let mut offset = 0;
-    while offset < text.len() {
-        let rest = &text[offset..];
-        if rest.starts_with("-----BEGIN ") && rest.contains("PRIVATE KEY-----") {
-            if let Some(end) = rest.find("-----END ")
-                && let Some(close) = rest[end + "-----END ".len()..].find("-----")
-            {
-                offset += end + "-----END ".len() + close + 5;
-                output.push_str("[REDACTED]");
-                continue;
-            }
-            output.push_str("[REDACTED]");
-            break;
-        }
-        let prefix = [
-            "sk-",
-            concat!("gh", "p_"),
-            "gho_",
-            "ghu_",
-            "ghs_",
-            "ghr_",
-            "github_pat_",
-            "tskey-",
-            concat!("AK", "IA"),
-            "AIza",
-            "xoxb-",
-            "Bearer ",
-            "api-key=",
-            "password=",
-            "token=",
-        ]
-        .into_iter()
-        .find(|prefix| rest.starts_with(prefix));
-        if let Some(prefix) = prefix {
-            let value = &rest[prefix.len()..];
-            let len = value
-                .find(|ch: char| {
-                    ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | '}' | ']' | '&')
-                })
-                .unwrap_or(value.len());
-            if len > 0 {
-                output.push_str("[REDACTED]");
-                offset += prefix.len() + len;
-                continue;
-            }
-        }
-        if let Some(ch) = rest.chars().next() {
-            output.push(ch);
-            offset += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    output
+    keel::local_file::redact(text)
 }
 
 #[derive(Serialize)]
@@ -890,9 +858,10 @@ pub fn search(home: &Path, query: &str, harness: Option<&str>, limit: usize) -> 
             continue;
         };
         for turn in session.turns {
+            let safe_text = keel::local_file::redact(&turn.text);
             let mut counts = BTreeMap::<String, usize>::new();
             let mut length = 0;
-            for term in terms(&turn.text) {
+            for term in terms(&safe_text) {
                 length += 1;
                 if query_terms.contains(&term) {
                     *counts.entry(term).or_default() += 1;

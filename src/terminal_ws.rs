@@ -519,7 +519,8 @@ pub fn serve<S: Read + Write>(
     })
 }
 
-fn host_connection(host: &str, fleet: Option<&Fleet>) -> Option<Connection> {
+/// Resolve how Keel reaches `host`: the fleet entry, or this machine without a fleet.
+pub fn host_connection(host: &str, fleet: Option<&Fleet>) -> Option<Connection> {
     if let Some(fleet) = fleet {
         return fleet.hosts.get(host).map(|entry| match &entry.connection {
             Connection::Local {} => Connection::Local {},
@@ -531,7 +532,11 @@ fn host_connection(host: &str, fleet: Option<&Fleet>) -> Option<Connection> {
     (host == "local" || host == "laptop").then_some(Connection::Local {})
 }
 
-fn backend_preference(host: &str, fleet: Option<&Fleet>) -> (SessionBackendKind, Option<String>) {
+/// The configured session backend for `host` (host entry, then fleet default) and its REx URL.
+pub fn backend_preference(
+    host: &str,
+    fleet: Option<&Fleet>,
+) -> (SessionBackendKind, Option<String>) {
     let Some(fleet) = fleet else {
         return (SessionBackendKind::Auto, None);
     };
@@ -910,7 +915,8 @@ fn spawn_remote_or_local(
     }
 }
 
-fn shell_escape(value: &str) -> String {
+/// Quote one argument for a POSIX shell; the value is never interpreted.
+pub fn shell_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('\'');
     for ch in value.chars() {
@@ -976,28 +982,23 @@ pub struct RexTarget {
     pub server_url: Option<String>,
 }
 
-const RESOLVE_REX_TARGET_PY: &str = r#"
-import json, os, re, selectors, subprocess, sys, time
+const RESOLVE_REX_TARGET_PY: &str = concat!(
+    include_str!("session_adapters.py"),
+    r#"
+import json, os, selectors, subprocess, sys, time
 
 pid = int(sys.argv[1])
 result = {"has_rex_origin": False, "block_id": None, "session_id": None, "server_url": None}
 safe_id = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_:-]{0,127}$")
 safe_url = re.compile(r"^(?:https?|wss?)://[A-Za-z0-9.\[\]:-]{1,128}$")
 MAX_PS_BYTES = 32768
-is_omnigent = False
+env = {}
+chain = []
+WANTED = SESSION_ENV_KEYS + ("REX_SERVER",)
 
-def record_kv(key, val):
-    global is_omnigent
-    if key == "OMNIGENT_SESSION" and val:
-        is_omnigent = True
-    elif key == "REX_BLOCK" and safe_id.match(val):
-        result["has_rex_origin"] = True
-        result["block_id"] = val
-    elif key == "REX_SESSION" and safe_id.match(val):
-        result["has_rex_origin"] = True
-        result["session_id"] = val
-    elif key == "REX_SERVER" and safe_url.match(val):
-        result["server_url"] = val
+def checked(pattern, key):
+    value = env.get(key, "")
+    return value if pattern.match(value) else None
 
 def read_ps_bounded(args, timeout_s):
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -1045,8 +1046,8 @@ if sys.platform.startswith("linux"):
             if b"=" in item:
                 k, v = item.split(b"=", 1)
                 ks = k.decode("ascii", "ignore")
-                if ks in ("OMNIGENT_SESSION", "REX_BLOCK", "REX_SESSION", "REX_SERVER"):
-                    record_kv(ks, v.decode("utf-8", "ignore"))
+                if ks in WANTED and v:
+                    env[ks] = v.decode("utf-8", "ignore")
     except OSError:
         pass
     cur = pid
@@ -1057,16 +1058,12 @@ if sys.platform.startswith("linux"):
             rparen = stat_txt.rfind(")")
             if rparen < 0:
                 break
+            comm = stat_txt[stat_txt.find("(") + 1:rparen]
             after = stat_txt[rparen + 2:].split()
             ppid = int(after[1]) if len(after) > 1 else 0
             with open(f"/proc/{cur}/cmdline", "rb") as fh:
-                cmd = fh.read(1024).replace(b"\0", b" ").decode("utf-8", "ignore")
-            if re.search(r"(?:^|/|\s)omnigent(?:\s|$)", cmd):
-                is_omnigent = True
-                break
-            if "rex-login" in cmd or re.search(r"(?:^|/|\s)rex(?:\s|$)", cmd):
-                result["has_rex_origin"] = True
-                break
+                words = [w.decode("utf-8", "ignore") for w in fh.read(1024).split(b"\0") if w]
+            chain.append((cur, comm, words))
             if ppid <= 1 or ppid == cur:
                 break
             cur = ppid
@@ -1074,8 +1071,8 @@ if sys.platform.startswith("linux"):
             break
 else:
     raw_env = read_ps_bounded(["ps", "eww", "-p", str(pid), "-o", "command="], 0.4)
-    for m in re.finditer(r"\b(OMNIGENT_SESSION|REX_BLOCK|REX_SESSION|REX_SERVER)=([^\s]+)", raw_env):
-        record_kv(m.group(1), m.group(2))
+    for m in re.finditer(r"\b(" + "|".join(WANTED) + r")=([^\s]+)", raw_env):
+        env[m.group(1)] = m.group(2)
     cur = pid
     for _ in range(6):
         out = read_ps_bounded(["ps", "-p", str(cur), "-o", "ppid=,ucomm=,command="], 0.3).strip()
@@ -1086,25 +1083,21 @@ else:
             ppid = int(parts[0])
         except ValueError:
             break
-        ucomm = parts[1]
-        cmd = parts[2] if len(parts) > 2 else ""
-        if ucomm == "omnigent" or re.search(r"(?:^|/|\s)omnigent(?:\s|$)", cmd):
-            is_omnigent = True
-            break
-        if ucomm == "rex" or "rex-login" in cmd:
-            result["has_rex_origin"] = True
-            break
+        chain.append((cur, parts[1], split_command(parts[2]) if len(parts) > 2 else []))
         if ppid <= 1 or ppid == cur:
             break
         cur = ppid
 
-if is_omnigent:
-    result["has_rex_origin"] = False
-    result["block_id"] = None
-    result["session_id"] = None
+kind, _ = classify_session(env, chain, lambda value: value if safe_id.match(value) else None)
+result["server_url"] = checked(safe_url, "REX_SERVER")
+if kind == "rex":
+    result["has_rex_origin"] = True
+    result["block_id"] = checked(safe_id, "REX_BLOCK")
+    result["session_id"] = checked(safe_id, "REX_SESSION")
 
 print(json.dumps(result))
-"#;
+"#
+);
 
 fn valid_rex_target_id(id: &str) -> bool {
     (1..=128).contains(&id.len())
@@ -1494,6 +1487,38 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     use std::net::TcpListener;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rex_target_uses_the_shared_session_descriptors() {
+        let target = |env: &[(&str, &str)]| {
+            let mut child = Command::new("cat")
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .envs(env.iter().copied())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let found = resolve_rex_target(&Connection::Local {}, child.id());
+            drop(child.stdin.take());
+            child.wait().unwrap();
+            found
+        };
+        let rex = target(&[
+            ("REX_BLOCK", "block:1"),
+            ("REX_SESSION", "session:2"),
+            ("REX_SERVER", "http://127.0.0.1:9000"),
+        ]);
+        assert!(rex.has_rex_origin);
+        assert_eq!(rex.block_id.as_deref(), Some("block:1"));
+        assert_eq!(rex.session_id.as_deref(), Some("session:2"));
+        assert_eq!(rex.server_url.as_deref(), Some("http://127.0.0.1:9000"));
+        // An adapter with higher precedence owns the worker.
+        let nested = target(&[("OMNIGENT_SESSION", "om-1"), ("REX_BLOCK", "block:1")]);
+        assert!(!nested.has_rex_origin);
+        assert_eq!(nested.block_id, None);
+    }
 
     #[test]
     fn websocket_accept_matches_rfc6455_example() {

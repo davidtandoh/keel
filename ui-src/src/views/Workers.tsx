@@ -1,212 +1,60 @@
-// Workspace 6: orchestration pipeline and the live workers table. The split
-// worker dock is mounted by the app shell, so pinned panes persist across views.
-import { useMemo, useState } from "react";
-import { plural, shellWord, words } from "../format";
+// Workspace 6: live workers table. Selecting
+// a row opens the worker in the detail pane beside the list (full width
+// below 1100 px). The app shell mounts the pinned-workers dock elsewhere.
+import * as Dialog from "@radix-ui/react-dialog";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { plural, runTone, stamp, words } from "../format";
 import { harnessName } from "../vocab";
 import {
-  LIFECYCLE_LABELS,
-  LIFECYCLE_STATES,
   glassHandoff,
   isWorker,
+  persist,
   serverMode,
+  stored,
   workerKey,
-  workerLifecycle,
   workerState,
-  type LifecycleState,
+  workerStatus,
+  workerSummary,
   type Worker,
 } from "../model";
-import { loopStage } from "../visual-model";
-import { inFactory, repoPath, type Api } from "../console/model";
+import {
+  isEmergencyStopped,
+  isLoopLeasedWorker,
+  scopedWorkersFrom,
+  type Api,
+} from "../console/model";
 import { useConsole, type Console } from "../console/store";
 import { ChipGroup } from "../components/ChipGroup";
-import {
-  Banner,
-  Command,
-  CommandDisclosure,
-  InfoTip,
-  Pill,
-  Tags,
-  Values,
-} from "../components/kit";
+import { Command, Pill, StateGlyph } from "../components/kit";
 import { BrandMark } from "../components/BrandMark";
+import { WorkerShortcuts } from "./WorkerShortcuts";
+import { isTyping } from "../keyboard";
+import { WorkerDetail, narrow } from "./WorkerDetail";
 import { DomainIcon } from "../components/icons";
-import { ActivityTimeline } from "../components/ActivityTimeline";
-import { StartWorker } from "../components/StartWorker";
-import { CliAttach } from "../components/WorkerDock";
+import { StagePipeline } from "../components/StagePipeline";
+import { openJob } from "../console/inspectors";
+import { StartWorker, useLaunchPicker } from "../components/StartWorker";
 import {
+  HostConnectionCue,
   HostMark,
-  PeerHealthPills,
-  hostHealth,
+  connectionMode,
   hostOs,
+  isHostOffline,
+  machineTints,
 } from "../components/PeerHealth";
-
-// The reference flow. Live loop phases decide which stages are lit.
-const STAGES: [string, string][] = [
-  ["envelope", "Brief"],
-  ["spec", "Plan"],
-  ["build", "Build"],
-  ["review", "Review"],
-  ["ship", "Checks"],
-  ["human", "Your merge"],
-];
-const phaseOf = (loop: Api): string =>
-  words(loop.stage ?? loop.phase?.kind ?? loop.state ?? "active");
-
-function openStage(c: Console, id: string, loops: Api[]) {
-  const title = STAGES.find(([stage]) => stage === id)?.[1] ?? id;
-  c.open("Milestone stage", title, () => (
-    <>
-      {loops.map((loop, index) => {
-        const { blocked, completed } = loopStage(loop);
-        return (
-          <article
-            key={index}
-            className={`card ${blocked ? "warn" : completed ? "" : "good"}`}
-          >
-            <Tags>
-              <Pill tone={blocked ? "warn" : completed ? "" : "good"}>
-                {blocked ? "Waiting" : completed ? "Complete" : "Active"}
-              </Pill>
-              <Pill>{phaseOf(loop)}</Pill>
-              {loop.factory && <Pill>{loop.factory}</Pill>}
-            </Tags>
-            <h4>{loop.milestone_id}</h4>
-            <Values rows={[["Brief checksum", loop.task_envelope_sha]]} />
-          </article>
-        );
-      })}
-      {!loops.length && (
-        <span className="hint">No milestones at this stage.</span>
-      )}
-      <CommandDisclosure commands="keel factory --help" />
-    </>
-  ));
-}
-
-export function inspectMilestone(c: Console, id: string) {
-  c.show("workers");
-  c.open("Task", id, (current) => {
-    const loop = current.e.loops.find(
-      (entry) =>
-        entry.milestone_id === id &&
-        inFactory(current.e, current.factory, entry),
-    );
-    if (!loop)
-      return <span className="hint">No task evidence in this factory.</span>;
-    const { stage } = loopStage(loop);
-    return (
-      <Values
-        rows={[
-          ["Phase", phaseOf(loop)],
-          ["Stage", STAGES.find(([key]) => key === stage)?.[1] ?? stage],
-          ["Iteration", loop.iteration],
-          ["Branch", loop.branch],
-          ["Factory", loop.factory],
-        ]}
-      />
-    );
-  });
-}
-
-// Finished milestones stay reachable without crowding out the running ones.
-const COMPLETE_SHOWN = 6;
-
-function StagePipeline({ c }: { c: Console }) {
-  const loops = c.e.loops.filter((loop) => inFactory(c.e, c.factory, loop));
-  // The evidence list is also empty while loading or after a failed request.
-  if (!loops.length)
-    return c.e.overviewChecking || c.unavailable ? null : (
-      <p className="pipeline-sheet pipeline-none">No milestones running</p>
-    );
-  const placed = loops.map((loop) => ({ loop, ...loopStage(loop) }));
-  const active = placed.filter((entry) => !entry.completed);
-  const completed = placed.filter((entry) => entry.completed);
-  return (
-    <article className="sheet pipeline-sheet" aria-labelledby="pipeline-title">
-      <header className="sheet-head">
-        <span className="title-with-tip">
-          <h2 id="pipeline-title">Milestones</h2>
-          <InfoTip
-            label="Milestones"
-            text="Each row is one milestone moving from Brief to Your merge. Select a stage or a milestone for details."
-          />
-        </span>
-        <span className="hint" role="status">
-          {active.length ? `${active.length} running` : "No milestones running"}
-          {completed.length > 0 && ` · ${completed.length} complete`}
-        </span>
-      </header>
-      <div className="scroll ms-scroll">
-        <div className="ms-row ms-stages">
-          <span />
-          <div className="ms-track">
-            {STAGES.map(([id, title]) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() =>
-                  openStage(
-                    c,
-                    id,
-                    placed
-                      .filter((entry) => entry.stage === id)
-                      .map((entry) => entry.loop),
-                  )
-                }
-              >
-                {title}
-              </button>
-            ))}
-          </div>
-          <span />
-        </div>
-        <ul className="ms-list">
-          {[...active, ...completed.slice(0, COMPLETE_SHOWN)].map(
-            ({ loop, stage, blocked, completed: done }, index) => {
-              const at = STAGES.findIndex(([id]) => id === stage);
-              const tone = blocked ? "warn" : done ? "" : "good";
-              const label = done
-                ? "Complete"
-                : at < 0
-                  ? "Stage not reported"
-                  : blocked
-                    ? `Waiting at ${STAGES[at][1]}`
-                    : STAGES[at][1];
-              return (
-                <li key={`${loop.milestone_id}:${index}`} className="ms-row">
-                  <button
-                    type="button"
-                    className="ms-name"
-                    onClick={() => inspectMilestone(c, loop.milestone_id)}
-                  >
-                    {loop.milestone_id}
-                  </button>
-                  <div className={`ms-track ${tone}`} aria-hidden="true">
-                    {STAGES.map(([id], step) => (
-                      <span
-                        key={id}
-                        className={
-                          done || step < at
-                            ? "is-done"
-                            : step === at
-                              ? "is-current"
-                              : undefined
-                        }
-                      />
-                    ))}
-                  </div>
-                  <span className={`ms-state ${tone}`} title={phaseOf(loop)}>
-                    {label}
-                  </span>
-                </li>
-              );
-            },
-          )}
-        </ul>
-      </div>
-    </article>
-  );
-}
+import { groupClass } from "../lib/groupTint";
+import { needsYouQueue } from "../console/headline";
+import {
+  IDLE_COLLAPSE_OVER,
+  attentionLanes,
+  decisionFor,
+  elapsedSeconds,
+  laneSummary,
+  machinesByUrgency,
+  type Lane,
+  type LaneItem,
+  type MachineGroupOrder,
+} from "./attentionLanes";
 
 // Three quiet agent cards: what this page looks like once work is running.
 const SAMPLE_CARDS = [
@@ -215,7 +63,19 @@ const SAMPLE_CARDS = [
   { x: 120, y: 8, tone: "good", bars: [72, 48] },
 ];
 
-function EmptyRoster() {
+/** Finished detached jobs, newest first. Only real job records, never samples. */
+export function recentRuns(jobs: Api[] | null | undefined, limit = 3): Api[] {
+  return (Array.isArray(jobs) ? jobs : [])
+    .filter((job) => job && typeof job.job_id === "string" && job.status)
+    .sort((a, b) =>
+      String(b.started_utc ?? "").localeCompare(String(a.started_utc ?? "")),
+    )
+    .slice(0, limit);
+}
+
+function EmptyRoster({ c, onStart }: { c: Console; onStart: () => void }) {
+  const runs = recentRuns(c.e.jobs);
+  const stopped = isEmergencyStopped(c.e);
   return (
     <div className="roster-empty">
       <svg className="agent-cards" viewBox="0 0 360 104" aria-hidden="true">
@@ -246,14 +106,43 @@ function EmptyRoster() {
         ))}
       </svg>
       <h3>No agents running</h3>
-      <p>Start one and watch what it is doing, live, from this page.</p>
-      <StartWorker />
+      {stopped ? (
+        <p>
+          New dispatch is held on this hub
+          {c.e.control?.reason ? `: ${c.e.control.reason}` : "."} Run{" "}
+          <code>keel stop --clear</code> to resume.
+        </p>
+      ) : (
+        <>
+          <p>Start one and watch what it is doing, live, from this page.</p>
+          <StartWorker onStart={onStart} />
+        </>
+      )}
+      {runs.length > 0 && (
+        <section className="recent-runs" aria-label="Recent runs">
+          <h4>Recent runs</h4>
+          <ul>
+            {runs.map((job) => (
+              <li key={job.job_id}>
+                <button type="button" onClick={() => openJob(c, job.job_id)}>
+                  <Pill tone={runTone(String(job.status))}>
+                    {words(String(job.status))}
+                  </Pill>
+                  <span>{words(String(job.kind ?? "job"))}</span>
+                  <span className="hint">{stamp(job.started_utc)}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
     </div>
   );
 }
 
+// Green is reserved for healthy or succeeded: a working agent is not "good".
 const stateTones: Record<string, string> = {
-  Working: "good",
+  Working: "",
   Starting: "",
   Waiting: "",
   "Needs you": "warn",
@@ -262,58 +151,49 @@ const stateTones: Record<string, string> = {
   Stopped: "",
   Unknown: "bad",
   Blocked: "bad",
+  Failed: "bad",
+  "You're in control": "warn",
   Idle: "",
 };
 const stateDescriptions: Record<string, string> = {
   Starting: "Worker spawned and initializing",
   Working: "Actively executing tools or generating output",
   Waiting: "Waiting on tool, model, or external I/O",
-  "Needs you": "Waiting for captain decision or approval",
+  "Needs you": "Waiting for your decision or approval",
   Recovering: "Transitioning through takeover, handback, or restart",
   Stopping: "Draining or shutting down",
   Stopped: "Process exited or reaped",
   Unknown: "Probe incomplete or unrecognized lifecycle state",
 };
-const action = (worker: Worker) => {
-  const current = worker.current_action || worker.last_tool;
-  if (current) return current;
-  const state = workerState(worker);
-  if (state === "Idle") return "Idle";
-  if (state === "Waiting") return "Waiting on tool or model I/O";
-  if (state === "Needs you") return "Needs captain review";
-  if (state === "Unknown") return "Probe incomplete";
-  if (state === "Stopped" || state === "Stopping") return state;
-  return "–";
-};
+// Probes sometimes report a state description instead of an activity.
+const stateEchoes = new Set([
+  ...Object.keys(stateTones).map((label) => label.toLowerCase()),
+  "running",
+  "human driving",
+  "handed back",
+  "needs captain review",
+  "waiting for your answer",
+  "waiting for user",
+  "waiting for captain decision",
+  "waiting for tool i/o",
+  "waiting on tool or model i/o",
+  "probe incomplete",
+  "-",
+  "–",
+  "—",
+]);
 
-function hasControl(c: Console, worker: Worker) {
-  return (
-    c.controlled?.[workerKey(worker)] ?? workerState(worker) === "Human Driving"
-  );
-}
-
-function AgentStatus({
-  worker,
-  controlled,
-}: {
-  worker: Worker;
-  controlled: boolean;
-}) {
-  const state = workerState(worker);
-  // A local handback can arrive before the process probe catches up.
-  if (controlled)
-    return (
-      <Pill tone="warn" icon={<DomainIcon name="takeover" />}>
-        You're in control
-      </Pill>
-    );
-  return state === "Human Driving" ? (
-    <Pill icon={<DomainIcon name="handback" />}>Handed back</Pill>
-  ) : (
-    <Pill tone={stateTones[state]} title={stateDescriptions[state]}>
-      {state}
-    </Pill>
-  );
+function workerContext(worker: Worker, question: string) {
+  const action = worker.current_action || worker.last_tool;
+  const text = typeof action === "string" ? action.trim() : "";
+  if (
+    !text ||
+    text === worker.summary ||
+    text === question ||
+    stateEchoes.has(text.toLowerCase())
+  )
+    return null;
+  return text;
 }
 
 /** True when a row click landed on its own button or link. */
@@ -323,50 +203,222 @@ function fromControl(target: EventTarget, row: Element) {
   return Boolean(hit && row.contains(hit));
 }
 
-function openWorker(c: Console, worker: Worker) {
-  c.open("Live workers", worker.summary || harnessName(worker.harness), (c) => {
-    const key = workerKey(worker);
-    const isBusy = Boolean(c.busyWorkers?.[key]);
-    const human = hasControl(c, worker);
-    const mode = serverMode(c.e.session);
-    const handoff = glassHandoff(worker);
-    return (
-      <>
-        <Tags>
-          <AgentStatus worker={worker} controlled={human} />
-          <Pill tone={mode.tone}>{mode.label}</Pill>
-          <Pill icon={<BrandMark id={worker.harness} size={14} />}>
-            {harnessName(worker.harness)}
-          </Pill>
-          <Pill icon={<HostMark os={hostOs(c.e, worker.host)} />}>
-            {worker.host}
-          </Pill>
-          <PeerHealthPills health={hostHealth(c.e, worker.host)} />
-          <Pill>PID {worker.pid}</Pill>
-          {worker.glass_kind && (
-            <Pill icon={<BrandMark id={worker.glass_kind} size={14} />}>
-              {worker.glass_kind}
-            </Pill>
-          )}
-          <Pill icon={<DomainIcon name="cpu" />}>
-            CPU / RAM · {worker.cpu_percent ?? "–"}% / {worker.rss_mb ?? "–"} MB
-          </Pill>
-          {worker.elapsed && <Pill>Age · {worker.elapsed}</Pill>}
-        </Tags>
-        <Values
-          rows={[
-            ["Project", worker.project ?? null],
-            ["Branch", worker.branch ?? "–"],
-            ["Worktree", worker.worktree ?? "–"],
-            ["Glass session", worker.glass_session ?? null],
-          ]}
-        />
-        <Banner title="Current action">{action(worker)}</Banner>
-        <Tags>
-          <button type="button" onClick={() => c.pin(worker)}>
-            <DomainIcon name="watch" />
-            Watch
+/** Workers inside the selected factory using the shared `inFactory` predicate. */
+export function scopedWorkers(c: Console): Worker[] {
+  return scopedWorkersFrom(c.e, c.factory);
+}
+
+const RFC3339_UTC = /^\d{4}-\d{2}-\d{2}T(\d{2}:\d{2}):\d{2}(?:\.\d+)?Z$/;
+
+function observedLabel(workers: Api | null | undefined): {
+  raw?: string;
+  text: string;
+} | null {
+  const raw =
+    typeof workers?.observed_utc === "string"
+      ? workers.observed_utc.trim()
+      : "";
+  const match = RFC3339_UTC.exec(raw);
+  if (match) return { raw, text: `workers ${match[1]} UTC` };
+  if (workers?.cached === true) return { text: "cached" };
+  return null;
+}
+
+/** Where the "Group by machine" choice is remembered, per browser. */
+export const GROUP_KEY = "keel.workers.group";
+
+/** Rows leave over this long; the same value lives in workers.css. */
+const COLLAPSE_MS = 180;
+const prefersReduced = () =>
+  typeof window.matchMedia === "function" &&
+  Boolean(window.matchMedia("(prefers-reduced-motion: reduce)")?.matches);
+
+function MachineGroup({
+  c,
+  group,
+  tint,
+  onSelect,
+}: {
+  c: Console;
+  group: MachineGroupOrder;
+  tint: string;
+  onSelect: (worker: Worker) => void;
+}) {
+  const { host, items, unscanned, needsYou } = group;
+  // open → closing (rows fade out) → closed; reduced motion skips "closing".
+  const [state, setState] = useState<"open" | "closing" | "closed">("open");
+  useEffect(() => {
+    if (state !== "closing") return;
+    const timer = window.setTimeout(() => setState("closed"), COLLAPSE_MS);
+    return () => window.clearTimeout(timer);
+  }, [state]);
+  const expanded = state === "open";
+  const offline = isHostOffline(c.e, host);
+  const stale = Boolean(c.e.workers?.stale);
+  const id = `machine-group-${host.replace(/[^\w-]/g, "_")}`;
+  return (
+    <tbody
+      id={id}
+      className={`machine-group ${tint} is-${state}`}
+      aria-labelledby={`${id}-head`}
+    >
+      <tr className="machine-group-head">
+        <th scope="rowgroup" id={`${id}-head`} className="group-tinted">
+          <button
+            type="button"
+            className="machine-group-toggle"
+            aria-expanded={expanded}
+            onClick={() =>
+              setState(
+                expanded ? (prefersReduced() ? "closed" : "closing") : "open",
+              )
+            }
+          >
+            <span className="machine-chevron" aria-hidden="true">
+              ›
+            </span>
+            <span className="group-swatch" aria-hidden="true" />
+            <HostMark os={hostOs(c.e, host)} className="inline-icon" />
+            <span className="machine-group-name">{host}</span>
           </button>
+          <HostConnectionCue
+            mode={connectionMode(c.e, host)}
+            offline={offline}
+          />
+          {unscanned && (
+            <span className="machine-group-scan">
+              <StateGlyph state="Scan incomplete" decorative />
+              {offline
+                ? "Offline"
+                : stale
+                  ? "Stale"
+                  : "Unknown · scan incomplete"}
+              <ScanDetails c={c} host={host} />
+            </span>
+          )}
+          {items.length > 0 && (
+            <span className="machine-group-count">
+              {plural(items.length, "worker")}
+            </span>
+          )}
+          <span
+            className={`machine-group-needs${needsYou ? " warn" : " is-zero"}`}
+          >
+            <StateGlyph state="Needs you" decorative />
+            Needs you · {needsYou}
+          </span>
+        </th>
+      </tr>
+      {state !== "closed" &&
+        items.map((item) => (
+          <WorkerRow
+            key={item.key}
+            c={c}
+            item={item}
+            tint={tint}
+            groupId={id}
+            onSelect={onSelect}
+          />
+        ))}
+    </tbody>
+  );
+}
+
+// The probe reports process age. Measure the span of observations in the
+// same state without a timer. A younger process can have reused the PID.
+function WorkerTime({ elapsed }: { elapsed?: string }) {
+  const age = elapsedSeconds(elapsed);
+  const [sample, setSample] = useState({ first: age, last: age });
+  const first = age < sample.last || !Number.isFinite(age) ? age : sample.first;
+  if (age !== sample.last) setSample({ first, last: age });
+  const seconds = age - first;
+  if (!Number.isFinite(seconds) || seconds <= 0)
+    return (
+      <span className="worker-age" title="Worker age · state start unknown">
+        · age {elapsed || "–"}
+      </span>
+    );
+  const span = seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m`;
+  return (
+    <span
+      className="worker-age"
+      title={`Time observed in this state · worker age ${elapsed}`}
+    >
+      · seen {span}
+    </span>
+  );
+}
+
+function WorkerRow({
+  c,
+  item,
+  tint,
+  groupId,
+  onSelect,
+}: {
+  c: Console;
+  item: Extract<LaneItem, { kind: "worker" }>;
+  tint: string;
+  groupId: string;
+  onSelect: (worker: Worker) => void;
+}) {
+  const { worker, decision } = item;
+  const key = workerKey(worker);
+  const [confirmHandback, setConfirmHandback] = useState(false);
+  const readOnly = serverMode(c.e.session).interactive === false;
+  const loopLeased = isLoopLeasedWorker(worker, c.e.loops);
+  const controlled =
+    c.controlled?.[key] ?? workerState(worker) === "Human Driving";
+  const status = workerStatus(worker, Boolean(decision), controlled);
+  const summary = workerSummary(worker);
+  const namesState = summary === status || summary.startsWith(status + " ");
+  const question =
+    typeof decision?.title === "string" ? decision.title.trim() : "";
+  const context = workerContext(worker, question);
+  const handoff = glassHandoff(worker);
+  const watching = Boolean(c.watching?.[key]);
+  const selected = Boolean(c.detail && workerKey(c.detail) === key);
+  const branch = worker.branch || worker.worktree;
+  const offline = isHostOffline(c.e, worker.host);
+  return (
+    <tr
+      className={`worker-row${watching ? " watching" : ""}${selected ? " is-selected" : ""}`}
+      data-group={groupId}
+      data-worker-key={key}
+      aria-selected={selected}
+      tabIndex={0}
+      onClick={(event) => {
+        if (!fromControl(event.target, event.currentTarget)) onSelect(worker);
+      }}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
+        if (event.key !== " " || event.altKey || event.metaKey || event.ctrlKey)
+          return;
+        event.preventDefault();
+        onSelect(worker);
+      }}
+    >
+      <td role="gridcell" className={`group-tinted ${tint}`}>
+        <div className="worker-heading">
+          <span className="worker-status">
+            <StateGlyph key={status} state={status} decorative />
+            {(!namesState || status === "Needs you") && (
+              <span
+                className={stateTones[status]}
+                title={stateDescriptions[status]}
+              >
+                {status}
+              </span>
+            )}
+          </span>
+          <strong className="worker-summary" title={summary}>
+            {summary}
+          </strong>
+          {context && (
+            <span className="worker-context" title={context}>
+              {context}
+            </span>
+          )}
           {handoff && (
             <a
               className="ext glass-link"
@@ -377,220 +429,641 @@ function openWorker(c: Console, worker: Worker) {
               {handoff.label}
             </a>
           )}
-          {human ? (
+          {controlled && (
             <button
               type="button"
-              disabled={!c.handback || isBusy}
-              onClick={() => c.handback?.(worker)}
+              aria-label={`Hand back ${summary} on ${worker.host}`}
+              disabled={
+                readOnly || !c.handback || Boolean(c.busyWorkers?.[key])
+              }
+              onClick={() => {
+                if (loopLeased) setConfirmHandback(true);
+                else c.handback?.(worker);
+              }}
             >
               <DomainIcon name="handback" />
               Hand back
             </button>
-          ) : (
-            <button
-              type="button"
-              disabled={mode.interactive === false || isBusy}
-              title={mode.interactive === false ? mode.detail : undefined}
-              onClick={() => c.takeover(worker)}
-            >
-              <DomainIcon name="takeover" />
-              Take control
-            </button>
           )}
-        </Tags>
-        <h3>Attach from your terminal</h3>
-        <CliAttach
-          worker={worker}
-          reserved={human}
-          milestone={c.leases?.[workerKey(worker)]?.milestone}
-        />
-        <Command text={`keel workers --host ${shellWord(worker.host)}`} />
-      </>
-    );
-  });
+        </div>
+        <div className="worker-meta">
+          <span className="worker-identity">
+            <BrandMark id={worker.harness} tone="ink" size={14} />
+            {harnessName(worker.harness)}
+            {worker.project && (
+              <span>
+                {" "}
+                · <span>{worker.project}</span>
+              </span>
+            )}
+            {branch && <span> · {branch}</span>}
+          </span>
+          <span className="worker-host">
+            <span className="group-swatch" aria-hidden="true" />
+            <span className="worker-host-name" title={worker.host}>
+              {worker.host}
+            </span>
+            <HostConnectionCue
+              mode={connectionMode(c.e, worker.host)}
+              offline={offline}
+            />
+            <WorkerTime key={status} elapsed={worker.elapsed} />
+          </span>
+        </div>
+        {status === "Needs you" && (
+          <div className="worker-question">
+            ↳ {question || "Waiting for your answer · no question recorded"}
+          </div>
+        )}
+        <Dialog.Root open={confirmHandback} onOpenChange={setConfirmHandback}>
+          <Dialog.Portal>
+            <Dialog.Overlay className="overlay" />
+            <Dialog.Content className="modal handback-confirm">
+              <Dialog.Title>Hand back control?</Dialog.Title>
+              <Dialog.Description>
+                This worker holds a loop lease. Handing back resumes automated
+                loop control for {summary} on {worker.host}.
+              </Dialog.Description>
+              <div className="controls">
+                <Dialog.Close>Cancel</Dialog.Close>
+                <button
+                  type="button"
+                  disabled={readOnly || Boolean(c.busyWorkers?.[key])}
+                  onClick={() => {
+                    setConfirmHandback(false);
+                    c.handback?.(worker);
+                  }}
+                >
+                  <DomainIcon name="handback" />
+                  Hand back
+                </button>
+              </div>
+            </Dialog.Content>
+          </Dialog.Portal>
+        </Dialog.Root>
+      </td>
+    </tr>
+  );
 }
 
-/** Workers inside the selected factory. The probe reports the worktree basename and branch. */
-export function scopedWorkers(c: Console): Worker[] {
-  const report: unknown[] = Array.isArray(c.e.workers?.workers)
-    ? c.e.workers.workers
-    : [];
-  const factory = c.e.factories.find((entry) => entry.id === c.factory);
-  const names: string[] = factory
-    ? [
-        factory.id,
-        ...(factory.repos ?? []).map((repo: Api) =>
-          repoPath(repo).split("/").pop(),
-        ),
-      ].filter(Boolean)
-    : [];
-  const matchesName = (value: string | undefined, name: string) => {
-    if (!value) return false;
-    const segments = value.split(/[/:]/).filter(Boolean);
-    return value === name || segments.includes(name);
-  };
-  return report
-    .filter(isWorker)
-    .filter(
-      (worker) =>
-        !factory ||
-        names.some(
-          (name) =>
-            matchesName(worker.project, name) ||
-            matchesName(worker.worktree, name) ||
-            matchesName(worker.branch, name),
-        ),
-    );
+const probeReasons = new Map([
+  ["missing_python3", "Python 3 missing"],
+  ["unreachable", "unreachable"],
+  ["timeout", "timed out"],
+  ["decode_error", "invalid probe response"],
+]);
+
+function observationTime(seconds: unknown) {
+  if (typeof seconds !== "number") return "";
+  const date = new Date(seconds * 1000);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : "";
+}
+
+function ScanDetails({ c, host }: { c: Console; host: string }) {
+  const reason = probeReasons.get(c.e.workers?.host_failures?.[host]);
+  const seen = observationTime(c.e.workers?.last_seen?.[host]);
+  return (
+    <>
+      {reason && <span> · {reason}</span>}
+      {seen && <span> · last seen {seen}</span>}
+    </>
+  );
+}
+
+/** An incomplete scan has no worker identity or age. */
+function ScanRow({
+  c,
+  host,
+  tint,
+}: {
+  c: Console;
+  host: string;
+  tint: string;
+}) {
+  const offline = isHostOffline(c.e, host);
+  const reason = offline
+    ? "offline"
+    : c.e.workers?.stale
+      ? "stale"
+      : "scan incomplete";
+  return (
+    <tr className="scan-row">
+      <td role="gridcell" className={`group-tinted ${tint}`}>
+        <span className="worker-host">
+          <StateGlyph state="Scan incomplete" decorative />
+          <span className="group-swatch" aria-hidden="true" />
+          <span className="worker-host-name">{host}</span>
+          <span>· {reason}</span>
+          <ScanDetails c={c} host={host} />
+          <HostConnectionCue
+            mode={connectionMode(c.e, host)}
+            offline={offline}
+          />
+        </span>
+      </td>
+    </tr>
+  );
+}
+
+/**
+ * One attention lane. Rows never animate in or out, so a worker that moves
+ * lanes on a refresh simply appears in its new place. Idle & done starts
+ * collapsed when it holds more than a few rows.
+ */
+function LaneGroup({
+  c,
+  lane,
+  tints,
+  onSelect,
+}: {
+  c: Console;
+  lane: Lane;
+  tints: Map<string, number>;
+  onSelect: (worker: Worker) => void;
+}) {
+  const [open, setOpen] = useState<boolean | null>(null);
+  const collapsible = lane.id === "idle";
+  const expanded =
+    !collapsible || (open ?? lane.items.length <= IDLE_COLLAPSE_OVER);
+  const id = `lane-${lane.id}`;
+  const title = (
+    <>
+      <span className="lane-name">{lane.title}</span>
+      <span className="lane-count">· {lane.items.length}</span>
+    </>
+  );
+  return (
+    <tbody id={id} className="attention-lane" aria-labelledby={`${id}-head`}>
+      <tr className="lane-head">
+        <th scope="rowgroup" id={`${id}-head`}>
+          {collapsible ? (
+            <button
+              type="button"
+              className="machine-group-toggle"
+              aria-expanded={expanded}
+              onClick={() => setOpen(!expanded)}
+            >
+              <span className="machine-chevron" aria-hidden="true">
+                ›
+              </span>
+              {title}
+            </button>
+          ) : (
+            title
+          )}
+        </th>
+      </tr>
+      {expanded &&
+        lane.items.map((item: LaneItem) =>
+          item.kind === "machine" ? (
+            <ScanRow
+              c={c}
+              key={item.key}
+              host={item.host}
+              tint={groupClass(tints, item.host)}
+            />
+          ) : (
+            <WorkerRow
+              key={item.key}
+              c={c}
+              item={item}
+              tint={groupClass(tints, item.worker.host)}
+              groupId={id}
+              onSelect={onSelect}
+            />
+          ),
+        )}
+    </tbody>
+  );
 }
 
 export function WorkersView({
   host,
   onHost,
+  jump = 0,
 }: {
   host: string;
   onHost: (host: string) => void;
+  /** Increments on every Floor → Workers jump to one machine. */
+  jump?: number;
 }) {
   const c = useConsole();
-  const [workingOnly, setWorkingOnly] = useState(false);
-  const [lifecycleFilter, setLifecycleFilter] = useState<LifecycleState | "">(
-    "",
-  );
+  const [filter, setFilter] = useState<"all" | "needs-you" | "working">("all");
+  const [harness, setHarness] = useState("");
+  // A jump to one machine asks for all of its workers, so filters that could
+  // hide them reset.
+  const [seenJump, setSeenJump] = useState(jump);
+  if (seenJump !== jump) {
+    setSeenJump(jump);
+    setFilter("all");
+    setHarness("");
+  }
   const all = useMemo(() => scopedWorkers(c), [c]);
-  const hosts = [...new Set(all.map((worker) => worker.host))].sort();
-  const scope = hosts.includes(host) ? host : "";
+  // An explicit machine stays selected even with no workers in scope, so the
+  // page never silently shows another machine's workers.
+  const scope = host;
+  // One picker for both launch buttons, mounted here so a roster refresh that
+  // swaps the buttons never discards an open draft.
+  const launch = useLaunchPicker(c, scope);
   const hostScoped = all.filter((worker) => !scope || worker.host === scope);
-  const lifecycleCounts = useMemo(() => {
-    const raw =
-      !scope &&
-      !c.factory &&
-      c.e.workers?.lifecycle_counts &&
-      typeof c.e.workers.lifecycle_counts === "object"
-        ? (c.e.workers.lifecycle_counts as Record<string, unknown>)
-        : null;
-    const counts: Record<LifecycleState, number> = {
-      starting: 0,
-      working: 0,
-      waiting: 0,
-      needs_captain: 0,
-      recovering: 0,
-      stopping: 0,
-      stopped: 0,
-      unknown: 0,
-    };
-    if (raw && hostScoped.length > 0) {
-      let hasAny = false;
-      for (const lc of LIFECYCLE_STATES) {
-        const val = raw[lc];
-        if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
-          counts[lc] = val;
-          hasAny = true;
-        }
-      }
-      if (hasAny) return counts;
-    }
-    for (const worker of hostScoped) {
-      counts[workerLifecycle(worker)] += 1;
-    }
-    return counts;
-  }, [c.e.workers?.lifecycle_counts, c.factory, hostScoped, scope]);
-  const activeLifecycleFilter =
-    lifecycleFilter && lifecycleCounts[lifecycleFilter] > 0
-      ? lifecycleFilter
-      : "";
-  const shown = hostScoped.filter(
-    (worker) =>
-      (!workingOnly || workerState(worker) === "Working") &&
-      (!activeLifecycleFilter ||
-        workerLifecycle(worker) === activeLifecycleFilter),
+  const scoped = hostScoped.filter(
+    (worker) => !harness || worker.harness === harness,
   );
   const scanned = Array.isArray(c.e.workers?.workers);
-  const unavailable: number = c.e.workers?.hosts_unavailable?.length ?? 0;
-  const working = shown.filter((w) => workerState(w) === "Working").length;
-  const needsCaptain = shown.filter(
-    (w) => workerState(w) === "Needs you",
-  ).length;
-  const unknownCount = shown.filter((w) => workerState(w) === "Unknown").length;
-  const observedLifecycles = LIFECYCLE_STATES.filter(
-    (lc) => lifecycleCounts[lc] > 0,
+  const reportedUnavailable: unknown = c.e.workers?.hosts_unavailable;
+  const unavailableHosts = useMemo(
+    () =>
+      Array.isArray(reportedUnavailable)
+        ? reportedUnavailable.filter(
+            (name): name is string => typeof name === "string",
+          )
+        : [],
+    [reportedUnavailable],
   );
-  const hasExplicitLifecycle = all.some(
-    (worker) => typeof worker.lifecycle === "string",
+  const declaredHostIds = useMemo(() => {
+    const meta = Object.keys(c.e.shell?.hosts_meta ?? {});
+    const apiDeclared = Array.isArray(c.e.workers?.declared_hosts)
+      ? c.e.workers.declared_hosts.filter(
+          (name: unknown): name is string => typeof name === "string",
+        )
+      : [];
+    const statusIds = Array.isArray(c.e.status?.hosts)
+      ? c.e.status.hosts
+          .map((entry: Api) => entry?.id)
+          .filter((name: unknown): name is string => typeof name === "string")
+      : [];
+    return [...new Set([...meta, ...apiDeclared, ...statusIds])].filter(
+      Boolean,
+    );
+  }, [c.e.shell?.hosts_meta, c.e.workers?.declared_hosts, c.e.status?.hosts]);
+  const offlineHosts = useMemo(
+    () => declaredHostIds.filter((id) => isHostOffline(c.e, id)),
+    [declaredHostIds, c.e],
   );
-  const mode = serverMode(c.e.session);
+  const incompleteHosts = useMemo(
+    () => [...new Set([...unavailableHosts, ...offlineHosts])].sort(),
+    [unavailableHosts, offlineHosts],
+  );
+  const scopedIncompleteHosts = useMemo(
+    () => incompleteHosts.filter((name) => !scope || name === scope),
+    [incompleteHosts, scope],
+  );
+  const unavailable = incompleteHosts.length;
+  const observation = observationTime(c.e.workers?.as_of);
+  const hosts = [
+    ...new Set([
+      ...declaredHostIds,
+      ...all.map((worker) => worker.host),
+      ...incompleteHosts,
+      host,
+    ]),
+  ]
+    .filter(Boolean)
+    .sort();
+  const harnesses = [
+    ...new Set([...all.map((worker) => worker.harness), harness]),
+  ]
+    .filter(Boolean)
+    .sort();
+  // The same queue the Overview banner, rail badge and Decisions page read.
+  const queue = needsYouQueue(c);
+  const laneEvidence = {
+    decisions: queue.items,
+    unavailable: scopedIncompleteHosts,
+    loops: c.e.loops,
+    milestoneOf: (worker: Worker) => c.leases?.[workerKey(worker)]?.milestone,
+  };
+  const scopedLanes = attentionLanes(scoped, laneEvidence);
+  const lanes = scopedLanes.filter(
+    (lane) => filter === "all" || lane.id === filter,
+  );
+  const shown = lanes.flatMap((lane) =>
+    lane.items.flatMap((item) => (item.kind === "worker" ? [item.worker] : [])),
+  );
+  const needs = new Set(
+    scopedLanes
+      .find((lane) => lane.id === "needs-you")
+      ?.items.map((item) => item.key),
+  );
+  const working =
+    scopedLanes.find((lane) => lane.id === "working")?.items.length ?? 0;
+  const rowCount = lanes.reduce((sum, lane) => sum + lane.items.length, 0);
+  // Compute matched decisions over the full factory-scoped roster (not the filtered lane).
+  const matchedInFactory = new Set(
+    all.flatMap((worker) => {
+      const hit = decisionFor(worker, laneEvidence);
+      return hit ? [hit] : [];
+    }),
+  ).size;
+  const elsewhere = Math.max(0, queue.decisionCount - matchedInFactory);
+  const observed = observedLabel(c.e.workers);
+  const stopped = isEmergencyStopped(c.e);
+  const revokedOnly = !stopped && c.e.control?.revoke_l3 === true;
+  const staleRoster = Boolean(c.e.workers?.stale);
+  const disconnected = c.connected === false;
+  const runs = recentRuns(c.e.jobs);
+  const clearFilters = () => {
+    setFilter("all");
+    setHarness("");
+    if (scope) onHost("");
+  };
+  const [grouped, setGroupedState] = useState(
+    () => stored(GROUP_KEY, "") === "machine",
+  );
+  const setGrouped = (next: boolean) => {
+    setGroupedState(next);
+    persist(GROUP_KEY, next ? "machine" : "flat");
+  };
+  const tints = useMemo(
+    () =>
+      machineTints(c.e, [
+        ...declaredHostIds,
+        ...all.map((worker) => worker.host),
+        ...incompleteHosts,
+      ]),
+    [c.e, declaredHostIds, all, incompleteHosts],
+  );
+  const groups = machinesByUrgency(lanes);
+  const root = useRef<HTMLElement>(null);
+  const origin = useRef<string | null>(null);
+  const select = (worker: Worker) => {
+    origin.current = workerKey(worker);
+    c.select?.(worker);
+  };
+  // Keep a pinned pane mounted across pages while it waits for a receipt.
+  const detail =
+    c.detail && (c.view === "workers" || c.watching?.[workerKey(c.detail)])
+      ? c.detail
+      : null;
+  // Rendered order includes machine grouping and excludes collapsed rows.
+  const rows = () =>
+    [
+      ...(root.current?.querySelectorAll<HTMLElement>(".worker-row") ?? []),
+    ].filter((row) => !row.closest(".is-closing"));
+  const activeFilter = () =>
+    root.current?.querySelector<HTMLElement>(
+      ".worker-filters [aria-pressed=true]",
+    );
+  // Move focus after React updates the split view, including when Enter
+  // opens a worker that was already selected by list navigation.
+  const [focus, setFocus] = useState<"detail" | "list" | null>(null);
+  useLayoutEffect(() => {
+    if (!focus) return;
+    if (focus === "detail") {
+      const pane = root.current?.querySelector<HTMLElement>(".worker-detail");
+      (
+        pane?.querySelector<HTMLElement>(
+          ".decision-card, .dock-decision-empty button",
+        ) ?? pane
+      )?.focus();
+    } else {
+      (
+        rows().find((row) => row.dataset.workerKey === origin.current) ??
+        activeFilter()
+      )?.focus();
+    }
+    setFocus(null);
+  }, [focus]);
+  const closeDetail = (selected = false) => {
+    if (detail && (selected || !origin.current))
+      origin.current = workerKey(detail);
+    c.select?.(null);
+    setFocus("list");
+  };
+  const groupUntil = useRef(0);
+  useEffect(() => {
+    if (c.view !== "workers" || c.drawer) return;
+    function navigate(event: KeyboardEvent) {
+      const pending = performance.now() < groupUntil.current;
+      groupUntil.current = 0;
+      const target = event.target;
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        isTyping(target) ||
+        !(target instanceof Element) ||
+        (target !== document.body &&
+          !target.closest("#workers .worker-list, #workers .worker-filters")) ||
+        (detail && narrow())
+      )
+        return;
+      const key = event.key;
+      if (key === "g" && !event.repeat) {
+        groupUntil.current = performance.now() + 1000;
+      } else if (pending && (key === "a" || key === "m")) {
+        setGrouped(key === "m");
+        activeFilter()?.focus();
+      } else if (key === "/") {
+        activeFilter()?.focus();
+      } else {
+        const enter = key === "Enter";
+        if (
+          enter &&
+          (event.repeat ||
+            (target !== document.body && !target.matches(".worker-row")))
+        )
+          return;
+        if (
+          !["j", "k", "ArrowDown", "ArrowUp", "n", "N", "Enter"].includes(key)
+        )
+          return;
+        const visible = rows();
+        const current =
+          target.closest(".worker-row") ??
+          visible.find((row) => row.matches("[aria-selected=true]"));
+        const index = visible.findIndex((row) => row === current);
+        const step = ["k", "ArrowUp", "N"].includes(key) ? -1 : 1;
+        let next = index < 0 ? (step === 1 ? 0 : visible.length - 1) : index;
+        if (key === "n" || key === "N") {
+          const start = index < 0 ? (step === 1 ? -1 : 0) : index;
+          next = -1;
+          for (let i = 1; i <= visible.length; i++) {
+            const candidate =
+              (start + step * i + visible.length) % visible.length;
+            if (needs.has(visible[candidate].dataset.workerKey!)) {
+              next = candidate;
+              break;
+            }
+          }
+        } else if (!enter && index >= 0) next += step;
+        const row = visible[next];
+        const worker =
+          row && shown.find((w) => workerKey(w) === row.dataset.workerKey);
+        event.preventDefault();
+        if (!worker) return;
+        row.focus();
+        if (enter || !narrow()) select(worker);
+        if (enter) setFocus("detail");
+      }
+      event.preventDefault();
+    }
+    document.addEventListener("keydown", navigate);
+    return () => document.removeEventListener("keydown", navigate);
+  });
   return (
     <section
+      ref={root}
       id="workers"
-      className="view view-workers"
+      className={`view view-workers${detail ? " has-detail" : ""}`}
       aria-label="Workers"
       hidden={c.view !== "workers"}
     >
-      <StagePipeline c={c} />
-      {shown.length > 0 && (
-        <ActivityTimeline
-          workers={shown}
-          onSelectWorker={(worker) => c.pin(worker)}
-        />
-      )}
-      <div className="sheet">
+      <div className="worker-filters">
+        <ChipGroup role="group" aria-label="Filter workers">
+          {(
+            [
+              ["needs-you", "Needs you", needs.size],
+              ["all", "All", scoped.length],
+              ["working", "Working", working],
+            ] as const
+          ).map(([id, label, count]) => (
+            <button
+              key={id}
+              type="button"
+              className={
+                id === "needs-you" && count > 0 ? "is-warn" : undefined
+              }
+              aria-pressed={filter === id}
+              onClick={() => setFilter(id)}
+            >
+              {label} · {count}
+            </button>
+          ))}
+        </ChipGroup>
+        <label>
+          Group:{" "}
+          <select
+            aria-label="Group"
+            value={grouped ? "machine" : "attention"}
+            onChange={(event) => setGrouped(event.target.value === "machine")}
+          >
+            <option value="attention">Attention</option>
+            <option value="machine">Machine</option>
+          </select>
+        </label>
+        <label>
+          Machine:{" "}
+          <select
+            aria-label="Machine"
+            value={host}
+            onChange={(event) => onHost(event.target.value)}
+          >
+            <option value="">All machines</option>
+            {hosts.map((name) => (
+              <option key={name} value={name}>
+                {name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Harness:{" "}
+          <select
+            aria-label="Harness"
+            value={harness}
+            onChange={(event) => setHarness(event.target.value)}
+          >
+            <option value="">All harnesses</option>
+            {harnesses.map((name) => (
+              <option key={name} value={name}>
+                {harnessName(name)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <WorkerShortcuts />
+      </div>
+      <div className="sheet worker-list">
         <header className="sheet-head">
-          <h2>Live workers</h2>
-          <span className={`pill mode-pill ${mode.tone}`} title={mode.detail}>
-            {mode.label}
-          </span>
-          <span className="hint mono" role="status">
+          <h2>{c.e.workers?.stale ? "Previous workers" : "Live workers"}</h2>
+          {!detail && <StagePipeline c={c} collapsed />}
+          <span className="hint" role="status">
+            {c.e.workers?.stale && (
+              <strong>
+                Stale roster{observation && ` as of ${observation}`}.{" "}
+              </strong>
+            )}
+            {(unavailable > 0 || c.e.workers?.partial) && (
+              <strong>Partial scan. </strong>
+            )}
             {scanned
-              ? `${plural(shown.length, "worker")} · ${working} working${needsCaptain ? ` · ${needsCaptain} needs you` : ""}${unknownCount ? ` · ${unknownCount} unknown` : ""}${unavailable ? ` · ${plural(unavailable, "host")} unavailable` : ""}`
+              ? laneSummary(scopedLanes)
               : c.e.workersChecking
                 ? "Scanning hosts…"
                 : "Worker scan unavailable."}
           </span>
-          {hosts.length > 0 && (
-            <ChipGroup role="group" aria-label="Filter workers by host">
-              {["", ...hosts].map((name) => (
-                <button
-                  key={name}
-                  type="button"
-                  aria-pressed={scope === name}
-                  onClick={() => onHost(name)}
-                >
-                  {name || "All hosts"}
-                </button>
-              ))}
-            </ChipGroup>
-          )}
-          {hasExplicitLifecycle && observedLifecycles.length > 0 && (
-            <ChipGroup role="group" aria-label="Filter workers by lifecycle">
-              <button
-                type="button"
-                aria-pressed={activeLifecycleFilter === ""}
-                onClick={() => setLifecycleFilter("")}
+          {scanned &&
+            observed &&
+            (observed.raw ? (
+              <time
+                className="hint worker-observed"
+                dateTime={observed.raw}
+                title={observed.raw}
               >
-                All states
-              </button>
-              {observedLifecycles.map((lc) => (
-                <button
-                  key={lc}
-                  type="button"
-                  aria-pressed={activeLifecycleFilter === lc}
-                  onClick={() =>
-                    setLifecycleFilter(activeLifecycleFilter === lc ? "" : lc)
-                  }
-                >
-                  {LIFECYCLE_LABELS[lc]} · {lifecycleCounts[lc]}
-                </button>
-              ))}
-            </ChipGroup>
-          )}
-          {all.length > 0 && (
+                {observed.text}
+              </time>
+            ) : (
+              <span className="hint worker-observed">{observed.text}</span>
+            ))}
+          {scanned && elsewhere > 0 && (
             <button
               type="button"
-              aria-pressed={workingOnly}
-              onClick={() => setWorkingOnly(!workingOnly)}
+              className="link-button"
+              onClick={() => c.show("decisions")}
             >
-              Working only
+              {elsewhere} more in Decisions
             </button>
           )}
+          {scanned && all.length > 0 && (
+            <StartWorker compact onStart={launch.start} />
+          )}
         </header>
+        {stopped && (
+          <div className="worker-banner is-bad" role="alert">
+            <span>
+              New dispatch held on hub
+              {c.e.control?.reason ? `: ${c.e.control.reason}` : "."} Run{" "}
+              <code>keel stop --clear</code> to resume.
+            </span>
+          </div>
+        )}
+        {revokedOnly && (
+          <div className="worker-banner is-warn" role="status">
+            <span>
+              Autonomous actions revoked — explicit confirmation required.
+            </span>
+          </div>
+        )}
+        {staleRoster && (
+          <div className="worker-banner is-warn" role="status">
+            <span>Stale readings — latest worker scan failed.</span>
+            <button type="button" onClick={() => c.refresh?.(true)}>
+              Refresh
+            </button>
+          </div>
+        )}
+        {disconnected && (
+          <div className="worker-banner is-warn" role="status">
+            <span>Snapshot (disconnected) — live updates paused.</span>
+            <button type="button" onClick={() => c.refresh?.(true)}>
+              Refresh
+            </button>
+          </div>
+        )}
+        {scopedIncompleteHosts.length > 0 && (
+          <div className="worker-banner is-warn" role="status">
+            <span>
+              Partial coverage — could not scan{" "}
+              {scopedIncompleteHosts.join(", ")}.
+            </span>
+            <button type="button" onClick={() => c.refresh?.(true)}>
+              Refresh
+            </button>
+          </div>
+        )}
         {c.pinNotice && (
           <p className="hint warn" role="status">
             {c.pinNotice}
@@ -604,167 +1077,146 @@ export function WorkersView({
                 type="button"
                 onClick={() => c.dismissWorkerLease?.(c.workerError!.key)}
               >
-                Clear local lease
+                Clear saved control
               </button>
             )}
           </div>
         )}
-        {shown.length ? (
-          <div className="scroll">
-            <table className="worker-table">
-              <thead>
-                <tr>
-                  {["Status", "Agent", "Doing now", "Age", "Action"].map(
-                    (name) => (
-                      <th scope="col" key={name}>
-                        {name}
-                      </th>
-                    ),
-                  )}
-                </tr>
-              </thead>
-              <tbody>
-                {shown.map((worker) => {
-                  const key = workerKey(worker);
-                  const controlled = hasControl(c, worker);
-                  const handoff = glassHandoff(worker);
-                  const context = [
-                    harnessName(worker.harness),
-                    worker.host,
-                    worker.branch || worker.worktree,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ");
-                  const watching = Boolean(c.watching?.[key]);
-                  return (
-                    <tr
-                      key={key}
-                      className={`worker-row${watching ? " watching" : ""}`}
-                      tabIndex={0}
-                      title={
-                        watching ? "Watching in the dock" : "Click to watch"
-                      }
-                      onClick={(event) => {
-                        if (fromControl(event.target, event.currentTarget))
-                          return;
-                        c.pin(worker);
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.target !== event.currentTarget) return;
-                        if (event.key !== "Enter" && event.key !== " ") return;
-                        event.preventDefault();
-                        c.pin(worker);
-                      }}
-                    >
-                      <td>
-                        <span className="worker-status">
-                          <span
-                            aria-hidden="true"
-                            className={`status-dot ${
-                              controlled
-                                ? "warn"
-                                : (stateTones[workerState(worker)] ?? "")
-                            }`}
-                          />
-                          <AgentStatus
-                            worker={worker}
-                            controlled={controlled}
-                          />
-                        </span>
-                      </td>
-                      <td>
-                        <button
-                          type="button"
-                          className="row worker-agent"
-                          onClick={() => openWorker(c, worker)}
-                        >
-                          <span>
-                            <BrandMark
-                              id={worker.harness}
-                              tone="ink"
-                              className="inline-icon"
-                            />
-                            {worker.summary || harnessName(worker.harness)}
-                          </span>
-                          <span>{context}</span>
-                        </button>
-                        <PeerHealthPills
-                          health={hostHealth(c.e, worker.host)}
+        {!scanned ? (
+          c.e.workersChecking ? (
+            <div className="roster-status" role="status">
+              <p>Scanning hosts…</p>
+            </div>
+          ) : (
+            <div className="roster-error" role="alert">
+              <h3>Worker scan unavailable</h3>
+              <p>Could not read the live worker roster.</p>
+              <button type="button" onClick={() => c.refresh?.(true)}>
+                Retry
+              </button>
+              <Command text="keel workers --json" />
+            </div>
+          )
+        ) : rowCount ? (
+          <>
+            <div className="scroll">
+              <table
+                className={`worker-table${grouped ? " is-grouped" : ""}`}
+                role="grid"
+                aria-label="Live workers"
+              >
+                {grouped
+                  ? groups.map((group) => (
+                      <MachineGroup
+                        key={group.host}
+                        c={c}
+                        group={group}
+                        tint={groupClass(tints, group.host)}
+                        onSelect={select}
+                      />
+                    ))
+                  : lanes
+                      .filter((lane) => lane.items.length > 0)
+                      .map((lane) => (
+                        <LaneGroup
+                          key={lane.id}
+                          c={c}
+                          lane={lane}
+                          tints={tints}
+                          onSelect={select}
                         />
-                        {worker.project && (
-                          <Tags>
-                            <Pill>{worker.project}</Pill>
-                          </Tags>
-                        )}
-                      </td>
-                      <td>{action(worker)}</td>
-                      <td className="mono">{worker.elapsed ?? "–"}</td>
-                      <td>
-                        <div className="tags">
-                          <button
-                            type="button"
-                            className={watching ? "watching" : undefined}
-                            aria-pressed={watching}
-                            title={
-                              watching
-                                ? "Stop watching in the operator dock"
-                                : "Watch in the operator dock"
-                            }
-                            onClick={() =>
-                              watching && c.unpin
-                                ? c.unpin(worker)
-                                : c.pin(worker)
-                            }
-                          >
-                            <DomainIcon name="watch" />
-                            {watching ? "Watching" : "Watch"}
-                          </button>
-                          {handoff && (
-                            <a
-                              className="ext glass-link"
-                              href={handoff.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                            >
-                              {handoff.label}
-                            </a>
-                          )}
-                          {controlled && (
-                            <button
-                              type="button"
-                              disabled={
-                                !c.handback || Boolean(c.busyWorkers?.[key])
-                              }
-                              onClick={() => c.handback?.(worker)}
-                            >
-                              <DomainIcon name="handback" />
-                              Hand back
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                      ))}
+              </table>
+            </div>
+            {runs.length > 0 && (
+              <details className="worker-recent-runs">
+                <summary>Recent runs ({runs.length})</summary>
+                <ul>
+                  {runs.map((job) => (
+                    <li key={job.job_id}>
+                      <button
+                        type="button"
+                        onClick={() => openJob(c, job.job_id)}
+                      >
+                        <Pill tone={runTone(String(job.status))}>
+                          {words(String(job.status))}
+                        </Pill>
+                        <span>{words(String(job.kind ?? "job"))}</span>
+                        <span className="hint">{stamp(job.started_utc)}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </>
+        ) : scope && incompleteHosts.includes(scope) ? (
+          <div className="empty empty-host-unavailable" role="status">
+            <p>
+              {scope} could not be scanned (
+              {isHostOffline(c.e, scope) ? "offline" : "unreachable"}).
+            </p>
+            <div className="empty-actions">
+              <button type="button" onClick={() => c.refresh?.(true)}>
+                Refresh
+              </button>
+              <button type="button" onClick={() => onHost("")}>
+                Show all machines
+              </button>
+            </div>
           </div>
-        ) : (
-          scanned &&
-          (all.length ||
+        ) : all.length ||
           c.e.workers.workers.length ||
           unavailable ||
-          c.e.workers.stale ? (
-            <p className="empty">
-              {all.length || c.e.workers.workers.length
-                ? "No active workers matching current filter"
-                : "Worker scan incomplete."}
+          staleRoster ? (
+          <p className="empty">
+            {scope && !hostScoped.length ? (
+              <>
+                No workers on {scope} right now.
+                <button type="button" onClick={() => onHost("")}>
+                  Show all machines
+                </button>
+              </>
+            ) : all.length || c.e.workers.workers.length ? (
+              <>
+                No workers match these filters
+                <button type="button" onClick={clearFilters}>
+                  Clear filters
+                </button>
+              </>
+            ) : (
+              <>
+                Worker scan incomplete.
+                <button type="button" onClick={() => c.refresh?.(true)}>
+                  Refresh
+                </button>
+              </>
+            )}
+          </p>
+        ) : c.e.shell?.meta?.config_loaded === false ? (
+          <div className="roster-empty roster-day0">
+            <h3>No fleet configuration yet</h3>
+            <p>
+              Create a fleet configuration before starting a worker from Studio,
+              or run <code>codex</code> / <code>claude</code> directly in your
+              terminal.
             </p>
-          ) : (
-            !c.e.workersChecking && <EmptyRoster />
-          ))
+            <button type="button" onClick={() => c.plan("fleet.init")}>
+              Create fleet config
+            </button>
+          </div>
+        ) : (
+          !c.e.workersChecking && <EmptyRoster c={c} onStart={launch.start} />
         )}
       </div>
+      {detail && (
+        <WorkerDetail
+          key={workerKey(detail)}
+          worker={detail}
+          onClose={closeDetail}
+        />
+      )}
+      {launch.picker}
     </section>
   );
 }

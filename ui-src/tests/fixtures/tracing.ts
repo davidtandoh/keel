@@ -113,7 +113,7 @@ export const traceRows = () =>
     tool_calls: 3,
   }));
 
-const story = (id: string) => {
+export const traceStory = (id: string) => {
   const row = traceRows().find((entry) => entry.trace_id === id);
   if (!row) return { status: "unavailable" };
   const looped = id === "t-loop";
@@ -225,7 +225,7 @@ export async function serveTracing(
         body: ": ready\n\n",
       });
     if (path.startsWith("traces/"))
-      return route.fulfill({ json: story(path.slice(7)) });
+      return route.fulfill({ json: traceStory(path.slice(7)) });
     if (path in sources) return route.fulfill({ json: sources[path] });
     return route.fulfill({ status: 404, json: { error: "not found" } });
   });

@@ -71,6 +71,13 @@ function hostStatus(latest: Api | undefined): [word: string, tone: string] {
     : ["Not known", ""];
 }
 
+/** How peers reach this machine, matching the Overview route badge. */
+function routeWord(latest: Api): string | null {
+  if ((latest.direct ?? 0) > 0) return "Direct";
+  if ((latest.relay ?? 0) > 0) return "Relayed only";
+  return null;
+}
+
 /** A link is healthy only when every reported check passed. */
 function linkTone(...checks: unknown[]): string {
   if (checks.some((check) => check === false)) return "bad";
@@ -180,6 +187,13 @@ export function NetworkView() {
           <p className="net-sub">
             Can each machine reach your router, the internet and the others?
           </p>
+          {measured < hosts.length && hosts.length > 0 && (
+            // Said once for the page, not in every machine without results.
+            <p className="net-sampler-note hint">
+              {SAMPLER_NOTE} If a machine is off, its results appear once it is
+              back.
+            </p>
+          )}
         </div>
         <div className="net-head-actions">
           {hosts.length > 0 && (
@@ -265,6 +279,7 @@ export function NetworkView() {
                   {latest && (
                     <p className="net-host-meta">
                       {plural(data.samples_24h ?? 0, "sample")} in 24 hours
+                      {routeWord(latest) && ` · ${routeWord(latest)}`}
                     </p>
                   )}
                 </div>
@@ -284,10 +299,6 @@ export function NetworkView() {
                         ? `The network results on ${host.id} could not be read`
                         : `Network checks haven't run on ${host.id} yet`}
                     </h3>
-                    <p>{SAMPLER_NOTE}</p>
-                    <p>
-                      If the machine is off, its results appear once it is back.
-                    </p>
                     <details>
                       <summary>Details</summary>
                       {host.error && (

@@ -18,6 +18,7 @@ const INSTALL_SECONDS: u64 = 900;
 const BINARY_LIMIT: u64 = 1024 * 1024 * 1024;
 const CHECKSUM_LIMIT: u64 = 1024 * 1024;
 const DOWNLOAD_SECONDS: u64 = 60;
+const SOURCE_ENV: &str = "KEEL_DEPLOY_SOURCE";
 const VERIFY_NAMESPACE: &str = "keel-release";
 
 const SAFETY: &str = r#"
@@ -46,7 +47,7 @@ pub struct Options {
     /// Deploy only to the named host ID.
     #[arg(long)]
     pub host: Option<String>,
-    /// Local source repository override for remote builds.
+    /// Keel source checkout on the target host for source builds (or set KEEL_DEPLOY_SOURCE).
     #[arg(long)]
     pub source_repo: Option<PathBuf>,
     /// Target binary directory on remote hosts (default: ~/.local/bin).
@@ -598,7 +599,7 @@ pub fn preview_release_deploy(
         }
         None => String::new(),
     };
-    let row = probe(target(connection), &dir, "")?;
+    let row = probe(target(connection), &dir, "", "0")?;
     resolve_release_preview_from_probe(
         host_id,
         &row,
@@ -649,7 +650,7 @@ pub fn apply_release_deploy(
         .filter(|v| !v.is_empty() && v.len() <= 256)
         .context("version missing after release deploy")?
         .to_owned();
-    let target_name = if let Ok(probe_row) = probe(target(connection), &dir, "") {
+    let target_name = if let Ok(probe_row) = probe(target(connection), &dir, "", "0") {
         let os = probe_row["os"].as_str().unwrap_or("");
         let arch = probe_row["arch"].as_str().unwrap_or("");
         release_target(os, arch).unwrap_or("unknown").to_owned()
@@ -666,11 +667,41 @@ pub fn apply_release_deploy(
     })
 }
 
-fn probe(target: Target<'_>, dir: &str, source: &str) -> Result<Value> {
-    let script = format!(
-        "{SAFETY}\ndir=$1; [ -n \"$dir\" ] || dir=$HOME/.local/bin; safe \"$dir\"; path=$dir/keel; safe \"$path\"; os=$(uname -s); arch=$(uname -m); before=; version=; if [ -f \"$path\" ]; then before=$(sha \"$path\"); version=$(\"$path\" --version 2>/dev/null || true); fi; cargo=0; if command -v cargo >/dev/null 2>&1 || [ -x \"$HOME/.cargo/bin/cargo\" ]; then cargo=1; fi; repo=$2; case \"$repo\" in \"~/\"*) repo=$HOME/${{repo#\\~/}} ;; esac; if [ -z \"$repo\" ]; then if [ -d \"$HOME/workspace/infra/keel\" ]; then repo=$HOME/workspace/infra; else repo=$HOME/workspace/keel-workers/infra; fi; fi; safe \"$repo\"; safe \"$repo/keel/Cargo.toml\"; source=0; [ ! -f \"$repo/keel/Cargo.toml\" ] || source=1; printf '%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n' \"$os\" \"$arch\" \"$path\" \"$before\" \"$version\" \"$cargo\" \"$source\""
+/// Validated remote checkout from the flag, then the environment. Empty means unset.
+fn source_repo(options: &Options) -> Result<String> {
+    let source = match options.source_repo.clone().or_else(env_source) {
+        Some(path) => path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("source checkout path must be UTF-8"))?,
+        None => return Ok(String::new()),
+    };
+    ensure!(
+        (source.starts_with('/') || source.starts_with("~/"))
+            && source.len() <= 4096
+            && !source.chars().any(char::is_control),
+        "source checkout must be an absolute or ~/ path on the target host"
     );
-    let output = target.shell(&script, &[dir, source], PROBE_SECONDS)?;
+    Ok(source)
+}
+
+fn env_source() -> Option<PathBuf> {
+    std::env::var_os(SOURCE_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Only a local target may fall back to the checkout around the current directory.
+fn discover_flag(connection: &schema::Connection) -> &'static str {
+    match connection {
+        schema::Connection::Local {} => "1",
+        schema::Connection::Ssh { .. } => "0",
+    }
+}
+
+fn probe(target: Target<'_>, dir: &str, source: &str, discover: &str) -> Result<Value> {
+    let script = format!("{SAFETY}{SOURCE}{PROBE}");
+    let output = target.shell(&script, &[dir, source, discover], PROBE_SECONDS)?;
     let text = String::from_utf8(output)?;
     let lines: Vec<_> = text.lines().collect();
     ensure!(lines.len() == 7, "invalid host probe response");
@@ -716,10 +747,7 @@ fn plans(options: &Options) -> Result<(Vec<PlanItem>, PathBuf, String)> {
         local_binary(options)?
     };
     let dir = install_dir(options)?;
-    let source = options
-        .source_repo
-        .as_ref()
-        .map_or(String::new(), |p| p.display().to_string());
+    let source = source_repo(options)?;
     let mut items = Vec::new();
     for (id, host) in &fleet.hosts {
         if options.host.as_ref().is_some_and(|selected| selected != id) {
@@ -766,7 +794,12 @@ fn plans(options: &Options) -> Result<(Vec<PlanItem>, PathBuf, String)> {
             });
             continue;
         }
-        let mut row = probe(target(&host.connection), &dir, &source)?;
+        let mut row = probe(
+            target(&host.connection),
+            &dir,
+            &source,
+            discover_flag(&host.connection),
+        )?;
         let os = row["os"].as_str().context("missing os")?.to_owned();
         let arch = row["arch"].as_str().context("missing arch")?.to_owned();
         let matching = platform_matches_local(&os, &arch);
@@ -799,8 +832,11 @@ fn plans(options: &Options) -> Result<(Vec<PlanItem>, PathBuf, String)> {
             );
             ensure!(
                 row["source_available"] == true,
-                "source checkout unavailable on {id} (and no cached release artifact for {target_label})"
+                "Keel source checkout unavailable on {id} (and no cached release artifact for {target_label}); pass --source-repo or set {SOURCE_ENV} to a checkout path on that host"
             );
+            if !source.is_empty() {
+                row["source_repo"] = json!(source);
+            }
             "remote_cargo_build"
         };
         if let Some(target_name) = release_target_name {
@@ -816,6 +852,50 @@ fn plans(options: &Options) -> Result<(Vec<PlanItem>, PathBuf, String)> {
     }
     Ok((items, binary, local_sha))
 }
+
+/// Sets `manifest` to the Cargo.toml that defines the `keel` package, or to empty.
+/// Accepts a standalone checkout or a repository with the crate in `keel/`.
+const SOURCE: &str = r##"
+keel_crate() {
+  [ -d "$1" ] && [ ! -L "$1" ] && [ -f "$1/Cargo.toml" ] && [ ! -L "$1/Cargo.toml" ] || return 1
+  awk '
+    /^[ \t]*\[/ { package = ($0 ~ /^[ \t]*\[[ \t]*package[ \t]*\][ \t\r]*(#.*)?$/) }
+    package && /^[ \t]*name[ \t]*=[ \t]*["\047]keel["\047][ \t\r]*(#.*)?$/ { found = 1 }
+    END { exit !found }
+  ' "$1/Cargo.toml"
+}
+in_checkout() {
+  for crate in "${1%/}" "${1%/}/keel"; do
+    if keel_crate "$crate"; then manifest=$crate/Cargo.toml; return 0; fi
+  done
+  return 1
+}
+find_manifest() {
+  manifest=
+  repo=$1
+  case "$repo" in "~/"*) repo=$HOME/${repo#\~/} ;; esac
+  if [ -n "$repo" ]; then
+    safe "$repo"
+    in_checkout "$repo" || :
+  elif [ "$2" = 1 ]; then
+    repo=$(pwd -P)
+    while [ -n "$repo" ] && ! in_checkout "$repo"; do repo=${repo%/*}; done
+  fi
+}
+"##;
+
+const PROBE: &str = r#"
+dir=$1; [ -n "$dir" ] || dir=$HOME/.local/bin
+safe "$dir"; path=$dir/keel; safe "$path"
+os=$(uname -s); arch=$(uname -m)
+before=; version=
+if [ -f "$path" ]; then before=$(sha "$path"); version=$("$path" --version 2>/dev/null || true); fi
+cargo=0
+if command -v cargo >/dev/null 2>&1 || [ -x "$HOME/.cargo/bin/cargo" ]; then cargo=1; fi
+find_manifest "$2" "$3"
+source=0; [ -z "$manifest" ] || source=1
+printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$os" "$arch" "$path" "$before" "$version" "$cargo" "$source"
+"#;
 
 const COPY: &str = r#"
 dir=$1; [ -n "$dir" ] || dir=$HOME/.local/bin
@@ -851,19 +931,14 @@ printf '%s\n' "$version"
 const BUILD: &str = r#"
 dir=$1; [ -n "$dir" ] || dir=$HOME/.local/bin
 safe "$dir"; safe "$dir/keel"
-repo=$2
-case "$repo" in "~/"*) repo=$HOME/${repo#\~/} ;; esac
-if [ -z "$repo" ]; then
-  if [ -d "$HOME/workspace/infra/keel" ]; then repo=$HOME/workspace/infra
-  else repo=$HOME/workspace/keel-workers/infra; fi
-fi
-safe "$repo"; safe "$repo/keel/Cargo.toml"
-[ -f "$repo/keel/Cargo.toml" ] || exit 27
+find_manifest "$2" "$4"
+[ -n "$manifest" ] || exit 27
+safe "$manifest"
 if command -v cargo >/dev/null 2>&1; then cargo_cmd=$(command -v cargo)
 else cargo_cmd=$HOME/.cargo/bin/cargo; fi
 [ -x "$cargo_cmd" ] || exit 28
 safe "$HOME/.keel"; safe "$HOME/.keel/build"
-"$cargo_cmd" build --release --locked --jobs 6 --manifest-path "$repo/keel/Cargo.toml" --target-dir "$HOME/.keel/build" >/dev/null || exit 29
+"$cargo_cmd" build --release --locked --jobs 6 --manifest-path "$manifest" --target-dir "$HOME/.keel/build" >/dev/null || exit 29
 source=$HOME/.keel/build/release/keel
 safe "$source"
 [ -f "$source" ] || exit 30
@@ -936,15 +1011,12 @@ fn apply_host(
             )?,
         )
     } else {
-        let source = options
-            .source_repo
-            .as_ref()
-            .map_or(String::new(), |p| p.display().to_string());
+        let source = source_repo(options)?;
         (
             String::new(),
             target.shell(
-                &format!("{SAFETY}{BUILD}"),
-                &[dir, &source, id],
+                &format!("{SAFETY}{SOURCE}{BUILD}"),
+                &[dir, &source, id, discover_flag(&host.connection)],
                 INSTALL_SECONDS,
             )?,
         )
@@ -1041,6 +1113,57 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn source_manifest_must_define_the_keel_package() -> Result<()> {
+        let temp = TempDir::new("keel-source")?;
+        let root = &temp.0;
+        let script = format!(
+            "{SAFETY}{SOURCE}\ncd \"$3\" || exit 9\nfind_manifest \"$1\" \"$2\"\nprintf %s \"$manifest\""
+        );
+        let find = |source: &str, discover: &str, cwd: &Path| -> Result<String> {
+            let cwd = cwd.to_string_lossy();
+            let output = Target::local().shell(&script, &[source, discover, &cwd], 10)?;
+            Ok(String::from_utf8(output)?)
+        };
+        for (folder, body) in [
+            ("standalone", "[package]\nname = \"keel\" # crate\n"),
+            ("monorepo", "[workspace]\nmembers = [\"keel\"]\n"),
+            (
+                "monorepo/keel",
+                "[ package ]\r\nversion = \"1.0.0\"\r\nname='keel'\r\n",
+            ),
+            (
+                "other",
+                "[package]\nname = \"other\"\n[[bin]]\nname = \"keel\"\n",
+            ),
+            ("prefixed", "[package]\nname = \"keel-extra\"\n"),
+        ] {
+            fs::create_dir_all(root.join(folder).join("src"))?;
+            fs::write(root.join(folder).join("Cargo.toml"), body)?;
+        }
+        for (folder, manifest) in [
+            ("standalone", Some("standalone/Cargo.toml")),
+            ("monorepo", Some("monorepo/keel/Cargo.toml")),
+            ("monorepo/keel", Some("monorepo/keel/Cargo.toml")),
+            ("other", None),
+            ("prefixed", None),
+            ("missing", None),
+        ] {
+            let expected =
+                manifest.map_or(String::new(), |path| root.join(path).display().to_string());
+            let source = root.join(folder).display().to_string();
+            assert_eq!(find(&source, "0", root)?, expected, "{folder}");
+        }
+        let nested = root.join("monorepo/src");
+        assert_eq!(
+            find("", "1", &nested)?,
+            root.join("monorepo/keel/Cargo.toml").display().to_string(),
+            "local discovery walks up from the current directory"
+        );
+        assert_eq!(find("", "0", &nested)?, "", "remote hosts never guess");
+        Ok(())
     }
 
     #[test]

@@ -976,8 +976,9 @@ impl TraceBatch {
 
     fn local(home: &Path) -> Self {
         let mut batch = Self::default();
-        let entries =
-            managed_fs::bounded_entries(&home.join(".keel/traces"), 512).unwrap_or_default();
+        let entries = keel::state_dir::for_home(home)
+            .and_then(|state| managed_fs::bounded_entries(&state.join("traces"), 512))
+            .unwrap_or_default();
         let mut files: Vec<_> = entries
             .into_iter()
             .filter_map(|entry| {
@@ -1048,7 +1049,7 @@ pub(crate) fn store_hub_batch(raw: &Value) -> Result<()> {
         bytes.push(b'\n');
     }
     ensure!(bytes.len() <= FILE_BYTES, "trace batch too large");
-    let dir = sessions::home()?.join(".keel/traces");
+    let dir = keel::state_dir::for_home(&sessions::home()?)?.join("traces");
     let _lock = managed_fs::lock_directory(&dir, true)?;
     // Stop at the reader's byte budget. Only the operator can retire old files.
     for index in 0..SCAN_BYTES / FILE_BYTES {
@@ -1165,7 +1166,14 @@ pub fn list_traces(fleet: Option<&Fleet>, limit: usize, project: Option<&str>) -
     let source = backend(fleet);
     let limit = limit.clamp(1, 50);
     let mut result = match source {
-        Mlflow => mlflow_list(fleet, limit),
+        Mlflow => {
+            let mut listing = mlflow_list(fleet, limit);
+            if let Some(fleet) = fleet {
+                let attempt = crate::tracing::latest_canary(fleet);
+                listing["canary"] = verify_canary(fleet, attempt.as_ref());
+            }
+            listing
+        }
         KeelHub if !local_primary(fleet) => json!({"status":"unavailable","traces":[]}),
         Local | KeelHub => local_list(limit, project, source == Local),
         Langfuse | Phoenix | Otlp => remote_read(fleet, None, limit),
@@ -1173,6 +1181,97 @@ pub fn list_traces(fleet: Option<&Fleet>, limit: usize, project: Option<&str>) -
     result["source_backend"] = json!(source);
     filter_project(&mut result, project);
     result
+}
+
+/// Bounded digest inventory. A full remote page is explicitly incomplete.
+pub(crate) fn retro_window(fleet: Option<&Fleet>, start: u64, end: u64) -> Value {
+    const LIMIT: usize = 1000;
+    let mut result = if backend(fleet) == schema::TracingBackend::Mlflow {
+        let mut result = mlflow_list(fleet, LIMIT);
+        if result["traces"]
+            .as_array()
+            .is_some_and(|rows| rows.len() >= LIMIT)
+        {
+            result["truncated"] = json!(true);
+        }
+        result
+    } else {
+        let read = || -> Result<Value> {
+            let home = sessions::home()?;
+            let path = home.join(".keel/traces");
+            if managed_fs::directory(&path)?.is_none() {
+                return Ok(json!({"status":"not_configured","traces":[]}));
+            }
+            let entries = managed_fs::complete_entries(&path, 512)?;
+            let Some(entries) = entries else {
+                return Ok(json!({"status":"ok","truncated":true,"traces":[]}));
+            };
+            let mut batch = TraceBatch::default();
+            let mut remaining = SCAN_BYTES;
+            let mut truncated = false;
+            for entry in entries {
+                let path = entry.path();
+                if !path.extension().is_some_and(|ext| ext == "jsonl") {
+                    continue;
+                }
+                let limit = FILE_BYTES.min(remaining);
+                let bytes = managed_fs::read_prefix(&path, limit + 1)?;
+                if bytes.len() > limit || batch.span_count >= MAX_BATCH_SPANS {
+                    truncated = true;
+                    break;
+                }
+                remaining = remaining.saturating_sub(bytes.len());
+                for line in bytes.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+                    if batch.span_count >= MAX_BATCH_SPANS {
+                        truncated = true;
+                        break;
+                    }
+                    batch.ingest(&serde_json::from_slice::<Value>(line)?, None);
+                }
+            }
+            truncated |= batch.traces.len() >= 256 || batch.span_count >= MAX_BATCH_SPANS;
+            Ok(json!({"status":"ok","truncated":truncated,"traces":batch.summaries()}))
+        };
+        read().unwrap_or_else(|_| json!({"status":"source_unavailable","traces":[]}))
+    };
+    retro_filter_window(&mut result, start, end);
+    result
+}
+
+pub(crate) fn retro_sessions(start: u64, end: u64) -> Value {
+    let read = || -> Result<Value> {
+        let home = sessions::home()?;
+        let (sessions, truncated) =
+            sessions::trace_sessions_coverage(&home, 256, MAX_SPANS, tool_label)?;
+        let rows: Vec<_> = sessions
+            .map(|session| {
+                let trace = session_trace(session);
+                let mut summary = summarize_trace(&trace, &trace_spans(&trace)).value;
+                summary["timestamp_ms"] = trace["timestamp_ms"].clone();
+                summary
+            })
+            .collect();
+        Ok(json!({"status":"ok","truncated":truncated,"traces":rows}))
+    };
+    let mut result = read().unwrap_or_else(|_| json!({"status":"source_unavailable","traces":[]}));
+    retro_filter_window(&mut result, start, end);
+    result
+}
+
+fn retro_filter_window(result: &mut Value, start: u64, end: u64) {
+    let undated = result["traces"].as_array().map_or(0, |rows| {
+        rows.iter()
+            .filter(|row| row["timestamp_ms"].as_u64().is_none())
+            .count()
+    });
+    result["undated"] = json!(undated);
+    if let Some(rows) = result["traces"].as_array_mut() {
+        rows.retain(|row| {
+            row["timestamp_ms"]
+                .as_u64()
+                .is_some_and(|time| time >= start && time < end)
+        });
+    }
 }
 
 pub fn get_trace_story(fleet: Option<&Fleet>, id: &str) -> Result<Value> {
@@ -1284,19 +1383,120 @@ fn remote_read(fleet: Option<&Fleet>, id: Option<&str>, limit: usize) -> Value {
     json!({"status":"ok","traces":rows})
 }
 
-fn mlflow_list(fleet: Option<&Fleet>, limit: usize) -> Value {
+fn reader_credentials_rejected() -> bool {
+    (credential("KEEL_MLFLOW_USERNAME", "MLFLOW_TRACKING_USERNAME").is_none()
+        || credential("KEEL_MLFLOW_PASSWORD", "MLFLOW_TRACKING_PASSWORD").is_none())
+        && credentials_file().is_err()
+}
+
+pub(crate) fn verify_canary(fleet: &Fleet, attempt: Option<&keel::canary::Attempt>) -> Value {
+    let Some(sent) = attempt.filter(|a| a.accepted) else {
+        return keel::canary::verification(attempt, &Value::Null);
+    };
+    let Some((base, experiment)) = endpoint(Some(fleet)) else {
+        return keel::canary::verification(attempt, &json!({"status":"unconfigured"}));
+    };
+    if reader_credentials_rejected() {
+        return keel::canary::verification(attempt, &json!({"status":"auth_required"}));
+    }
+    keel::canary::readback(sent, &base, &experiment, fetch)
+}
+
+fn mlflow_pages(
+    base: &str,
+    experiment: &str,
+    limit: usize,
+    mut read: impl FnMut(&str) -> Result<(u16, Value)>,
+) -> Result<(u16, Value)> {
+    let mut rows = Vec::new();
+    let mut token = String::new();
+    for _ in 0..10 {
+        let size = limit.saturating_sub(rows.len()).clamp(1, 100);
+        let mut url =
+            format!("{base}/api/2.0/mlflow/traces?experiment_ids={experiment}&max_results={size}");
+        if !token.is_empty() {
+            url.push_str("&page_token=");
+            url.push_str(&token);
+        }
+        let (code, raw) = read(&url)?;
+        if code != 200 {
+            return Ok((code, raw));
+        }
+        ensure!(
+            raw["traces"].is_null() || raw["traces"].is_array(),
+            "invalid MLflow traces response"
+        );
+        rows.extend(
+            raw["traces"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(size)
+                .cloned(),
+        );
+        let next = raw["next_page_token"].as_str().unwrap_or_default();
+        if next.is_empty() {
+            return Ok((200, json!({"traces":rows})));
+        }
+        ensure!(next.len() <= 4096, "MLflow page token too large");
+        token = next.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        if rows.len() >= limit {
+            break;
+        }
+    }
+    Ok((200, json!({"traces":rows,"next_page_token":token})))
+}
+
+#[cfg(test)]
+mod retro_reader_tests {
+    use super::*;
+
+    #[test]
+    fn retro_mlflow_empty_pages_and_bound() -> Result<()> {
+        let (_, empty) = mlflow_pages("https://example.invalid", "1", 1000, |_| {
+            Ok((200, json!({})))
+        })?;
+        assert_eq!(empty["traces"], json!([]));
+        let mut calls = 0;
+        let (_, pages) = mlflow_pages("https://example.invalid", "1", 1000, |url| {
+            calls += 1;
+            assert!(url.contains("max_results=100"));
+            Ok((
+                200,
+                if calls == 1 {
+                    assert!(!url.contains("page_token"));
+                    json!({"traces":[{"trace_id":"a"}],"next_page_token":"a+b"})
+                } else {
+                    assert!(url.contains("page_token=%61%2B%62"));
+                    json!({"traces":[{"trace_id":"b"}]})
+                },
+            ))
+        })?;
+        assert_eq!(calls, 2);
+        assert_eq!(pages["traces"].as_array().map(Vec::len), Some(2));
+        let mut calls = 0;
+        let (_, bounded) = mlflow_pages("https://example.invalid", "1", 1000, |_| {
+            calls += 1;
+            Ok((200, json!({"next_page_token":"repeat"})))
+        })?;
+        assert_eq!(calls, 10);
+        assert!(
+            bounded["next_page_token"]
+                .as_str()
+                .is_some_and(|token| !token.is_empty())
+        );
+        Ok(())
+    }
+}
+
+pub(crate) fn mlflow_list(fleet: Option<&Fleet>, limit: usize) -> Value {
     let Some((base, experiment)) = endpoint(fleet) else {
         return json!({"status":"unconfigured","traces":[]});
     };
-    if (credential("KEEL_MLFLOW_USERNAME", "MLFLOW_TRACKING_USERNAME").is_none()
-        || credential("KEEL_MLFLOW_PASSWORD", "MLFLOW_TRACKING_PASSWORD").is_none())
-        && credentials_file().is_err()
-    {
+    if reader_credentials_rejected() {
         return json!({"status":"auth_required","note":"credentials file rejected","traces":[],"setup_hint":SETUP_HINT});
     }
-    let url =
-        format!("{base}/api/2.0/mlflow/traces?experiment_ids={experiment}&max_results={limit}");
-    let Ok((code, raw)) = fetch(&url, true) else {
+    let Ok((code, raw)) = mlflow_pages(&base, &experiment, limit, |url| fetch(url, true)) else {
         return json!({"status":"unavailable","mlflow_ui_url":base,"traces":[]});
     };
     let traces = if code == 200 {
@@ -1317,7 +1517,14 @@ fn mlflow_list(fleet: Option<&Fleet>, limit: usize) -> Value {
     } else {
         Vec::new()
     };
-    let mut result = json!({"status":service_status(code),"mlflow_ui_url":base,"traces":traces});
+    let incomplete = raw["next_page_token"]
+        .as_str()
+        .is_some_and(|token| !token.is_empty())
+        || raw["traces"]
+            .as_array()
+            .is_some_and(|rows| rows.len() != traces.len());
+    let mut result = json!({"status":service_status(code),"mlflow_ui_url":base,"traces":traces,
+        "truncated":incomplete});
     if result["status"] == "auth_required" {
         result["setup_hint"] = json!(SETUP_HINT);
     }
@@ -1384,10 +1591,7 @@ fn mlflow_story(fleet: Option<&Fleet>, id: &str) -> Result<Value> {
     let Some((base, _)) = endpoint(fleet) else {
         return Ok(json!({"status":"unconfigured"}));
     };
-    if (credential("KEEL_MLFLOW_USERNAME", "MLFLOW_TRACKING_USERNAME").is_none()
-        || credential("KEEL_MLFLOW_PASSWORD", "MLFLOW_TRACKING_PASSWORD").is_none())
-        && credentials_file().is_err()
-    {
+    if reader_credentials_rejected() {
         return Ok(
             json!({"status":"auth_required","note":"credentials file rejected","setup_hint":SETUP_HINT}),
         );

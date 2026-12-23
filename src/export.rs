@@ -177,12 +177,10 @@ fn portable(fleet: &schema::Fleet, document: &mut Value) -> Result<()> {
             .get_mut("control_plane")
             .and_then(Value::as_mapping_mut)
         {
-            control.remove("omnigent_url");
-            alias(
-                control
-                    .get_mut("omnigent_host")
-                    .context("missing control host")?,
-            )?;
+            control.remove("url");
+            control.remove("label");
+            control.remove("adapter");
+            alias(control.get_mut("host").context("missing control host")?)?;
         }
         if let Some(tracing) = topology.get_mut("tracing").and_then(Value::as_mapping_mut) {
             alias(

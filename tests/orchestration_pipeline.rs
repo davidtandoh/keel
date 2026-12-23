@@ -97,7 +97,7 @@ fn markdown_digest_covers_exact_body_bytes() {
 
 use keel::pipeline::{
     Effect, Event, Gate, GateAdapter, GateContext, GateOutcome, PatternInputs, PatternProfile,
-    Phase, State, Work,
+    Phase, State, Work, detect_project_verify,
 };
 use serde_json::{Value, json};
 use std::{
@@ -159,8 +159,12 @@ impl Fixture {
     }
 
     fn metrics(&self, workers: u32, swap: u64) {
+        self.metrics_with_pressure(workers, swap, 0);
+    }
+
+    fn metrics_with_pressure(&self, workers: u32, swap: u64, psi: u8) {
         self.write("metrics", format!(
-            "hostname\tfixture\nos\tLinux\narch\tx86_64\nram_total_bytes\t17179869184\nram_used_bytes\t8589934592\nfree_disk_bytes\t1073741824000\nload_1m\t0.1\ncpu_cores\t8\nactive_workers\t{workers}\nswap_used_bytes\t{swap}\n"
+            "hostname\tfixture\nos\tLinux\narch\tx86_64\nram_total_bytes\t17179869184\nram_used_bytes\t8589934592\nfree_disk_bytes\t1073741824000\nload_1m\t0.1\ncpu_cores\t8\nactive_workers\t{workers}\npsi_some_avg10\t{psi}\nswap_used_bytes\t{swap}\n"
         ));
     }
 
@@ -228,7 +232,12 @@ fn dispatch_cli_applies_only_eligible_envelopes_with_origin_parity() {
         (0, 0, 80, false, true, "P2", "preempted_ci_budget"),
         (0, 0, 80, false, true, "P3", "preempted_ci_budget"),
     ] {
-        f.metrics(workers, swap);
+        let psi = match reason {
+            "governor_yellow" => 10,
+            "governor_red" => 25,
+            _ => 0,
+        };
+        f.metrics_with_pressure(workers, swap, psi);
         f.probe(quota, stale);
         f.fleet(preempt);
         let mut prior = None;
@@ -247,6 +256,8 @@ fn dispatch_cli_applies_only_eligible_envelopes_with_origin_parity() {
     }
     assert!(!f.0.join(".keel").exists());
     f.envelope("cli", "P1");
+    // Native pressure is quiet, so even a very large swap reading cannot hold dispatch.
+    f.metrics(0, 1_u64 << 40);
     let dry = f.run(&args, true);
     assert_eq!(dry["applied"], false);
     assert_eq!(dry["harness"]["command"], json!(["demo", "run"]));
@@ -686,7 +697,7 @@ fn custom_and_runtime_bounds_fail_closed() {
 fn gate_adapters_record_canonical_receipts_and_guard_merges() {
     let f = Fixture::new();
     f.write("review.html", "<p>Review</p>");
-    let lavish = [f.script("bin/publish", r#"test "$*" = '-- review.html'"#)];
+    let publisher = [f.script("bin/publish", r#"test "$*" = '-- review.html'"#)];
     let validation = [f.script(
         "bin/validate",
         r#"
@@ -697,9 +708,10 @@ printf '%s\n' '{"passed":true,"merged":false,"pr_url":"https://forge.example/rep
     )];
     let context = GateContext {
         repo: &f.0,
-        no_mistakes: Some(&validation),
-        lavish_publish: Some(&lavish),
-        lavish_artifact: Some(Path::new("review.html")),
+        validation: Some(&validation),
+        artifact_publish: Some(&publisher),
+        review_artifact: Some(Path::new("review.html")),
+        verify_cmd: None,
     };
     for (gate, outcome) in [
         (
@@ -707,11 +719,11 @@ printf '%s\n' '{"passed":true,"merged":false,"pr_url":"https://forge.example/rep
             GateOutcome::Passed,
         ),
         (
-            "{type: no_mistakes, open_pr: true, merge_authority: human_only}",
+            "{type: validation, open_pr: true, merge_authority: human_only}",
             GateOutcome::Passed,
         ),
         (
-            "{type: lavish, publish_html: true, require_owner_signoff: true}",
+            "{type: artifact_review, publish_html: true, require_owner_signoff: true}",
             GateOutcome::AwaitingHuman,
         ),
         (
@@ -742,13 +754,13 @@ printf '%s\n' '{"passed":true,"merged":false,"pr_url":"https://forge.example/rep
     );
     assert_eq!(fs::read(f.0.join(".keel/events.jsonl")).unwrap(), b"torn");
     assert!(
-        serde_yaml_ng::from_str::<Gate>("{type: no_mistakes, merge_authority: automated}").is_err()
+        serde_yaml_ng::from_str::<Gate>("{type: validation, merge_authority: automated}").is_err()
     );
     f.script(
         "bin/validate",
         r#"printf '%s\n' '{"passed":true,"merged":true}'"#,
     );
-    let gate: Gate = serde_yaml_ng::from_str("{type: no_mistakes}").unwrap();
+    let gate: Gate = serde_yaml_ng::from_str("{type: validation}").unwrap();
     assert_eq!(
         gate.evaluate("check", &context).unwrap().reason,
         "human_only_merge_violation"
@@ -756,13 +768,91 @@ printf '%s\n' '{"passed":true,"merged":false,"pr_url":"https://forge.example/rep
 }
 
 #[test]
+fn earlier_gate_names_and_mechanism_ids_still_parse() {
+    for (old, new) in [("no_mistakes", "validation"), ("lavish", "artifact_review")] {
+        let gate: Gate = serde_yaml_ng::from_str(&format!("{{type: {old}}}")).unwrap();
+        assert_eq!(serde_json::to_value(gate).unwrap()["type"], new);
+    }
+    for mechanism in Mechanism::PRESETS {
+        let pipeline = StagePipeline::resolve(mechanism, None, None).unwrap();
+        assert!(mechanism.matches(&pipeline.name));
+        assert!(mechanism.matches(serde_json::to_value(mechanism).unwrap().as_str().unwrap()));
+        assert!(!mechanism.matches("unknown"));
+        let yaml = serde_yaml_ng::to_string(&pipeline).unwrap();
+        assert!(!yaml.contains("cargo"), "{yaml}");
+    }
+}
+
+#[test]
+fn project_verify_prefers_the_configured_command_then_detects_one() {
+    let f = Fixture::new();
+    let repo = f.0.join("project");
+    fs::create_dir(&repo).unwrap();
+    let detect = || detect_project_verify(&repo).map(|argv| argv.join(" "));
+    assert_eq!(
+        detect().unwrap_err(),
+        "project_verify_unconfigured_configure_verify_cmd"
+    );
+    let write = |name: &str, body: &str| fs::write(repo.join(name), body).unwrap();
+    write(
+        "package.json",
+        r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
+    );
+    assert!(detect().is_err());
+    write("package.json", r#"{"scripts":{"test":"vitest"}}"#);
+    assert_eq!(detect().unwrap(), "npm run test");
+    write("pnpm-lock.yaml", "");
+    assert_eq!(detect().unwrap(), "pnpm run test");
+    write("Cargo.toml", "");
+    assert_eq!(
+        detect().unwrap_err(),
+        "project_verify_ambiguous_configure_verify_cmd"
+    );
+    write("Makefile", "check := 1\ntest: build\n");
+    assert_eq!(detect().unwrap(), "make test");
+    for name in ["package.json", "pnpm-lock.yaml", "Makefile"] {
+        fs::remove_file(repo.join(name)).unwrap();
+    }
+    assert_eq!(detect().unwrap(), "cargo test");
+    write("Cargo.lock", "");
+    assert_eq!(detect().unwrap(), "cargo test --locked");
+    for name in ["Cargo.toml", "Cargo.lock"] {
+        fs::remove_file(repo.join(name)).unwrap();
+    }
+    write("pyproject.toml", "");
+    assert_eq!(detect().unwrap(), "python3 -m pytest");
+    fs::remove_file(repo.join("pyproject.toml")).unwrap();
+
+    let gate: Gate = serde_yaml_ng::from_str("{type: project_verify}").unwrap();
+    let mut context = GateContext {
+        repo: &repo,
+        validation: None,
+        artifact_publish: None,
+        review_artifact: None,
+        verify_cmd: None,
+    };
+    let receipt = gate.evaluate("check", &context).unwrap();
+    assert_eq!(receipt.outcome, GateOutcome::Failed);
+    assert_eq!(
+        receipt.reason,
+        "project_verify_unconfigured_configure_verify_cmd"
+    );
+    context.verify_cmd = Some("test -d . && printf verified");
+    let receipt = gate.evaluate("check", &context).unwrap();
+    assert_eq!(receipt.outcome, GateOutcome::Passed, "{receipt:?}");
+    context.verify_cmd = Some("exit 3");
+    assert_eq!(gate.evaluate("check", &context).unwrap().exit_code, Some(3));
+}
+
+#[test]
 fn command_gate_limits_output_and_kills_timed_out_group() {
     let f = Fixture::new();
     let context = GateContext {
         repo: &f.0,
-        no_mistakes: None,
-        lavish_publish: None,
-        lavish_artifact: None,
+        validation: None,
+        artifact_publish: None,
+        review_artifact: None,
+        verify_cmd: None,
     };
     let cap = Gate::Command {
         run: [

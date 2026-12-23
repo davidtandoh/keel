@@ -36,17 +36,23 @@ hosts:
     profile: laptop
     connection: {kind: local}
     capabilities: [core, hygiene]
+    tags: [macos]
+    workspace_roots: [~/workspace]
     resources: {max_concurrent_workers: 4}
   mac-mini:
     profile: station
     connection: {kind: ssh, identity: mac-mini}
     capabilities: [core, hygiene, trace-store]
+    tags: [macos, ci]
+    workspace_roots: [~/workspace]
     resources: {max_concurrent_workers: 6}
     tracing_endpoint: https://mac-mini:4318
   linux-box:
     profile: linux-worker
     connection: {kind: ssh, identity: linux-box}
     capabilities: [core, hygiene]
+    tags: [linux, gpu, high-mem, ci]
+    workspace_roots: [/srv/projects]
     resources: {max_concurrent_workers: 8, red_swap_mb: 4096}
 topology:
   tracing:
@@ -90,6 +96,8 @@ enum Change {
     Bootstrap { sensor: &'static str, met: bool },
     ExperimentRun(Value),
     ExperimentPropose(Value),
+    BenchmarkPrepare,
+    BenchmarkRun,
     McpProposalDecide { proposal_id: String, approve: bool },
 }
 
@@ -113,6 +121,9 @@ pub struct DemoState {
     mcp_proposals: Vec<Value>,
     experiments: Vec<Value>,
     method_proposals: Vec<Value>,
+    benchmark_mode: std::cell::Cell<&'static str>,
+    benchmark_step: std::cell::Cell<u8>,
+    benchmark_prepared: bool,
     next_id: u64,
     plans: VecDeque<Pending>,
     receipts: VecDeque<Value>,
@@ -143,6 +154,9 @@ impl DemoState {
             mcp_proposals: seed_mcp_proposals(),
             experiments: seed_experiments(),
             method_proposals: seed_method_proposals(),
+            benchmark_mode: std::cell::Cell::new("after"),
+            benchmark_step: std::cell::Cell::new(0),
+            benchmark_prepared: true,
             next_id: 1,
             plans: VecDeque::new(),
             receipts: VecDeque::new(),
@@ -365,6 +379,8 @@ impl DemoState {
         }
         json!({
             "status": "ok",
+            "observed_utc": NOW,
+            "declared_hosts": HOSTS,
             "total_workers": roster.len(),
             "working": working,
             "idle": idle,
@@ -465,6 +481,18 @@ impl DemoState {
             "/api/control" => json!({"paused":false,"block_new":false,"revoke_l3":false}),
             "/api/jobs" => json!({"jobs":[]}),
             "/api/receipts" => json!({"receipts":self.receipts}),
+            "/api/notifications" => json!({
+                "enabled": false,
+                "role": "auto",
+                "coverage": "complete",
+                "unreachable_hosts": [],
+                "active_alerts_count": 0,
+                "unread_count": 0,
+                "quiet_hours_active": false,
+                "channels": [],
+                "events": [],
+                "receipts": []
+            }),
             "/api/actions" => catalog(),
             "/api/front-door" => json!({"status":"unconfigured","items":[]}),
             "/api/adapters/health" => json!({"adapters":adapters()}),
@@ -488,6 +516,9 @@ impl DemoState {
                 result
             }
             "/api/retro" => retro(&self.pinned),
+            "/api/patch-loops" => patch_loops_demo(),
+            "/api/context-hub/state" => context_hub_demo(),
+            "/api/on-demand-context" => on_demand_context_demo(),
             "/api/method" => method(&self.pack),
             "/api/method-evidence" => method_evidence(
                 &self.pack,
@@ -495,6 +526,7 @@ impl DemoState {
                 &self.method_proposals,
                 &self.pending_mcp_proposals(),
             ),
+            "/api/benchmarks" => self.benchmarks_payload(),
             "/api/setup/state" | "/api/setup" => self.setup(),
             "/api/security" => self.security(),
             "/api/doctor" => json!({
@@ -709,6 +741,25 @@ impl DemoState {
                     security::bootstrap_preview(&recipe),
                 )
             }
+            "benchmark.prepare" => {
+                let model = params["model"].as_str().unwrap_or("model-next");
+                keel::local_file::reject_secrets(model)?;
+                (
+                    "Check simulated local benchmark tasks (no model calls)",
+                    Change::BenchmarkPrepare,
+                    json!({"model": model, "model_calls": 0, "checked": 3, "spare": 2, "provenance": "demo_simulated"}),
+                )
+            }
+            "benchmark.run" => {
+                let suite_id = params["suite_id"].as_str().unwrap_or("demo-quick");
+                let plan_sha256 = params["plan_sha256"].as_str().unwrap_or("");
+                ensure!(plan_sha256.len() == 64, "invalid plan_sha256");
+                (
+                    "Start simulated personal model benchmark",
+                    Change::BenchmarkRun,
+                    json!({"suite_id": suite_id, "plan_sha256": plan_sha256, "provenance": "demo_simulated"}),
+                )
+            }
             "experiment.run" => {
                 let kind = params["kind"].as_str().context("missing kind")?;
                 ensure!(matches!(kind, "experiment" | "benchmark"), "invalid kind");
@@ -737,7 +788,7 @@ impl DemoState {
                 let result_card = json!({
                     "id": format!("demo-run-{}", self.next_id),
                     "title": format!("Simulated {kind}: {path}"),
-                    "provenance": if kind == "benchmark" { "synthetic" } else { "ablation" },
+                    "provenance": if kind == "benchmark" { "demo_synthetic" } else { "demo_simulated" },
                     "comparison": if kind == "benchmark" { "configuration" } else { "ablation" },
                     "sample_n": 6,
                     "arm_a": {"label": "Without test-repair", "planned": 3, "accepted": 2, "rate": 0.67, "median_ms": 8400, "median_retries": 2.0},
@@ -882,6 +933,17 @@ impl DemoState {
             Change::ExperimentRun(card) => {
                 self.experiments.push(card);
                 output = "Simulated paired experiment completed in demo session.";
+            }
+            Change::BenchmarkPrepare => {
+                self.benchmark_prepared = true;
+                self.benchmark_mode.set("before");
+                self.benchmark_step.set(0);
+                output = "Simulated task check complete: 3 ready, 2 spare. No model calls made.";
+            }
+            Change::BenchmarkRun => {
+                self.benchmark_mode.set("running");
+                self.benchmark_step.set(0);
+                output = "Simulated benchmark started in demo session.";
             }
             Change::ExperimentPropose(proposal) => {
                 if !self
@@ -1239,8 +1301,30 @@ fn projects() -> Value {
         ("keel", "Rust", "member_repo", "feat/security", 3, true, 96, 54, true, 0),
         ("gateway", "TypeScript", "member_repo", "feat/rate-limit", 2, false, 93, 48, true, 0),
         ("studio-web", "React", "member_repo", "main", 1, false, 95, 52, true, 0),
-    ].map(|(name, stack, kind, branch, worktrees, dirty, score, lines, has_tests, broken)| json!({
+    ].map(|(name, stack, kind, branch, worktrees, dirty, score, lines, has_tests, broken)| {
+        let repo_identity = format!("git.example.com/acme/{name}");
+        let host_repo_states = match name {
+            "gateway" => json!({
+                "macbook-pro": {"state": "present", "path": "~/workspace/gateway"},
+                "mac-mini": {"state": "present", "path": "~/workspace/gateway"},
+                "linux-box": {"state": "absent", "clone_path": "/srv/projects/gateway", "root": "/srv/projects"}
+            }),
+            "studio-web" => json!({
+                "macbook-pro": {"state": "present", "path": "~/workspace/studio-web"},
+                "mac-mini": {"state": "not_checked", "reason": "scan reached limit"},
+                "linux-box": {"state": "present", "path": "/srv/projects/studio-web"}
+            }),
+            _ => json!({
+                "macbook-pro": {"state": "present", "path": format!("~/workspace/{name}")},
+                "mac-mini": {"state": "present", "path": format!("~/workspace/{name}")},
+                "linux-box": {"state": "present", "path": format!("/srv/projects/{name}")}
+            }),
+        };
+        json!({
         "name":name,"path":format!("~/workspace/{name}"),"kind":kind,"health_score":score,
+        "repo_identity":repo_identity,
+        "remote_url":format!("https://{repo_identity}.git"),
+        "host_repo_states":host_repo_states,
         "delivery":{"branch":branch,"stack":[stack],"worktree_count":worktrees,"dirty":dirty,
             "recent_ci":{"conclusion":"success","name":"Checks"}},
         "context_hub":(kind=="member_repo").then_some("~/workspace/method-hub"),
@@ -1248,8 +1332,8 @@ fn projects() -> Value {
             "missing_sections":[],"placeholder_count":0},
         "catalog":{"kind":if kind=="context_hub" {"hub"} else {"service"},"system":"platform","lifecycle":"production"},
         "stage_0":{"instruction_file":"AGENTS.md","instruction_lines":lines,"under_100_lines":true,
-            "has_path_rules":true,"has_gate_script":true,"has_conformance_tests":has_tests,"has_lockfile":true,"broken_doc_links":broken}
-    }));
+            "has_docs":true,"has_tests":has_tests,"has_ci":true,"has_build":true,"has_lockfile":true,"has_gitignore":true,"broken_doc_links":broken}
+    })});
     json!({"projects":rows,"hubs":1})
 }
 
@@ -1377,6 +1461,373 @@ fn reason(id: &str) -> &'static str {
     }
 }
 
+fn patch_loops_demo() -> Value {
+    use keel::patch_loop::*;
+    let as_of_ms = parse_rfc3339_ms(NOW).unwrap_or(1_893_456_000_000);
+    let mk_edit = |id: &str, task: &str, path: &str, anchor: &str, content: &str, ts: i64| Event {
+        event_id: id.to_owned(),
+        dedup_id: None,
+        task_id: task.to_owned(),
+        task_link: TaskLink::Explicit,
+        source: EventSource::Transcript,
+        observed_at_ms: ts,
+        kind: EventKind::Edit {
+            repo: "demo-app".to_owned(),
+            path: path.to_owned(),
+            region_anchor: anchor.to_owned(),
+            content_digest: content.to_owned(),
+            is_check_file: false,
+        },
+    };
+    let mk_fail = |id: &str, task: &str, check: &str, sig: &str, ts: i64| Event {
+        event_id: id.to_owned(),
+        dedup_id: None,
+        task_id: task.to_owned(),
+        task_link: TaskLink::Explicit,
+        source: EventSource::Receipt,
+        observed_at_ms: ts,
+        kind: EventKind::CheckResult {
+            check_key: check.to_owned(),
+            passed: false,
+            failure_signature: Some(sig.to_owned()),
+            failure_text: None,
+            tree_state: None,
+            skipped: false,
+        },
+    };
+    let t0 = as_of_ms - 3_600_000;
+    let events = vec![
+        mk_edit("ev-1", "task-17", "src/parse/date.rs", "anchor-a", "v1", t0),
+        mk_fail(
+            "ev-2",
+            "task-17",
+            "date_roundtrip",
+            "sig-date-parse",
+            t0 + 10_000,
+        ),
+        mk_edit(
+            "ev-3",
+            "task-17",
+            "src/parse/date.rs",
+            "anchor-a",
+            "v2",
+            t0 + 20_000,
+        ),
+        mk_fail(
+            "ev-4",
+            "task-17",
+            "date_roundtrip",
+            "sig-date-parse",
+            t0 + 30_000,
+        ),
+        mk_edit(
+            "ev-5",
+            "task-17",
+            "src/parse/date.rs",
+            "anchor-a",
+            "v1",
+            t0 + 40_000,
+        ),
+        mk_fail(
+            "ev-6",
+            "task-17",
+            "date_roundtrip",
+            "sig-date-parse",
+            t0 + 50_000,
+        ),
+        mk_edit(
+            "ev-7",
+            "task-17",
+            "src/parse/date.rs",
+            "anchor-a",
+            "v2",
+            t0 + 60_000,
+        ),
+        mk_edit("ev-8", "task-22", "src/parse/date.rs", "anchor-b", "a", t0),
+        mk_fail(
+            "ev-9",
+            "task-22",
+            "date_roundtrip",
+            "sig-date-parse",
+            t0 + 10_000,
+        ),
+        mk_edit(
+            "ev-10",
+            "task-22",
+            "src/parse/date.rs",
+            "anchor-b",
+            "b",
+            t0 + 20_000,
+        ),
+        mk_fail(
+            "ev-11",
+            "task-22",
+            "date_roundtrip",
+            "sig-date-parse",
+            t0 + 30_000,
+        ),
+        mk_edit(
+            "ev-12",
+            "task-22",
+            "src/parse/date.rs",
+            "anchor-b",
+            "a",
+            t0 + 40_000,
+        ),
+        mk_fail(
+            "ev-13",
+            "task-22",
+            "date_roundtrip",
+            "sig-date-parse",
+            t0 + 50_000,
+        ),
+        mk_edit(
+            "ev-14",
+            "task-22",
+            "src/parse/date.rs",
+            "anchor-b",
+            "b",
+            t0 + 60_000,
+        ),
+    ];
+    let commits: Vec<HotspotCommit> = (0..5)
+        .map(|i| HotspotCommit {
+            commit_id: format!("c{i}"),
+            committed_at_ms: as_of_ms - (i + 1) * 86_400_000 / 2,
+            is_merge: false,
+            files: vec![
+                HotspotFileChange {
+                    path: "src/parse/date.rs".to_owned(),
+                    renamed_from: None,
+                    added: 18,
+                    deleted: 12,
+                    binary: false,
+                    vendored: false,
+                    generated: false,
+                },
+                HotspotFileChange {
+                    path: "src/parse/format.rs".to_owned(),
+                    renamed_from: None,
+                    added: 6,
+                    deleted: 4,
+                    binary: false,
+                    vendored: false,
+                    generated: false,
+                },
+            ],
+        })
+        .collect();
+    let report = classify_report(
+        &events,
+        &CoverageInput::all_observed(),
+        &commits,
+        &["src/parse/date.rs".to_owned()],
+        as_of_ms,
+        &PatchLoopConfig::default(),
+        b"keel-demo-key",
+        &InterventionPolicy::default(),
+    );
+    let mut val = json!(report);
+    val["provenance"] = json!("demo_simulated");
+    val
+}
+
+fn context_hub_demo() -> Value {
+    json!({
+        "hubs": [{
+            "project_id": "demo-method-hub",
+            "name": "method-hub",
+            "hub_repo": "https://git.example.invalid/org/method-hub.git",
+            "approved_revision": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+            "lifecycle": "active",
+            "context_health": "valid",
+            "members": {
+                "keel": {"repo": "https://git.example.invalid/org/keel.git"},
+                "gateway": {"repo": "https://git.example.invalid/org/gateway.git"}
+            },
+            "suggested_members": {},
+            "document_scope": [
+                {"role": "overview", "path": "context.md"},
+                {"role": "decisions", "path": "adr"},
+                {"role": "specs", "path": "docs/specs"}
+            ],
+            "access": null,
+            "eligibility": {"reads": true, "sync": true}
+        }],
+        "links": [],
+        "pending_plans": [],
+        "provenance": "demo_simulated"
+    })
+}
+
+fn on_demand_context_demo() -> Value {
+    use keel::on_demand_context::*;
+    let core = check_core_budget(
+        &[
+            CoreSection {
+                id: "core-00-safety".into(),
+                label: "safety-and-verification".into(),
+                content: (0..18)
+                    .map(|i| format!("Safety rule {i}: verify before claiming done."))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                is_mandatory_control: true,
+                imported_from: None,
+            },
+            CoreSection {
+                id: "core-01-routing".into(),
+                label: "routing-table".into(),
+                content: (0..14)
+                    .map(|i| format!("Route {i}: lookup decisions on demand via Spec 56 pin."))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                is_mandatory_control: false,
+                imported_from: Some("imported".into()),
+            },
+        ],
+        &CoreBudgetConfig {
+            required_controls: vec!["safety-and-verification".into()],
+            ..CoreBudgetConfig::default()
+        },
+    );
+    let prefix = render_ordered_prompt(
+        &[
+            PromptSegment {
+                kind: PromptSegmentKind::ToolDefinitions,
+                id: "tools".into(),
+                content: "tool_lookup, tool_read, tool_edit, tool_check\n".repeat(12),
+            },
+            PromptSegment {
+                kind: PromptSegmentKind::CoreRules,
+                id: "core".into(),
+                content: "Keep core minimal and byte-stable.\n".repeat(20),
+            },
+            PromptSegment {
+                kind: PromptSegmentKind::TaskText,
+                id: "task".into(),
+                content: "Task: update retry backoff in queue handler.\n".repeat(8),
+            },
+            PromptSegment {
+                kind: PromptSegmentKind::OnDemandLookup,
+                id: "lookup".into(),
+                content: "Bounded Spec 56 excerpt: exponential backoff cap 30s.\n".repeat(6),
+            },
+        ],
+        &[],
+    );
+    let context_report = build_context_report(&ContextTraceInput {
+        trace_id: "demo-on-demand-01".into(),
+        source: Some("demo_seed".into()),
+        instruction_bytes_loaded: Some(core.total_bytes),
+        loaded_section_ids: vec!["core-00-safety".into(), "core-01-routing".into()],
+        declared_cache_ttl_seconds: Some(300),
+        verified_tasks: 2,
+        total_cost_microdollars: Some(420_000),
+        turns: vec![
+            ContextTurn {
+                turn_id: "t1".into(),
+                usage: UsageInput {
+                    uncached_input: Some(1_800),
+                    cache_read: Some(0),
+                    cache_write: Some(2_400),
+                    reported_input_total: None,
+                    includes_cache_in_total: Some(false),
+                },
+                prefix_digest: Some(prefix.prefix_digest.clone()),
+                reads: vec![FileReadRecord {
+                    path: "src/queue.rs".into(),
+                    content_digest: "abc123".into(),
+                    range_start: Some(0),
+                    range_end: Some(120),
+                }],
+                compaction_after: false,
+                has_edit_or_check: false,
+                inline_output_bytes: vec![2_048],
+                idle_gap_seconds: Some(30),
+                observed_section_ids: vec!["core-01-routing".into()],
+            },
+            ContextTurn {
+                turn_id: "t2".into(),
+                usage: UsageInput {
+                    uncached_input: Some(600),
+                    cache_read: Some(3_900),
+                    cache_write: Some(0),
+                    reported_input_total: None,
+                    includes_cache_in_total: Some(false),
+                },
+                prefix_digest: Some(prefix.prefix_digest.clone()),
+                reads: vec![FileReadRecord {
+                    path: "src/queue.rs".into(),
+                    content_digest: "abc123".into(),
+                    range_start: Some(0),
+                    range_end: Some(120),
+                }],
+                compaction_after: false,
+                has_edit_or_check: true,
+                inline_output_bytes: vec![20_480],
+                idle_gap_seconds: Some(45),
+                observed_section_ids: vec!["core-00-safety".into()],
+            },
+        ],
+    });
+    json!({
+        "schema": SUMMARY_SCHEMA,
+        "status": "available",
+        "provenance": "demo_simulated",
+        "retrieval_contract": "spec56_pinned_snapshot_receipt_0o600",
+        "budgets": {
+            "core_max_lines": CORE_MAX_LINES,
+            "core_max_bytes": CORE_MAX_BYTES,
+            "core_max_estimated_tokens": CORE_MAX_ESTIMATED_TOKENS,
+            "scoped_rule_max_estimated_tokens": SCOPED_RULE_MAX_ESTIMATED_TOKENS,
+            "lookup_default_max_tokens": LOOKUP_DEFAULT_MAX_TOKENS,
+            "lookup_hard_max_tokens": LOOKUP_HARD_MAX_TOKENS,
+            "read_default_max_tokens": READ_DEFAULT_MAX_TOKENS,
+            "read_hard_max_tokens": READ_HARD_MAX_TOKENS,
+            "task_default_max_tokens": TASK_DEFAULT_MAX_TOKENS,
+            "large_output_threshold_bytes": LARGE_OUTPUT_THRESHOLD_BYTES,
+        },
+        "reports": [{
+            "trace_id": context_report.trace_id,
+            "core_budget": {
+                "total_lines": core.total_lines,
+                "max_lines": core.max_lines,
+                "total_bytes": core.total_bytes,
+                "max_bytes": core.max_bytes,
+                "estimated_tokens": core.estimated_tokens,
+                "passed": core.passed,
+                "volatile_findings": core.volatile_findings.len(),
+            },
+            "prefix": {
+                "renderer_version": prefix.renderer_version,
+                "prefix_bytes": prefix.prefix_bytes,
+                "variable_bytes": prefix.variable_bytes,
+                "cacheable_prefix_ratio": prefix.cacheable_prefix_ratio,
+                "prefix_digest": &prefix.prefix_digest[..16],
+                "volatile_findings": prefix.volatile_findings.len(),
+            },
+            "retrieval": {
+                "answered": 3,
+                "abstained": 1,
+                "denied": 0,
+                "receipt_mode": "0o600",
+            },
+            "context_report": context_report,
+            "evaluation": {
+                "verdict": "insufficient_evidence",
+                "proposal_eligible": false,
+                "tasks_observed": 2,
+                "min_tasks_required": EVAL_MIN_TASKS,
+            },
+        }],
+        "limitations": [
+            "Token estimates use ceil(UTF-8 bytes / 4) and are labelled estimated.",
+            "Lookup and read reuse Spec 56 pinned snapshots, grants and 0o600 receipts.",
+            "Savings count only beside verified success in a paired evaluation."
+        ],
+    })
+}
+
 fn retro(pinned: &BTreeSet<String>) -> Value {
     let mut findings = Vec::new();
     for row in &TRACES {
@@ -1397,7 +1848,13 @@ fn retro(pinned: &BTreeSet<String>) -> Value {
     }
     let total = findings.len();
     let tiers = json!({"code_guard":3,"skill_edit":total-3});
-    json!({"status":"ok","ratchet":{"total_findings":total,"code_guard_pct":300/total,
+    let resolvable_trace_ids: Vec<&str> = findings
+        .iter()
+        .filter_map(|row| row["trace_id"].as_str())
+        .collect();
+    json!({"status":"ok","generated_utc":NOW,"provenance":"demo_simulated",
+        "resolvable_trace_ids":resolvable_trace_ids,
+        "ratchet":{"total_findings":total,"code_guard_pct":300/total,
         "tiers":tiers,"proposals":[],"projects_seen":2,"recent_session_count":5},
         "eval":{"total_cases":total,"verified_fixes":3,"open_findings":total-3,"by_category":tiers,"pass_rate_pct":300/total},
         "findings_recent":findings,"skill_attributions":[{"skill":"test-repair","status":"review_needed",
@@ -1495,10 +1952,10 @@ fn method(pack: &method_pack::Pack) -> Value {
             "path":"~/workspace/method-kit/AGENTS.md","lines":lines,"bytes":lines*46,"sync_status":"synced",
             "has_managed_markers":true,"headings":["Engineering rules","Skill index"]})),
         "rules":[{"name":"testing","globs":["tests/**"],"harnesses":HARNESSES,"summary":"Test behavior at boundaries"}],
-        "hooks":[{"stage":"Stop","name":"ci","wired_harnesses":HARNESSES,"command":"cargo test"}],
+        "hooks":[{"stage":"Stop","role":"guard","name":"ci","wired_harnesses":HARNESSES,"command":"cargo test"}],
         "playbooks":[{"name":"Delivery","description":"Verify a change"}],"packs":[{"name":"Quiet Craft","description":"Interface design"}],
         "subagents":[],"harness_profiles":[],"trigger_count":4,"mapped_skills":SKILLS.map(|(id,_)|id),
-        "telemetry_sources":HARNESSES,"telemetry_coverage":{"summary":"3 hosts · 4 harnesses","is_partial":false,
+        "telemetry_sources":HARNESSES,"telemetry_coverage":{"summary":"3/3 hosts sampled; 48 sessions scanned (simulated demo)","is_partial":false,
             "hosts_sampled":3,"hosts_total":3,"hosts_missing":[],"sessions_scanned":48,"window_days":30,"stale_hosts":[],"incomplete_hosts":[]}})
 }
 
@@ -1537,11 +1994,249 @@ fn seed_mcp_proposals() -> Vec<Value> {
     ]
 }
 
+fn seed_benchmark_verdicts() -> Vec<Value> {
+    let hold_tasks = json!([
+        {
+            "id": "sample-api-timeout",
+            "title": "Allow overhead in session ensure timeout",
+            "repo": "sample-api",
+            "source": "repo_history",
+            "test_kind": "pytest",
+            "baseline": "passed",
+            "challenger": "passed"
+        },
+        {
+            "id": "sample-kit-nudge",
+            "title": "Skip refresh nudge in validation worktrees",
+            "repo": "sample-kit",
+            "source": "repo_history",
+            "test_kind": "python_unittest",
+            "baseline": "passed",
+            "challenger": "failed"
+        },
+        {
+            "id": "sample-tools-cwd",
+            "title": "Run cache cleanup commands from home directory",
+            "repo": "sample-tools",
+            "source": "repo_history",
+            "test_kind": "python_unittest",
+            "baseline": "passed",
+            "challenger": "passed"
+        }
+    ]);
+    vec![
+        json!({
+            "id": "demo-hold-quick",
+            "profile": "quick",
+            "rules_version": keel::benchmark::verdict::RULES_VERSION,
+            "provenance": "demo_simulated",
+            "comparison": "model",
+            "baseline": "model-current",
+            "challenger": "model-next",
+            "harness": "claude",
+            "enforces_cost_cap": true,
+            "cost_limit_mode": "enforced",
+            "plan_sha256": sha256(b"demo-hold-quick-plan"),
+            "verdict": "hold",
+            "reason": "more_lost_than_won",
+            "headline": "Hold your current model",
+            "can_propose": false,
+            "valid_pairs": 3,
+            "informative_tasks": 3,
+            "timeouts": 0,
+            "cost_cap_stops": 0,
+            "refused_commands": 6,
+            "total_usd_list_price": 3.76,
+            "ceiling_usd": 7.50,
+            "elapsed_seconds": 225,
+            "deadline_seconds": 450,
+            "arms": {
+                "baseline": {"label": "model-current", "passed": 3, "planned": 3, "median_seconds": 41, "retries": 4, "tokens": 4564000, "cost_usd": 1.70},
+                "challenger": {"label": "model-next", "passed": 2, "planned": 3, "median_seconds": 30, "retries": 7, "tokens": 6780000, "cost_usd": 2.06}
+            },
+            "tasks": hold_tasks,
+            "cli_command": "keel benchmark try model-next --against model-current --demo"
+        }),
+        json!({
+            "id": "demo-promising-quick",
+            "profile": "quick",
+            "rules_version": keel::benchmark::verdict::RULES_VERSION,
+            "provenance": "demo_simulated",
+            "comparison": "model",
+            "baseline": "model-current",
+            "challenger": "model-candidate-b",
+            "harness": "claude",
+            "enforces_cost_cap": true,
+            "cost_limit_mode": "enforced",
+            "plan_sha256": sha256(b"demo-promising-quick-plan"),
+            "verdict": "inconclusive",
+            "reason": "promising",
+            "headline": "Promising on your work",
+            "can_propose": false,
+            "valid_pairs": 3,
+            "informative_tasks": 3,
+            "timeouts": 0,
+            "cost_cap_stops": 0,
+            "total_usd_list_price": 3.12,
+            "ceiling_usd": 7.50,
+            "elapsed_seconds": 178,
+            "deadline_seconds": 450,
+            "arms": {
+                "baseline": {"label": "model-current", "passed": 2, "planned": 3, "median_seconds": 72, "retries": 3, "tokens": 412000, "cost_usd": 1.54},
+                "challenger": {"label": "model-candidate-b", "passed": 3, "planned": 3, "median_seconds": 58, "retries": 1, "tokens": 298000, "cost_usd": 1.58}
+            },
+            "tasks": [
+                {"id": "sample-queue", "title": "Fix retry loop in queue worker", "repo": "sample-api", "source": "session", "test_kind": "pytest", "baseline": "failed", "challenger": "passed"},
+                {"id": "sample-tokens", "title": "Reject expired session tokens", "repo": "sample-api", "source": "session", "test_kind": "pytest", "baseline": "passed", "challenger": "passed"},
+                {"id": "sample-export", "title": "Add pagination to CSV export", "repo": "sample-web", "source": "repo_history", "test_kind": "vitest", "baseline": "passed", "challenger": "passed"}
+            ],
+            "cli_command": "keel benchmark try model-candidate-b --against model-current --demo"
+        }),
+        json!({
+            "id": "demo-inconclusive-unknown-cost",
+            "profile": "quick",
+            "rules_version": keel::benchmark::verdict::RULES_VERSION,
+            "provenance": "demo_simulated",
+            "comparison": "model",
+            "baseline": "model-current",
+            "challenger": "model-candidate-c",
+            "harness": "codex",
+            "enforces_cost_cap": false,
+            "cost_limit_mode": "Time-limited. This harness does not cap cost.",
+            "plan_sha256": sha256(b"demo-inconclusive-quick-plan"),
+            "verdict": "inconclusive",
+            "reason": "not_enough_evidence",
+            "headline": "Not enough evidence",
+            "can_propose": false,
+            "valid_pairs": 2,
+            "informative_tasks": 2,
+            "timeouts": 1,
+            "cost_cap_stops": 0,
+            "total_usd_list_price": Value::Null,
+            "ceiling_usd": 7.50,
+            "elapsed_seconds": 310,
+            "deadline_seconds": 450,
+            "arms": {
+                "baseline": {"label": "model-current", "passed": 2, "planned": 3, "median_seconds": 66, "retries": 2, "tokens": Value::Null, "cost_usd": Value::Null},
+                "challenger": {"label": "model-candidate-c", "passed": 1, "planned": 3, "median_seconds": 84, "retries": 3, "tokens": Value::Null, "cost_usd": Value::Null}
+            },
+            "tasks": [
+                {"id": "sample-cache", "title": "Invalidate stale cache entry on write", "repo": "sample-api", "source": "session", "test_kind": "pytest", "baseline": "passed", "challenger": "timed_out"},
+                {"id": "sample-filter", "title": "Handle empty tag filter safely", "repo": "sample-tools", "source": "repo_history", "test_kind": "python_unittest", "baseline": "passed", "challenger": "passed"},
+                {"id": "sample-parse", "title": "Reject duplicate query keys", "repo": "sample-api", "source": "repo_history", "test_kind": "pytest", "baseline": "failed", "challenger": "failed"}
+            ],
+            "cli_command": "keel benchmark try model-candidate-c --harness codex --demo"
+        }),
+    ]
+}
+
+impl DemoState {
+    fn benchmarks_payload(&self) -> Value {
+        use keel::benchmark::harness::HarnessKind;
+        use keel::benchmark::verdict::{Profile, RULES_VERSION};
+
+        let history = seed_benchmark_verdicts();
+        let quick = Profile::Quick.limits();
+        let thorough = Profile::Thorough.limits();
+        let harnesses: Vec<Value> = [HarnessKind::Claude, HarnessKind::Codex]
+            .into_iter()
+            .map(|h| {
+                let caps = h.capabilities();
+                json!({
+                    "id": h.as_str(),
+                    "enforces_cost_cap": caps.enforces_cost_cap,
+                    "cost_label": caps.cost_label,
+                    "mcp_disabled": caps.mcp_disabled,
+                    "no_session_persistence_flag": caps.no_session_persistence_flag,
+                    "sign_in_command": caps.sign_in_command,
+                })
+            })
+            .collect();
+
+        // Advance progress strictly one step per status request, never by wall clock.
+        if self.benchmark_mode.get() == "running" {
+            let next = self.benchmark_step.get().saturating_add(1);
+            if next >= 4 {
+                self.benchmark_mode.set("after");
+                self.benchmark_step.set(0);
+            } else {
+                self.benchmark_step.set(next);
+            }
+        }
+        let step = self.benchmark_step.get();
+        let mode = self.benchmark_mode.get();
+        let running_tasks = json!([
+            {
+                "id": "sample-api-timeout",
+                "title": "Allow overhead in session ensure timeout",
+                "repo": "sample-api",
+                "source": "repo_history",
+                "test_kind": "pytest",
+                "baseline": if step >= 2 { "passed" } else if step >= 1 { "working" } else { "waiting" },
+                "challenger": if step >= 2 { "passed" } else if step >= 1 { "working" } else { "waiting" }
+            },
+            {
+                "id": "sample-kit-nudge",
+                "title": "Skip refresh nudge in validation worktrees",
+                "repo": "sample-kit",
+                "source": "repo_history",
+                "test_kind": "python_unittest",
+                "baseline": if step >= 3 { "passed" } else if step >= 2 { "working" } else { "waiting" },
+                "challenger": if step >= 3 { "failed" } else if step >= 2 { "working" } else { "waiting" }
+            },
+            {
+                "id": "sample-tools-cwd",
+                "title": "Run cache cleanup commands from home directory",
+                "repo": "sample-tools",
+                "source": "repo_history",
+                "test_kind": "python_unittest",
+                "baseline": if step >= 4 { "passed" } else if step >= 3 { "working" } else { "waiting" },
+                "challenger": if step >= 4 { "passed" } else if step >= 3 { "working" } else { "waiting" }
+            }
+        ]);
+
+        json!({
+            "version": 1,
+            "provenance": "demo_simulated",
+            "rules_version": RULES_VERSION,
+            "state": mode,
+            "prepared": self.benchmark_prepared,
+            "suite_id": "demo-quick",
+            "plan_sha256": sha256(b"demo-hold-quick-plan"),
+            "baseline": "model-current",
+            "baseline_share": "62% of your last 30 days",
+            "challenger": "model-next",
+            "harnesses": harnesses,
+            "checked_tasks": history[0]["tasks"],
+            "running_tasks": running_tasks,
+            "step": step,
+            "candidates_total": 5,
+            "rejection_reasons": [
+                {"reason": "under_specified", "count": 16},
+                {"reason": "dependencies_missing", "count": 7},
+                {"reason": "too_slow", "count": 3}
+            ],
+            "limits": {
+                "quick": quick,
+                "thorough": thorough,
+            },
+            "active_job": if mode == "running" {
+                json!({"job_id": "demo-bench-01", "status": "running", "elapsed_seconds": u64::from(step) * 56})
+            } else {
+                Value::Null
+            },
+            "latest": history[0],
+            "history": history,
+            "read_only": true,
+        })
+    }
+}
+
 fn seed_experiments() -> Vec<Value> {
     vec![json!({
         "id": "checks",
         "title": "Focused checks before retries",
-        "provenance": "ablation",
+        "provenance": "demo_simulated",
         "sample_n": 20,
         "arm_a": {"label": "Without test-repair", "planned": 20, "accepted": 14, "rate": 0.7, "median_ms": 9200, "median_retries": 2.0},
         "arm_b": {"label": "With test-repair", "planned": 20, "accepted": 18, "rate": 0.9, "median_ms": 6400, "median_retries": 1.0},
@@ -1568,6 +2263,30 @@ fn seed_method_proposals() -> Vec<Value> {
     })]
 }
 
+fn demo_advisor_budget(
+    est_in: u32,
+    max_out: u32,
+    est_max: u64,
+    obs_in: u32,
+    obs_out: u32,
+    obs_cost: u64,
+) -> Value {
+    json!({
+        "provider": "openai",
+        "model": "gpt-4.1-mini",
+        "endpoint_origin": "https://api.openai.com",
+        "max_tokens": 2048,
+        "max_cost_microdollars": 50000,
+        "estimated_input_tokens": est_in,
+        "max_output_tokens": max_out,
+        "estimated_max_cost_microdollars": est_max,
+        "observed_input_tokens": obs_in,
+        "observed_output_tokens": obs_out,
+        "observed_cost_microdollars": obs_cost,
+        "budget_enforced": true
+    })
+}
+
 fn method_evidence(
     pack: &method_pack::Pack,
     experiments: &[Value],
@@ -1575,10 +2294,84 @@ fn method_evidence(
     mcp_proposals: &[Value],
 ) -> Value {
     json!({
+        "provenance": "demo_simulated",
         "pack": pack,
         "experiments": experiments,
         "proposals": proposals,
         "mcp_proposals": mcp_proposals,
+        "effectiveness": {
+            "version": 1,
+            "status": "ok",
+            "attention_tracking_default": "off",
+            "min_tasks_per_arm": 5,
+            "reports": [{
+                "recommendations_enabled": false,
+                "baseline": {
+                    "cohort_id": "demo-wk-12",
+                    "tasks_total": 6,
+                    "verified_outcomes": 5,
+                    "total_rework": 1,
+                    "defect_rate": {"numerator": 0, "denominator": 6, "rate": 0.0},
+                    "verified_outcomes_per_human_hour": null,
+                    "headline_suppressed_reasons": ["attention_tracking_disabled"],
+                    "attention_coverage": {"enabled": false, "tasks_covered": 0, "tasks_total": 6}
+                }
+            }]
+        },
+        "benchmark_discovery": {
+            "version": 1,
+            "status": "ok",
+            "advisor_mode": "live_advisor_validated",
+            "advisor_budget_enforced": true,
+            "reports": [
+                {
+                    "window_id": "demo-win-1",
+                    "source_revision": "demo-rev-1",
+                    "advisor_mode": "live_advisor_validated",
+                    "coverage": {"state": "complete"},
+                    "split_manifest": {
+                        "sealed_holdout_ids": ["demo-t-9", "demo-t-10"],
+                        "retired_holdout_families": []
+                    },
+                    "advisor_validation": {
+                        "accepted": true,
+                        "rejected_reasons": [],
+                        "recomputed_affected_count": 4
+                    },
+                    "advisor_budget": demo_advisor_budget(240, 1808, 28320, 248, 142, 3370),
+                    "proposed_comparison": {
+                        "pattern_key": "narrow_verify",
+                        "status": "advisory_ready",
+                        "execution_authorized": false,
+                        "auto_schedule": false,
+                        "jobs_started": 0
+                    }
+                },
+                {
+                    "window_id": "demo-win-2",
+                    "source_revision": "demo-rev-2",
+                    "advisor_mode": "live_advisor_rejected",
+                    "coverage": {"state": "complete"},
+                    "split_manifest": {
+                        "sealed_holdout_ids": ["demo-t-11"],
+                        "retired_holdout_families": [{"family": "demo-fam-old"}]
+                    },
+                    "advisor_validation": {
+                        "accepted": false,
+                        "rejected_reasons": ["inflated_or_mismatched_count"],
+                        "recomputed_affected_count": 3
+                    },
+                    "advisor_budget": demo_advisor_budget(210, 1838, 28620, 215, 120, 2875),
+                    "proposed_comparison": {
+                        "pattern_key": "retry_loop",
+                        "status": "advisory_ready",
+                        "execution_authorized": false,
+                        "auto_schedule": false,
+                        "jobs_started": 0
+                    }
+                }
+            ]
+        },
     })
 }
 
@@ -1603,4 +2396,42 @@ fn slo() -> Value {
         }
     }
     json!(evaluator.report())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_method_hooks_experiments_and_retro_carry_accurate_role_and_provenance() {
+        let pack = seed_pack();
+        let method_val = method(&pack);
+        assert_eq!(method_val["hooks"][0]["name"], "ci");
+        assert_eq!(method_val["hooks"][0]["role"], "guard");
+        assert!(
+            method_val["telemetry_coverage"]["summary"]
+                .as_str()
+                .unwrap()
+                .contains("simulated demo")
+        );
+
+        let exps = seed_experiments();
+        assert_eq!(exps[0]["provenance"], "demo_simulated");
+        assert_ne!(exps[0]["provenance"], "ablation");
+
+        let evidence = method_evidence(&pack, &exps, &[], &[]);
+        assert_eq!(evidence["provenance"], "demo_simulated");
+        assert!(!evidence["status"].is_string());
+
+        let retro_val = retro(&BTreeSet::new());
+        assert_eq!(retro_val["generated_utc"], NOW);
+        assert_eq!(retro_val["provenance"], "demo_simulated");
+        assert!(retro_val["resolvable_trace_ids"].is_array());
+        assert!(
+            !retro_val["resolvable_trace_ids"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
